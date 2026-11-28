@@ -87,13 +87,15 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
 
 export type Bridge = Awaited<ReturnType<typeof vm>>
 
+const straightAlpha: ImageBitmapOptions = { premultiplyAlpha: "none" }
+
 export async function bitmap(source: ResourceSource) {
     const resource = await resolveSource(source)
-    if (resource instanceof Blob) return createImageBitmap(resource)
+    if (resource instanceof Blob) return createImageBitmap(resource, straightAlpha)
     if (resource instanceof Uint8Array || resource instanceof ArrayBuffer) {
-        return createImageBitmap(new Blob([await read(resource)]))
+        return createImageBitmap(new Blob([await read(resource)]), straightAlpha)
     }
     if (resource == null) throw new Error("Missing texture resource")
     const response = await fetchResource(resource)
-    return createImageBitmap(await response.blob())
+    return createImageBitmap(await response.blob(), straightAlpha)
 }
