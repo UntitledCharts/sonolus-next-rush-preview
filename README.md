@@ -29,6 +29,8 @@ const preview = await mountWatchPreview(document.querySelector("#chart-preview")
 
 The `sonolus-next-rush-engine` npm package exports the engine files by the names shown above. The player accepts plain JSON and Sonolus gzip-compressed JSON. `EngineRom` contains little-endian 32-bit floats, and `EffectAudio` is a Sonolus ZIP archive.
 
+The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At chart time `t`, the BGM plays from `t + bgmOffset`. A negative BGM position delays playback until it reaches zero. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
+
 Use `WatchPreview.create(canvas, source)` to connect your own controls. The player provides `play()`, `pause()`, and `seek(seconds)` and emits `timeupdate`, `seeked`, and `ended` events. Set engine options by name in `source.runtime.options`.
 
 ### Resource sources
