@@ -1,0 +1,148 @@
+mod data;
+mod math;
+mod particle;
+mod runtime;
+mod timing;
+mod vm;
+
+pub use particle::ParticleDraw;
+pub use runtime::{Audio, Draw, Frame, Metadata, Particle, Runtime};
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use super::{Runtime, data};
+    use serde::Serialize;
+    use std::{
+        cell::RefCell,
+        io::{Cursor, Read},
+        slice,
+    };
+
+    thread_local! {
+        static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+        static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn bytes(ptr: *const u8, len: usize) -> &'static [u8] {
+        if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(ptr, len) }
+        }
+    }
+
+    fn output(result: data::Result<Vec<u8>>) -> i32 {
+        let (value, status) = match result {
+            Ok(value) => (value, 1),
+            Err(error) => (error.into_bytes(), 0),
+        };
+        OUTPUT.set(value);
+        status
+    }
+
+    fn json<T: Serialize>(value: T) -> data::Result<Vec<u8>> {
+        serde_json::to_vec(&value).map_err(|e| e.to_string())
+    }
+
+    fn runtime<T>(f: impl FnOnce(&mut Runtime) -> data::Result<T>) -> data::Result<T> {
+        RUNTIME.with_borrow_mut(|runtime| f(runtime.as_mut().ok_or("No Watch session loaded")?))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alloc(len: usize) -> *mut u8 {
+        Box::into_raw(vec![0_u8; len].into_boxed_slice()).cast()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn dealloc(ptr: *mut u8, len: usize) {
+        unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len))) };
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn result_ptr() -> *const u8 {
+        OUTPUT.with_borrow(|value| value.as_ptr())
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn result_len() -> usize {
+        OUTPUT.with_borrow(Vec::len)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn load(
+        wp: *const u8,
+        wn: usize,
+        lp: *const u8,
+        ln: usize,
+        cp: *const u8,
+        cn: usize,
+        rp: *const u8,
+        rn: usize,
+        op: *const u8,
+        on: usize,
+        pp: *const u8,
+        pn: usize,
+    ) -> i32 {
+        output(
+            Runtime::new(
+                bytes(wp, wn),
+                bytes(lp, ln),
+                bytes(cp, cn),
+                bytes(rp, rn),
+                bytes(op, on),
+            )
+            .and_then(|mut r| {
+                r.load_particles(bytes(pp, pn))?;
+                let metadata = json(r.metadata())?;
+                RUNTIME.set(Some(r));
+                Ok(metadata)
+            }),
+        )
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn resize(aspect: f32) -> i32 {
+        output(runtime(|r| {
+            r.resize(aspect)?;
+            json(r.metadata())
+        }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn frame(time: f32, seek: i32) -> i32 {
+        output(runtime(|r| json(r.frame(time, seek != 0)?)))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn decode_json(ptr: *const u8, len: usize) -> i32 {
+        output(data::unpack(bytes(ptr, len), 32 * 1024 * 1024))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zip_file(
+        ptr: *const u8,
+        len: usize,
+        name: *const u8,
+        name_len: usize,
+    ) -> i32 {
+        output((|| {
+            const MAX_CLIP: u64 = 32 * 1024 * 1024;
+            let name = std::str::from_utf8(bytes(name, name_len)).map_err(|e| e.to_string())?;
+            let mut zip =
+                zip::ZipArchive::new(Cursor::new(bytes(ptr, len))).map_err(|e| e.to_string())?;
+            let entry = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+            if entry.size() > MAX_CLIP {
+                return Err("Effect clip exceeds its decoded size limit".into());
+            }
+            let mut clip = Vec::new();
+            entry
+                .take(MAX_CLIP + 1)
+                .read_to_end(&mut clip)
+                .map_err(|e| e.to_string())?;
+            if clip.len() as u64 > MAX_CLIP {
+                return Err("Effect clip exceeds its decoded size limit".into());
+            }
+            Ok(clip)
+        })())
+    }
+}
