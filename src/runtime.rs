@@ -6,6 +6,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 const MAX_ENTITIES: usize = 1_000_000;
 const MAX_ENTITY_MEMORY: usize = 128_000_000;
@@ -114,9 +115,30 @@ struct Block {
     values: Vec<f32>,
 }
 
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_i32(&mut self, value: i32) {
+        self.0 = u64::from(value as u32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type IdMap<V> = HashMap<i32, V, BuildHasherDefault<IdHasher>>;
+
 pub(crate) struct State {
     pub timing: Timing,
-    globals: HashMap<i32, Vec<f32>>,
+    globals: IdMap<Vec<f32>>,
     arrays: [Block; 7],
     entities: Vec<Entity>,
     level_count: usize,
@@ -131,9 +153,9 @@ pub(crate) struct State {
     pub instruction_limit: usize,
     pub loaded: u64,
     pub load_estimate: u64,
-    sprites: HashMap<i32, usize>,
-    effects: HashMap<i32, usize>,
-    clips: HashMap<i32, usize>,
+    sprites: IdMap<usize>,
+    effects: IdMap<usize>,
+    clips: IdMap<usize>,
     draws: Vec<Draw>,
     audio: Vec<Audio>,
     particles: Vec<Particle>,
@@ -268,7 +290,7 @@ impl State {
         (value >> 8) as f32 / 16_777_216.0
     }
 
-    fn resource(resources: &HashMap<i32, usize>, id: f32) -> Option<usize> {
+    fn resource(resources: &IdMap<usize>, id: f32) -> Option<usize> {
         let i = id as i32;
         (id == i as f32)
             .then(|| resources.get(&i).copied())
@@ -420,7 +442,7 @@ pub struct Metadata<'a> {
     pub audio: &'a [Audio],
 }
 
-fn resource_ids(resources: &[Resource], provided: &[String]) -> HashMap<i32, usize> {
+fn resource_ids(resources: &[Resource], provided: &[String]) -> IdMap<usize> {
     let names: HashMap<_, _> = provided
         .iter()
         .enumerate()
@@ -485,7 +507,7 @@ impl Runtime {
         let count = level.entities.len();
         let mut state = State {
             timing: Timing::default(),
-            globals: HashMap::from([
+            globals: IdMap::from_iter([
                 (2003, vec![0.0; watch.buckets.len() * 6]),
                 (5000, vec![0.0; watch.archetypes.len() * 4]),
                 (5001, vec![1.0; watch.archetypes.len()]),
