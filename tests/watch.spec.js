@@ -61,7 +61,7 @@ function zip(name, data) {
     return Buffer.concat([entry, filename, data, directory, filename, end])
 }
 
-const root = fileURLToPath(new URL("../web/", import.meta.url))
+const root = fileURLToPath(new URL("../dist/", import.meta.url))
 const colors = ["#297ada", "#ee467d", "#72e68c", "#eee85f", "#ecbdff"]
 const chart = uscToLevelData({
     offset: 0.5,
@@ -175,12 +175,15 @@ test.afterAll(async () => {
 test("renders an npm Next RUSH chart, seeks both ways, and adapts to its container", async ({ page }) => {
     await page.goto(base)
     const initial = await page.evaluate(async () => {
-        const { WatchPreview } = await import("/index.js")
-        const canvas = document.querySelector("canvas")
-        const player = await WatchPreview.create(canvas, {
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        const player = await mountWatchPreview(container, {
             watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
             level: "/level", skin: { data: "/skin", texture: "/atlas" },
-        })
+        }, { controls: false })
+        const { canvas } = player
         window.player = player
         player.addEventListener("frame", event => { window.frame = event.detail })
         player.seek(1.8)
@@ -189,6 +192,7 @@ test("renders an npm Next RUSH chart, seeks both ways, and adapts to its contain
         gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
         return { duration: player.duration, frame: window.frame, lit: pixels.some((v, i) => i % 4 !== 3 && v !== 0) }
     })
+    await expect(page.getByRole("slider")).toHaveCount(0)
     expect(initial.duration).toBeCloseTo(6)
     expect(initial.lit).toBeTruthy()
     expect(initial.frame.draws.length).toBeGreaterThan(1)
@@ -248,6 +252,8 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
     await expect.poll(() => page.evaluate(() => window.maxParticles)).toBeGreaterThan(0)
     await page.getByRole("button", { name: "Pause", exact: true }).click()
     const slider = page.getByRole("slider", { name: "Playback position" })
+    await page.addStyleTag({ content: ".sonolus-next-rush-preview::part(timeline) { accent-color: rgb(255, 96, 128) }" })
+    await expect(slider).toHaveCSS("accent-color", "rgb(255, 96, 128)")
     await slider.focus()
     await page.keyboard.press("Home")
     await expect.poll(() => page.evaluate(() => player.currentTime)).toBe(0)
@@ -269,7 +275,7 @@ test("loads cross-origin signed URLs and authenticated requests alongside suppli
                 data: () => fetch("/skin"),
                 texture: new Request(`${origin}/SkinTexture`, { headers: { "X-Preview-Access": "valid" } }),
             },
-            wasm: () => fetch("/sonolus_watch_preview.wasm"),
+            wasm: () => fetch("/sonolus_next_rush_preview.wasm"),
         }
         const host = document.createElement("div")
         host.style.cssText = "width:480px;height:270px"

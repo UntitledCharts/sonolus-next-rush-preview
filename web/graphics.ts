@@ -1,4 +1,13 @@
-const corners = ["x1", "y1", "x2", "y2", "x3", "y3", "x4", "y4"]
+import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, WatchDraw, WatchFrame } from "./types.js"
+
+type Mapping = "projective" | "bilinear" | "affine"
+
+interface TextureAtlas {
+    data: AtlasData
+    texture: WebGLTexture
+}
+
+const corners = ["x1", "y1", "x2", "y2", "x3", "y3", "x4", "y4"] as const
 const indices = [0, 1, 2, 0, 2, 3]
 const vertex = `#version 300 es
 in vec4 position;
@@ -63,13 +72,13 @@ void main() {
     pixel = texture(atlas, uv) * tint;
 }`
 
-const blend = (a, b, t) => a + (b - a) * t
-const point = (quad, i) => [quad[i * 2], quad[i * 2 + 1]]
-function sample(quad, u, v) {
+const blend = (a: number, b: number, t: number) => a + (b - a) * t
+const point = (quad: number[], i: number) => [quad[i * 2], quad[i * 2 + 1]]
+function sample(quad: number[], u: number, v: number) {
     return [0, 1].map(i => blend(blend(quad[i], quad[2 + i], v), blend(quad[6 + i], quad[4 + i], v), u))
 }
 
-function transform(quad, matrix) {
+function transform(quad: number[], matrix: number[]) {
     return corners.map((_, index) => {
         const x = quad[index & ~1]
         const y = quad[(index & ~1) + 1]
@@ -78,7 +87,7 @@ function transform(quad, matrix) {
     })
 }
 
-function skinTransform(quad, matrix) {
+function skinTransform(quad: number[], matrix?: SpriteTransform) {
     if (!matrix) return quad
     return corners.map((corner, index) => {
         const row = matrix[corner]
@@ -87,7 +96,7 @@ function skinTransform(quad, matrix) {
     })
 }
 
-function projectiveWeights(q) {
+function projectiveWeights(q: number[]) {
     const [a, b, c, d] = [0, 1, 2, 3].map(i => point(q, i))
     const x = c[0] - a[0], y = c[1] - a[1], u = d[0] - b[0], v = d[1] - b[1]
     const dx = b[0] - a[0], dy = b[1] - a[1]
@@ -99,7 +108,7 @@ function projectiveWeights(q) {
     return [2 * (1 - t), 2 * (1 - p), 2 * t, 2 * p]
 }
 
-function quadVertices(out, quad, uv, color, aspect, mapping) {
+function quadVertices(out: number[], quad: number[], uv: number[][], color: number[], aspect: number, mapping: Mapping) {
     if (!quad.every(Number.isFinite)) return
     const weights = mapping === "projective" ? projectiveWeights(quad) : [1, 1, 1, 1]
     const screen = quad.map((coordinate, i) => i % 2 ? coordinate : coordinate / aspect)
@@ -110,14 +119,17 @@ function quadVertices(out, quad, uv, color, aspect, mapping) {
     }
 }
 
-function drawSprite(out, command, sprite, atlas, matrix, aspect, mapping, tint = [1, 1, 1]) {
+function drawSprite(
+    out: number[], command: Pick<WatchDraw, "quad" | "alpha" | "curve">, sprite: AtlasSprite | undefined,
+    atlas: AtlasData, matrix: number[], aspect: number, mapping: Mapping, tint = [1, 1, 1],
+) {
     if (!sprite) return
     const quad = skinTransform(command.quad, sprite.transform)
     const x = sprite.x / atlas.width, y = sprite.y / atlas.height
     const w = sprite.w / atlas.width, h = sprite.h / atlas.height
-    const uv = (u, v) => [x + w * u, y + h * (1 - v)]
+    const uv = (u: number, v: number) => [x + w * u, y + h * (1 - v)]
     const color = [...tint, command.alpha]
-    const emit = (q, coords) => quadVertices(out, transform(q, matrix), coords.map(([u, v]) => uv(u, v)), color, aspect, mapping)
+    const emit = (q: number[], coords: number[][]) => quadVertices(out, transform(q, matrix), coords.map(([u, v]) => uv(u, v)), color, aspect, mapping)
     const full = [[0, 0], [0, 1], [1, 1], [1, 0]]
     if (!command.curve) {
         emit(quad, full)
@@ -125,7 +137,7 @@ function drawSprite(out, command, sprite, atlas, matrix, aspect, mapping, tint =
     }
     const [edges, segments, cp] = command.curve
     const vertical = edges.includes("L") || edges.includes("R")
-    function edge(which, t) {
+    function edge(which: 0 | 1, t: number) {
         const [u, v] = vertical ? [which, t] : [t, which]
         const straight = sample(quad, u, v)
         const name = (vertical ? "LR" : "BT")[which]
@@ -145,34 +157,46 @@ function drawSprite(out, command, sprite, atlas, matrix, aspect, mapping, tint =
     }
 }
 
-function shader(gl, type, source) {
+function shader(gl: WebGL2RenderingContext, type: number, source: string) {
     const shader = gl.createShader(type)
+    if (!shader) throw new Error("Could not create WebGL shader")
     gl.shaderSource(shader, source)
     gl.compileShader(shader)
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        throw new Error(gl.getShaderInfoLog(shader))
+        throw new Error(gl.getShaderInfoLog(shader) ?? "Could not compile WebGL shader")
     }
     return shader
 }
 
 export class Graphics {
-    constructor(canvas, skin, particle, background) {
+    readonly gl: WebGL2RenderingContext
+    private readonly program: WebGLProgram
+    private readonly buffer: WebGLBuffer
+    private readonly skin: TextureAtlas | null
+    private readonly particle: TextureAtlas | null
+    private readonly background: WebGLTexture | null
+
+    constructor(canvas: HTMLCanvasElement, skin: Atlas | null, particle: Atlas | null, background: ImageBitmap | null) {
         const gl = canvas.getContext("webgl2", { alpha: false, antialias: true })
         if (!gl) throw new Error("This preview requires WebGL 2")
         this.gl = gl
-        this.program = gl.createProgram()
+        const program = gl.createProgram()
+        if (!program) throw new Error("Could not create WebGL program")
+        this.program = program
         const shaders = [shader(gl, gl.VERTEX_SHADER, vertex), shader(gl, gl.FRAGMENT_SHADER, fragment)]
         for (const shader of shaders) gl.attachShader(this.program, shader)
         gl.linkProgram(this.program)
         for (const shader of shaders) gl.deleteShader(shader)
-        if (!gl.getProgramParameter(this.program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(this.program))
+        if (!gl.getProgramParameter(this.program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(this.program) ?? "Could not link WebGL program")
         gl.useProgram(this.program)
-        this.buffer = gl.createBuffer()
+        const buffer = gl.createBuffer()
+        if (!buffer) throw new Error("Could not create WebGL vertex buffer")
+        this.buffer = buffer
         gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer)
         const attributes = [
             ["position", 4, 0], ["uv", 2, 4], ["color", 4, 6], ["firstCorners", 4, 10],
             ["lastCorners", 4, 14], ["atlasBounds", 4, 18], ["useBilinear", 1, 22],
-        ]
+        ] as const
         for (const [name, length, offset] of attributes) {
             const location = gl.getAttribLocation(this.program, name)
             gl.vertexAttribPointer(location, length, gl.FLOAT, false, 92, offset * 4)
@@ -184,42 +208,43 @@ export class Graphics {
         this.particle = particle && { data: particle.data, texture: this.texture(particle.image, particle.data.interpolation) }
         this.background = background && this.texture(background, true)
     }
-    texture(image, smooth) {
+    private texture(image: ImageBitmap, smooth?: boolean) {
         const gl = this.gl
         const texture = gl.createTexture()
+        if (!texture) throw new Error("Could not create WebGL texture")
         gl.bindTexture(gl.TEXTURE_2D, texture)
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
         for (const direction of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, direction, gl.CLAMP_TO_EDGE)
         for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, filter, smooth ? gl.LINEAR : gl.NEAREST)
         return texture
     }
-    draw(texture, vertices) {
+    private draw(texture: WebGLTexture, vertices: number[]) {
         if (!texture || !vertices.length) return
         const gl = this.gl
         gl.bindTexture(gl.TEXTURE_2D, texture)
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STREAM_DRAW)
         gl.drawArrays(gl.TRIANGLES, 0, vertices.length / 23)
     }
-    frame(frame, width, height) {
+    frame(frame: WatchFrame, width: number, height: number) {
         const gl = this.gl
         const aspect = width / height
         gl.viewport(0, 0, width, height)
         gl.clearColor(0, 0, 0, 1)
         gl.clear(gl.COLOR_BUFFER_BIT)
         if (this.background) {
-            const vertices = []
+            const vertices: number[] = []
             quadVertices(vertices, frame.background, [[0, 1], [0, 0], [1, 0], [1, 1]], [1, 1, 1, 1], aspect, "projective")
             this.draw(this.background, vertices)
         }
         if (this.skin) {
             const { data, texture } = this.skin
-            const vertices = []
+            const vertices: number[] = []
             for (const draw of frame.draws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.skinTransform, aspect, frame.projective ? "projective" : "bilinear")
             this.draw(texture, vertices)
         }
         if (this.particle) {
             const { data, texture } = this.particle
-            const vertices = []
+            const vertices: number[] = []
             for (const draw of frame.particleDraws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.particleTransform, aspect, "affine", draw.color)
             this.draw(texture, vertices)
         }
