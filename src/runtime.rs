@@ -305,7 +305,7 @@ impl State {
         } else {
             11
         };
-        let mut z = [a[9]; 4];
+        let mut z = [a[9], 0.0, 0.0, 0.0];
         for (i, &value) in a[at..].iter().enumerate() {
             z[i + 1] = value;
         }
@@ -837,8 +837,11 @@ impl Runtime {
         self.run_phase(Phase::Sequential, active.clone())?;
         self.run_phase(Phase::Parallel, active)?;
         self.state.draws.sort_by(|a, b| {
-            a.z[0]
-                .total_cmp(&b.z[0])
+            a.z.iter()
+                .zip(&b.z)
+                .map(|(x, y)| x.total_cmp(y))
+                .find(|order| order.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.entity.cmp(&b.entity))
         });
         let particle_draws = self.particle_system.as_mut().map_or(&[][..], |system| {

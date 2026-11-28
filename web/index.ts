@@ -51,7 +51,7 @@ export class WatchPreview extends EventTarget {
             ])
             try {
                 player.audio = audio
-                player.graphics = new Graphics(canvas, skinAtlas, particleAtlas, background, source.backgroundMask)
+                player.graphics = new Graphics(canvas, skinAtlas, particleAtlas, background)
             } finally {
                 skinAtlas?.image.close()
                 particleAtlas?.image.close()

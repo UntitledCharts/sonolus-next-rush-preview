@@ -33,7 +33,6 @@ export interface PreviewSource {
     effect?: EffectSource
     bgm?: ResourceSource
     background?: ResourceSource
-    backgroundMask?: string
     wasm?: ResourceSource
     runtime?: {
         duration?: number
