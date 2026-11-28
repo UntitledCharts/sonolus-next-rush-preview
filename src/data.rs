@@ -90,7 +90,7 @@ pub struct Resource {
     pub name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Archetype {
     pub name: String,

@@ -1,15 +1,20 @@
 import { test, expect } from "@playwright/test"
+import { decompressSync, EngineArchetypeName, SkinSpriteName } from "@sonolus/core"
 import { createServer } from "node:http"
 import { readFile } from "node:fs/promises"
 import { resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
-import { crc32, deflateSync, gzipSync, gunzipSync } from "node:zlib"
+import { crc32, deflateSync, gzipSync } from "node:zlib"
+import { bestdoriToLevelData } from "sonolus-bandori-engine"
 import { uscToLevelData } from "sonolus-next-rush-engine"
 
-const engine = key => fileURLToPath(import.meta.resolve(`sonolus-next-rush-engine/${key}`))
+const engine = (pkg, key) => fileURLToPath(import.meta.resolve(`${pkg}/${key}`))
 const assets = Object.fromEntries(await Promise.all(["EngineWatchData", "EngineRom", "EngineConfiguration"].map(async key =>
-    [`/${key}`, await readFile(engine(key))])))
-const watch = JSON.parse(gunzipSync(assets["/EngineWatchData"]))
+    [`/${key}`, await readFile(engine("sonolus-next-rush-engine", key))])))
+const watch = decompressSync(assets["/EngineWatchData"])
+for (const key of ["EngineWatchData", "EngineConfiguration"]) {
+    assets[`/bandori/${key}`] = await readFile(engine("sonolus-bandori-engine", key))
+}
 const sprites = watch.skin.sprites.filter(({ name }) =>
     /^#(?:LANE|JUDGMENT_LINE|SLOT|STAGE|NOTE_)/.test(name))
 function flashEffect(name) {
@@ -78,12 +83,29 @@ const chart = uscToLevelData({
     ],
 })
 
-const skin = {
-    width: sprites.length * 4, height: 4, interpolation: false,
-    sprites: sprites.map(({ name }, i) => ({ name, x: i * 4, y: 0, w: 4, h: 4 })),
+function testSkin(sprites) {
+    return {
+        width: sprites.length * 4, height: 4, interpolation: false,
+        sprites: sprites.map(({ name }, i) => ({ name, x: i * 4, y: 0, w: 4, h: 4 })),
+    }
 }
-const definition = Buffer.from(JSON.stringify(skin))
-function solidAtlas() {
+const skin = testSkin(sprites)
+const atlas = solidAtlas(skin)
+const bandoriWatch = decompressSync(assets["/bandori/EngineWatchData"])
+const bandoriSkin = testSkin(bandoriWatch.skin.sprites)
+const bandoriAtlas = solidAtlas(bandoriSkin)
+const bandoriChart = bestdoriToLevelData([
+    { type: "BPM", beat: 0, bpm: 120 },
+    { type: "Single", beat: 4, lane: -2 },
+    { type: "Single", beat: 4, lane: 2, flick: true },
+    { type: "BPM", beat: 6, bpm: 240 },
+    { type: "Slide", connections: [
+        { beat: 8, lane: 1 },
+        { beat: 10, lane: -1 },
+        { beat: 14, lane: 0 },
+    ] },
+])
+function solidAtlas(skin) {
     const header = Buffer.alloc(13)
     header.writeUInt32BE(skin.width)
     header.writeUInt32BE(skin.height, 4)
@@ -106,7 +128,6 @@ function solidAtlas() {
         chunk("IEND", Buffer.alloc(0)),
     ])
 }
-const atlas = solidAtlas()
 
 let server, base
 test.use({
@@ -126,8 +147,11 @@ test.beforeAll(async () => {
         if (Object.hasOwn(assets, path)) return send("application/octet-stream", assets[path])
         if (path === "/") return send("text/html", '<!doctype html><canvas style="display:block;width:480px;height:270px"></canvas>')
         if (path === "/level") return send("application/octet-stream", gzipSync(JSON.stringify(chart)))
-        if (path === "/skin") return send("application/json", definition)
+        if (path === "/skin") return send("application/json", JSON.stringify(skin))
         if (path === "/atlas") return send("image/png", atlas)
+        if (path === "/bandori/level") return send("application/json", JSON.stringify(bandoriChart))
+        if (path === "/bandori/skin") return send("application/json", JSON.stringify(bandoriSkin))
+        if (path === "/bandori/atlas") return send("image/png", bandoriAtlas)
         if (path === "/particles") return send("application/json", JSON.stringify({
             width: skin.width, height: 4, sprites: [skin.sprites[0]],
             effects: watch.particle.effects.filter(({ name }) =>
@@ -236,4 +260,34 @@ test("plays BGM and ZIP sound effects with Sonolus particles and embedded contro
     await expect.poll(() => page.evaluate(() => player.currentTime)).toBe(0)
     await page.evaluate(() => player.dispose())
     await expect(slider).toHaveCount(0)
+})
+
+test("renders Bandori without Watch archetypes for its BPM changes", async ({ page }) => {
+    expect(bandoriWatch.archetypes.some(({ name }) => name === EngineArchetypeName.BpmChange)).toBe(false)
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const player = await WatchPreview.create(document.querySelector("canvas"), {
+            watch: "/bandori/EngineWatchData",
+            configuration: "/bandori/EngineConfiguration",
+            level: "/bandori/level",
+            skin: { data: "/bandori/skin", texture: "/bandori/atlas" },
+        })
+        let draws
+        player.addEventListener("frame", ({ detail }) => { draws = detail.draws })
+        player.seek(1.8)
+        const before = draws
+        player.seek(3.65)
+        const after = draws
+        player.seek(1.8)
+        const backward = draws
+        const duration = player.duration
+        player.dispose()
+        return { before, after, backward, duration }
+    })
+    const names = draws => draws.map(draw => bandoriSkin.sprites[draw.sprite].name)
+    expect(result.duration).toBeCloseTo(6)
+    expect(names(result.before)).toContain(SkinSpriteName.NoteHeadCyan)
+    expect(names(result.after)).toContain(SkinSpriteName.NoteConnectionGreen)
+    expect(result.backward).toEqual(result.before)
 })

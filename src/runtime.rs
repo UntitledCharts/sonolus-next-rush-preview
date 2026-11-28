@@ -435,7 +435,7 @@ impl Runtime {
         rom: &[u8],
         options: &[u8],
     ) -> Result<Self> {
-        let watch: Watch =
+        let mut watch: Watch =
             data::json(watch, MAX_JSON).map_err(|e| format!("EngineWatchData: {e}"))?;
         let level: Level = data::json(level, MAX_JSON).map_err(|e| format!("LevelData: {e}"))?;
         let configuration: Configuration = if configuration.is_empty() {
@@ -509,16 +509,20 @@ impl Runtime {
             .enumerate()
             .map(|(i, a)| (a.name.as_str(), i))
             .collect();
-        let ids = level
+        let inactive = watch.archetypes.len();
+        let ids: Vec<_> = level
             .entities
             .iter()
             .map(|entity| {
                 archetype_ids
                     .get(entity.archetype.as_str())
                     .copied()
-                    .ok_or_else(|| format!("EngineWatchData has no archetype {}", entity.archetype))
+                    .unwrap_or(inactive)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
+        if ids.contains(&inactive) {
+            watch.archetypes.push(Archetype::default());
+        }
         state.timing = Timing::new(&level, &watch.archetypes, &ids)?;
         let mut runtime = Self {
             program: Program::new(watch.nodes)?,
