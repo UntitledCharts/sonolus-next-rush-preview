@@ -195,11 +195,13 @@ export async function mountWatchPreview(container, source) {
     const button = document.createElement("button")
     button.type = "button"
     button.textContent = "Play"
+    button.disabled = true
     const timeline = document.createElement("input")
     timeline.type = "range"
     timeline.min = "0"
     timeline.value = "0"
     timeline.step = "0.01"
+    timeline.disabled = true
     timeline.setAttribute("aria-label", "Playback position")
     const display = document.createElement("output")
     controls.append(button, timeline, display)
@@ -235,5 +237,7 @@ export async function mountWatchPreview(container, source) {
     player.addEventListener("timeupdate", update)
     player.addEventListener("dispose", () => host.remove(), { once: true })
     update()
+    button.disabled = false
+    timeline.disabled = false
     return player
 }

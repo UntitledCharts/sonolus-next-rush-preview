@@ -129,7 +129,7 @@ function solidAtlas(skin) {
     ])
 }
 
-let server, base
+let server, base, objectStore, objectOrigin
 test.use({
     launchOptions: {
         executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
@@ -172,10 +172,28 @@ test.beforeAll(async () => {
     })
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
     base = `http://127.0.0.1:${server.address().port}`
+
+    objectStore = createServer((req, res) => {
+        res.setHeader("Access-Control-Allow-Origin", base)
+        res.setHeader("Access-Control-Allow-Headers", "X-Preview-Access")
+        if (req.method === "OPTIONS") return res.writeHead(204).end()
+
+        const url = new URL(req.url, "http://localhost")
+        if (url.pathname === "/EngineWatchData" && url.searchParams.get("X-Amz-Signature") === "test+signature/") {
+            return res.writeHead(200, { "Content-Type": "application/octet-stream" }).end(assets["/EngineWatchData"])
+        }
+        if (url.pathname === "/SkinTexture" && req.headers["x-preview-access"] === "valid") {
+            return res.writeHead(200, { "Content-Type": "image/png" }).end(atlas)
+        }
+        res.writeHead(403).end()
+    })
+    await new Promise(resolve => objectStore.listen(0, "127.0.0.1", resolve))
+    objectOrigin = `http://127.0.0.1:${objectStore.address().port}`
 })
 
 test.afterAll(async () => {
-    if (server) await new Promise(resolve => server.close(resolve))
+    await Promise.all([server, objectStore].filter(Boolean).map(instance =>
+        new Promise(resolve => instance.close(resolve))))
 })
 
 test("renders an npm Next RUSH chart, seeks both ways, and adapts to its container", async ({ page }) => {
@@ -290,4 +308,52 @@ test("renders Bandori without Watch archetypes for its BPM changes", async ({ pa
     expect(names(result.before)).toContain(SkinSpriteName.NoteHeadCyan)
     expect(names(result.after)).toContain(SkinSpriteName.NoteConnectionGreen)
     expect(result.backward).toEqual(result.before)
+})
+
+test("loads cross-origin signed URLs and authenticated requests alongside supplied resources", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async origin => {
+        const { WatchPreview, mountWatchPreview } = await import("/index.js")
+        const canvas = document.querySelector("canvas")
+        const source = {
+            watch: async () => new URL(`${origin}/EngineWatchData?X-Amz-Signature=test%2Bsignature%2F`),
+            configuration: new Request("/EngineConfiguration"),
+            rom: () => fetch("/EngineRom"),
+            level: await fetch("/level"),
+            skin: {
+                data: () => fetch("/skin"),
+                texture: new Request(`${origin}/SkinTexture`, { headers: { "X-Preview-Access": "valid" } }),
+            },
+            wasm: () => fetch("/sonolus_watch_preview.wasm"),
+        }
+        const host = document.createElement("div")
+        host.style.cssText = "width:480px;height:270px"
+        document.body.append(host)
+        const pending = mountWatchPreview(host, source)
+        const controls = host.firstElementChild.shadowRoot
+        const button = controls.querySelector("button")
+        const timeline = controls.querySelector("input")
+        const disabledWhileLoading = button.disabled && timeline.disabled
+        const player = await pending
+        const enabledWhenReady = !button.disabled && !timeline.disabled
+        let draws
+        player.addEventListener("frame", ({ detail }) => { draws = detail.draws })
+        player.seek(1.8)
+        player.dispose()
+
+        try {
+            await WatchPreview.create(canvas, {
+                ...source,
+                watch: `${origin}/EngineWatchData?X-Amz-Signature=expired`,
+                level: "/level",
+            })
+            return { draws, disabledWhileLoading, enabledWhenReady }
+        } catch (error) {
+            return { draws, disabledWhileLoading, enabledWhenReady, error: error.message }
+        }
+    }, objectOrigin)
+    expect(result.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
+    expect(result.disabledWhileLoading).toBeTruthy()
+    expect(result.enabledWhenReady).toBeTruthy()
+    expect(result.error).toBe("Could not load resource (HTTP 403)")
 })

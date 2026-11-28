@@ -1,16 +1,20 @@
 export type Binary = string | URL | Uint8Array | ArrayBuffer | Blob
 
+type ResourceValue = Binary | Request | Response
+
+export type ResourceSource = ResourceValue | (() => ResourceValue | Promise<ResourceValue>)
+
 export interface PreviewSource {
-    watch: Binary
-    level: Binary
-    configuration: Binary
-    rom?: Binary
-    skin?: { data: Binary; texture: Binary }
-    particle?: { data: Binary; texture: Binary }
-    effect?: { data: Binary; audio: Binary }
-    bgm?: Binary
-    background?: Binary
-    wasm?: string | URL
+    watch: ResourceSource
+    level: ResourceSource
+    configuration: ResourceSource
+    rom?: ResourceSource
+    skin?: { data: ResourceSource; texture: ResourceSource }
+    particle?: { data: ResourceSource; texture: ResourceSource }
+    effect?: { data: ResourceSource; audio: ResourceSource }
+    bgm?: ResourceSource
+    background?: ResourceSource
+    wasm?: ResourceSource
     runtime?: {
         duration?: number
         audioOffset?: number
