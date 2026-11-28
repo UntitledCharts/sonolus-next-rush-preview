@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 const MAX_ENTITIES: usize = 100_000;
 const MAX_JSON: usize = 96 * 1024 * 1024;
+const BASE_INSTRUCTIONS: usize = 25_000_000;
+const INSTRUCTIONS_PER_ENTITY: usize = 5_000;
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -125,6 +127,7 @@ pub(crate) struct State {
     temporary: [f32; 4096],
     temp_end: usize,
     pub instructions: usize,
+    pub instruction_limit: usize,
     sprites: HashMap<i32, usize>,
     effects: HashMap<i32, usize>,
     clips: HashMap<i32, usize>,
@@ -493,6 +496,7 @@ impl Runtime {
             temporary: [0.0; 4096],
             temp_end: 0,
             instructions: 0,
+            instruction_limit: BASE_INSTRUCTIONS + INSTRUCTIONS_PER_ENTITY * count,
             sprites: resource_ids(&watch.skin.sprites, &options.skin),
             effects: resource_ids(&watch.particle.effects, &options.particle),
             clips: resource_ids(&watch.effect.clips, &options.effect),
@@ -650,7 +654,6 @@ impl Runtime {
                 block.values[i * block.stride + import.index] = value;
             }
         }
-        self.state.instructions = 0;
         self.run_phase(Phase::Preprocess, (0..self.state.level_count).collect())?;
         self.admit(0)?;
         self.last_time = None;
@@ -723,6 +726,7 @@ impl Runtime {
         state.phase = phase;
         state.temporary[..state.temp_end].fill(0.0);
         state.temp_end = 0;
+        state.instructions = 0;
         self.program.run(node, state).map_err(|e| {
             let name = entity.map_or("updateSpawn", |i| {
                 self.archetypes[state.entities[i].archetype].name.as_str()
@@ -788,7 +792,6 @@ impl Runtime {
             .get_mut(&1001)
             .unwrap()
             .copy_from_slice(&[time, delta, scaled, if skip { 1.0 } else { 0.0 }]);
-        self.state.instructions = 0;
         self.state.draws.clear();
         self.state.audio.clear();
         self.state.particles.clear();

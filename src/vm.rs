@@ -4,6 +4,8 @@ use crate::{
     runtime::State,
 };
 
+const MAX_DEPTH: usize = 256;
+
 #[derive(Clone, Copy)]
 enum Address {
     Direct,
@@ -151,8 +153,11 @@ impl Program {
 
     fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
         state.instructions += 1;
-        if state.instructions > 25_000_000 || depth > 256 {
+        if state.instructions > state.instruction_limit {
             return Err(Flow::Fault("Watch execution limit exceeded".into()));
+        }
+        if depth > MAX_DEPTH {
+            return Err(Flow::Fault("Watch call depth limit exceeded".into()));
         }
         let (op, args) = match self.nodes.get(node) {
             Some(Node::Value(value)) => return Ok(*value),
