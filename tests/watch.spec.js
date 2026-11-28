@@ -260,7 +260,7 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
     await page.getByRole("button", { name: "Play", exact: true }).click()
     await expect.poll(() => page.evaluate(() => window.starts.length)).toBeGreaterThan(1)
     expect(await page.evaluate(() => window.starts[0][1])).toBeCloseTo(2.25)
-    expect(await page.evaluate(() => player.duration)).toBeCloseTo(6)
+    expect(await page.evaluate(() => player.duration)).toBeCloseTo(7.5)
     await expect.poll(() => page.evaluate(() => window.maxParticles)).toBeGreaterThan(0)
     await page.getByRole("button", { name: "Pause", exact: true }).click()
     const slider = page.getByRole("slider", { name: "Playback position" })

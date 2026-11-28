@@ -32,7 +32,8 @@ export class WatchPreview extends EventTarget {
             source.bgm ? read(source.bgm) : null,
         ])
         const engine = engineFor(worker)
-        const player = new WatchPreview(canvas, engine)
+        const fixed = source.runtime?.duration
+        const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
         try {
             player.measure()
             player.aspect = canvas.width / canvas.height
@@ -89,6 +90,7 @@ export class WatchPreview extends EventTarget {
     private constructor(
         readonly canvas: HTMLCanvasElement,
         private engine: Engine | null,
+        private readonly fixedDuration: boolean,
     ) {
         super()
     }
@@ -109,7 +111,8 @@ export class WatchPreview extends EventTarget {
     }
     private configure(metadata: EngineMetadata) {
         this.bgmOffset = metadata.bgmOffset
-        this.durationSeconds = metadata.duration
+        const music = this.audio?.end === undefined ? 0 : this.audio.end - metadata.bgmOffset
+        this.durationSeconds = this.fixedDuration ? metadata.duration : Math.max(metadata.duration, music)
         this.audio?.setEvents(metadata.audio)
     }
     private measure() {
