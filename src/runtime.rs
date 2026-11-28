@@ -686,10 +686,13 @@ impl Runtime {
                 block.values[i * block.stride + import.index] = value;
             }
         }
+        self.state.loaded = 0;
         self.state.load_estimate = load_estimate(self.state.level_count);
-        self.run_phase(Phase::Preprocess, (0..self.state.level_count).collect())?;
-        self.admit(0)?;
+        let prepared = self
+            .run_phase(Phase::Preprocess, (0..self.state.level_count).collect())
+            .and_then(|()| self.admit(0));
         self.state.load_estimate = 0;
+        prepared?;
         self.last_time = None;
         self.prep_audio = std::mem::take(&mut self.state.audio);
         let from_beat = self
@@ -798,6 +801,25 @@ impl Runtime {
             Some(ParticleSystem::new(data)?)
         };
         Ok(())
+    }
+
+    pub fn set_options(&mut self, options: HashMap<String, f32>) -> Result<()> {
+        let previous = self.options.options.clone();
+        self.options.options.extend(options);
+        let aspect = self.options.aspect.unwrap_or(16.0 / 9.0);
+        let ids: Vec<_> = self.state.entities[..self.state.level_count]
+            .iter()
+            .map(|entity| entity.archetype)
+            .collect();
+        let result = self.prepare(aspect, &ids);
+        if result.is_err() {
+            self.options.options = previous;
+            self.prepare(aspect, &ids)?;
+        }
+        if let Some(system) = &mut self.particle_system {
+            system.clear();
+        }
+        result
     }
 
     pub fn metadata(&self) -> Metadata<'_> {

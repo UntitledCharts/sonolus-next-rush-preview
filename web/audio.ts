@@ -12,15 +12,14 @@ function audioContext() {
     return context
 }
 
-export async function loadAudio(bgm: Uint8Array | null, clips: EngineClip[]) {
-    if (!bgm && !clips.length) return null
-    const ctx = audioContext()
-    const decode = (bytes: Uint8Array) => ctx.decodeAudioData(bytes.slice().buffer)
-    const [music, sounds] = await Promise.all([
-        bgm ? decode(bgm) : null,
-        Promise.all(clips.map(async ({ name, bytes }) => ({ name, buffer: await decode(bytes) }))),
-    ])
-    return new Sound(ctx, music, sounds)
+export function decodeAudio(bytes: Uint8Array) {
+    return audioContext().decodeAudioData(bytes.slice().buffer)
+}
+
+export async function loadAudio(music: AudioBuffer | null, clips: EngineClip[]) {
+    if (!music && !clips.length) return null
+    const sounds = await Promise.all(clips.map(async ({ name, bytes }) => ({ name, buffer: await decodeAudio(bytes) })))
+    return new Sound(audioContext(), music, sounds)
 }
 
 export class Sound {

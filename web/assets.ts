@@ -1,6 +1,6 @@
 import type { EngineMetadata, EngineOptions, ResourceSource, WatchFrame } from "./types.js"
 
-type Operation = "load" | "frame" | "decode_json" | "zip_file"
+type Operation = "load" | "set_options" | "frame" | "decode_json" | "zip_file"
 
 type WasmExports = WebAssembly.Exports & Record<Operation, (...args: number[]) => number> & {
     memory: WebAssembly.Memory
@@ -23,15 +23,18 @@ async function fetchResource(resource: string | URL | Request | Response) {
     return response
 }
 
-export async function read(source?: ResourceSource): Promise<Uint8Array<ArrayBuffer>> {
+export async function read(source?: ResourceSource, ownBuffer = false): Promise<Uint8Array<ArrayBuffer>> {
     const resource = await resolveSource(source)
-    if (resource == null) return empty
+    if (resource == null) return ownBuffer ? new Uint8Array() : empty
     if (resource instanceof Uint8Array) {
-        return resource.buffer instanceof ArrayBuffer
+        return !ownBuffer && resource.buffer instanceof ArrayBuffer
             ? new Uint8Array(resource.buffer, resource.byteOffset, resource.byteLength)
-            : resource.slice()
+            : new Uint8Array(resource)
     }
-    if (resource instanceof ArrayBuffer) return new Uint8Array(resource)
+    if (resource instanceof ArrayBuffer) {
+        const bytes = new Uint8Array(resource)
+        return ownBuffer ? bytes.slice() : bytes
+    }
     if (resource instanceof Blob) return new Uint8Array(await resource.arrayBuffer())
     const response = await fetchResource(resource)
     return new Uint8Array(await response.arrayBuffer())
@@ -79,6 +82,8 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
     return {
         load: (watch: Uint8Array, level: Uint8Array, config: Uint8Array, rom: Uint8Array, options: EngineOptions & { aspect: number }, particle: Uint8Array = empty) =>
             call("load", [], [watch, level, config, rom, encoder.encode(JSON.stringify(options)), particle], parse<EngineMetadata>),
+        setOptions: (options: Record<string, number>) =>
+            call("set_options", [], [encoder.encode(JSON.stringify(options))], parse<EngineMetadata>),
         frame: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], parse<WatchFrame>),
         json: <T>(data: Uint8Array) => call("decode_json", [], [data], parse<T>),
         clip: (archive: Uint8Array, filename: string) => call("zip_file", [], [archive, encoder.encode(filename)], bytes => bytes.slice()),

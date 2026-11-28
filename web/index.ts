@@ -1,65 +1,66 @@
 import { bitmap, compile, read } from "./assets.js"
-import { loadAudio } from "./audio.js"
+import { decodeAudio, loadAudio } from "./audio.js"
 import type { Sound } from "./audio.js"
 import { inlineEngine, workerEngine } from "./engine.js"
-import type { Engine, EngineFiles } from "./engine.js"
+import type { Engine } from "./engine.js"
 import { Graphics } from "./graphics.js"
-import type { Atlas, AtlasData, CreateOptions, EngineMetadata, MountOptions, PreviewSource, ResourceSource, WatchFrame } from "./types.js"
+import { createSettings } from "./settings.js"
+import type { CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ResourceSource, WatchFrame } from "./types.js"
 
-export type { Binary, CreateOptions, MountOptions, PreviewSource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
+export type { Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
 
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
 
-function engineFor(worker: CreateOptions["worker"]): Engine {
-    if (worker === false || typeof Worker === "undefined") return inlineEngine()
-    return workerEngine(worker ?? new Worker(new URL("./worker.js", import.meta.url), { type: "module" }))
-}
-
-async function texture<T extends AtlasData>(data: T | null, source: ResourceSource | undefined): Promise<Atlas<T> | null> {
-    if (!data || source === undefined) return null
-    return { data, image: await bitmap(source) }
+function image(source?: ResourceSource) {
+    return source === undefined ? null : bitmap(source)
 }
 
 export class WatchPreview extends EventTarget {
     static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress }: CreateOptions = {}) {
-        const [wasm, watch, level, configuration, rom, skin, particle, effectData, effectAudio, bgm] = await Promise.all([
-            compile(source.wasm ?? defaultWasm),
-            read(source.watch), read(source.level), read(source.configuration), read(source.rom),
-            source.skin ? read(source.skin.data) : null,
-            source.particle ? read(source.particle.data) : null,
-            source.effect ? read(source.effect.data) : null,
-            source.effect ? read(source.effect.audio) : null,
-            source.bgm ? read(source.bgm) : null,
-        ])
-        const engine = engineFor(worker)
+        const instance = worker === false || typeof Worker === "undefined"
+            ? null : worker ?? new Worker(new URL("./worker.js", import.meta.url), { type: "module" })
+        const engine = instance ? workerEngine(instance) : inlineEngine()
         const fixed = source.runtime?.duration
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
+        const images = [image(source.skin?.texture), image(source.particle?.texture), image(source.background)] as const
+        let loading = true
         try {
             player.measure()
             player.aspect = canvas.width / canvas.height
-            const files: EngineFiles = {
-                wasm, watch, level, configuration, rom, skin, particle,
-                effect: effectData && effectAudio ? { data: effectData, audio: effectAudio } : null,
-                runtime: source.runtime,
-                aspect: player.aspect,
-            }
-            const loaded = await engine.load(files, value => onProgress?.(Math.min(0.99, value)))
-            const [skinAtlas, particleAtlas, background, audio] = await Promise.all([
-                texture(loaded.skin, source.skin?.texture),
-                texture(loaded.particle, source.particle?.texture),
-                source.background ? bitmap(source.background) : null,
-                loadAudio(bgm, loaded.clips),
+            const engineReady = Promise.all([
+                compile(source.wasm ?? defaultWasm),
+                read(source.watch), read(source.level, instance !== null), read(source.configuration), read(source.rom),
+                source.skin ? read(source.skin.data) : null,
+                source.particle ? read(source.particle.data) : null,
+                source.effect ? read(source.effect.data) : null,
+                source.effect ? read(source.effect.audio) : null,
+            ]).then(([wasm, watch, level, configuration, rom, skin, particle, effectData, effectAudio]) => {
+                if (player.disposed) throw new Error("The preview was disposed")
+                return engine.load({
+                    wasm, watch, level, configuration, rom, skin, particle,
+                    effect: effectData && effectAudio ? { data: effectData, audio: effectAudio } : null,
+                    runtime: source.runtime,
+                    aspect: player.aspect,
+                }, value => { if (loading) onProgress?.(Math.min(0.99, value)) })
+            })
+            const [loaded, [skin, particle, background], music] = await Promise.all([
+                engineReady,
+                Promise.all(images),
+                source.bgm ? read(source.bgm).then(decodeAudio) : null,
             ])
-            try {
-                player.audio = audio
-                player.graphics = new Graphics(canvas, skinAtlas, particleAtlas, background)
-            } finally {
-                skinAtlas?.image.close()
-                particleAtlas?.image.close()
-                background?.close()
-            }
+            player.audio = await loadAudio(music, loaded.clips)
+            player.graphics = new Graphics(canvas,
+                loaded.skin && skin ? { data: loaded.skin, image: skin } : null,
+                loaded.particle && particle ? { data: loaded.particle, image: particle } : null,
+                background,
+            )
+            player.engineConfiguration = loaded.configuration
+            player.optionValues = Object.fromEntries(player.engineOptions.map(option => [
+                option.name, source.runtime?.options?.[option.name] ?? option.def,
+            ]))
             player.configure(loaded.metadata)
             await player.draw(true)
+            loading = false
             onProgress?.(1)
             player.observer = new ResizeObserver(() => player.resize())
             player.observer.observe(canvas)
@@ -67,8 +68,14 @@ export class WatchPreview extends EventTarget {
         } catch (error) {
             player.dispose()
             throw error
+        } finally {
+            loading = false
+            for (const pending of images) void pending?.then(image => image.close(), () => {})
         }
     }
+    private engineConfiguration: EngineConfiguration = {}
+    private optionValues: Record<string, number> = {}
+    private updatingOptions = false
     private graphics?: Graphics
     private audio: Sound | null = null
     private observer?: ResizeObserver
@@ -108,6 +115,40 @@ export class WatchPreview extends EventTarget {
     }
     set muted(value: boolean) {
         if (this.audio) this.audio.gain.gain.value = value ? 0 : 1
+    }
+    get engineOptions(): Readonly<NonNullable<EngineConfiguration["options"]>> {
+        return this.engineConfiguration.options ?? []
+    }
+    get optionCategories(): Readonly<NonNullable<EngineConfiguration["optionCategories"]>> {
+        return this.engineConfiguration.optionCategories ?? []
+    }
+    getOptions(): Record<string, number> {
+        return { ...this.optionValues }
+    }
+    async setOptions(options: Record<string, number>): Promise<void> {
+        if (!this.engine) throw new Error("The preview was disposed")
+        if (this.updatingOptions) throw new Error("Engine settings are being applied")
+        const changes = Object.entries(options).filter(([name, value]) => {
+            if (!Object.hasOwn(this.optionValues, name)) throw new Error(`Unknown engine option: ${name}`)
+            if (!Number.isFinite(value)) throw new Error(`Invalid value for engine option: ${name}`)
+            return this.optionValues[name] !== value
+        })
+        if (!changes.length) return
+        this.updatingOptions = true
+        const wasPlaying = this.playing
+        this.pause()
+        const transition = this.transition
+        try {
+            const metadata = await this.engine.setOptions(Object.fromEntries(changes))
+            if (this.disposed) return
+            this.optionValues = { ...this.optionValues, ...Object.fromEntries(changes) }
+            this.configure(metadata)
+            await this.seek(this.position)
+            this.dispatchEvent(new Event("optionschange"))
+        } finally {
+            this.updatingOptions = false
+            if (wasPlaying && this.transition === transition) void this.play().catch(error => reportError(this, error))
+        }
     }
     private configure(metadata: EngineMetadata) {
         this.bgmOffset = metadata.bgmOffset
@@ -173,7 +214,7 @@ export class WatchPreview extends EventTarget {
         this.audio?.start(this.position, this.bgmOffset)
     }
     async play() {
-        if (this.disposed || this.playing) return
+        if (this.disposed || this.playing || this.updatingOptions) return
         const transition = ++this.transition
         await this.audio?.ready()
         if (this.disposed || transition !== this.transition) return
@@ -238,7 +279,7 @@ function reportError(player: WatchPreview, error: unknown) {
     player.dispatchEvent(new CustomEvent("error", { detail: error }))
 }
 
-export async function mountWatchPreview(container: HTMLElement, source: PreviewSource, { controls = true, ...options }: MountOptions = {}) {
+export async function mountWatchPreview(container: HTMLElement, source: PreviewSource, { controls = true, settings = true, ...options }: MountOptions = {}) {
     const host = document.createElement("div")
     host.className = "sonolus-next-rush-preview"
     host.style.cssText = "width:100%;height:100%;min-width:0;min-height:0"
@@ -246,13 +287,19 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
     const style = document.createElement("style")
     style.textContent = `
         :host { display:block; color:#e8eaf0; color-scheme:dark; font:12px system-ui,sans-serif }
-        .player { height:100%; display:grid; grid-template-rows:minmax(0,1fr) auto; background:#12141b; overflow:hidden }
+        .player { position:relative; height:100%; display:grid; grid-template-rows:minmax(0,1fr) auto; background:#12141b; overflow:hidden }
         canvas { width:100%; height:100%; display:block; min-width:0; min-height:0 }
         .controls { display:flex; align-items:center; gap:8px; min-width:0; padding:6px 8px }
         button { background:#252a37; color:inherit; font:inherit; border:1px solid #525c72; border-radius:4px; padding:5px 8px }
-        input { flex:1; min-width:0; margin:0; accent-color:#93abff }
+        .controls > input { flex:1; min-width:0; margin:0; accent-color:#93abff }
         output { white-space:nowrap; font-variant-numeric:tabular-nums }
-        @container (max-width:230px) { output { display:none } }
+        .settings summary { cursor:pointer; padding:5px 8px; border:1px solid #525c72; border-radius:4px }
+        .settings-panel { position:absolute; inset:auto 6px 44px auto; width:min(340px, calc(100% - 12px)); max-height:calc(100% - 50px); box-sizing:border-box; overflow:auto; padding:10px; background:#171a22; border:1px solid #525c72; border-radius:6px }
+        .settings-panel fieldset { min-width:0; margin:0 0 8px; border:1px solid #525c72; border-radius:4px }
+        .settings-panel label { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:3px 0 }
+        .settings-panel input[type=range], .settings-panel select { width:40%; min-width:0; accent-color:#93abff }
+        .settings-panel [role=alert] { color:#ffb4b4 }
+        @container (max-width:230px) { .controls > output { display:none } }
     `
     host.style.containerType = "inline-size"
     const view = document.createElement("div")
@@ -276,6 +323,10 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
     }
     player.addEventListener("dispose", () => host.remove(), { once: true })
     playback?.connect(player)
+    if (playback && settings) {
+        const panel = createSettings(player)
+        if (panel) playback.element.append(panel)
+    }
     return player
 }
 

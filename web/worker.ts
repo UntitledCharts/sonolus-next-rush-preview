@@ -38,6 +38,8 @@ scope.addEventListener("message", event => {
                 error: error instanceof Error ? error.message : String(error),
             }),
         )
+    } else if (request.type === "setOptions") {
+        answer(request.id, () => loaded().setOptions(request.options))
     } else {
         answer(request.id, () => loaded().frame(request.time, request.seek))
     }

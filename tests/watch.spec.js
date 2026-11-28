@@ -347,3 +347,45 @@ test("reports load progress and renders without a worker", async ({ page }) => {
     expect(result.seeked).toBeTruthy()
     expect(result.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
 })
+
+test("loads chart and textures concurrently and applies settings from the Next RUSH configuration", async ({ page }) => {
+    await page.goto(base)
+    const initial = await page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        const bytes = new Uint8Array(await (await fetch("/level")).arrayBuffer())
+        let requestTexture
+        const textureRequested = new Promise(resolve => { requestTexture = resolve })
+        const host = document.createElement("div")
+        host.style.cssText = "width:480px;height:270px"
+        document.body.append(host)
+        const player = await mountWatchPreview(host, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: async () => { await textureRequested; return bytes },
+            skin: { data: "/skin", texture: () => { requestTexture(); return "/atlas" } },
+        })
+        window.settingsPlayer = player
+        player.addEventListener("frame", ({ detail }) => { window.settingsDraws = detail.draws })
+        await player.seek(1.75)
+        return { bytes: bytes.byteLength, draws: window.settingsDraws, speed: player.getOptions()["#NOTE_SPEED"] }
+    })
+    expect(initial.bytes).toBeGreaterThan(0)
+    expect(initial.speed).toBe(6)
+    await page.getByText("Settings", { exact: true }).click()
+    const settings = page.getByRole("form", { name: "Engine settings" })
+    const speed = settings.getByRole("slider", { name: "Note speed", exact: true })
+    await expect(speed).toHaveValue("6")
+    expect(await settings.getByRole("checkbox").count()).toBeGreaterThan(0)
+    expect(await settings.getByRole("combobox").count()).toBeGreaterThan(0)
+    await speed.fill("10")
+    await settings.getByRole("button", { name: "Apply" }).click()
+    await expect(settings).not.toBeVisible()
+    const applied = await page.evaluate(() => ({
+        speed: window.settingsPlayer.getOptions()["#NOTE_SPEED"],
+        time: window.settingsPlayer.currentTime,
+        draws: window.settingsDraws,
+    }))
+    expect(applied.speed).toBe(10)
+    expect(applied.time).toBe(1.75)
+    expect(applied.draws).not.toEqual(initial.draws)
+    await page.evaluate(() => window.settingsPlayer.dispose())
+})

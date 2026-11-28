@@ -11,6 +11,7 @@ export interface CreateOptions {
 
 export interface MountOptions extends CreateOptions {
     controls?: boolean
+    settings?: boolean
 }
 
 export interface AtlasSource {
@@ -73,6 +74,25 @@ export interface EngineOptions extends NonNullable<PreviewSource["runtime"]> {
     skin: string[]
     particle: string[]
     effect: string[]
+}
+
+interface EngineOptionBase {
+    name: string
+    title?: string
+    description?: string
+    category?: string
+    def: number
+}
+
+export type EngineOption = EngineOptionBase & (
+    | { type: "slider"; min: number; max: number; step: number }
+    | { type: "toggle" }
+    | { type: "select"; values: string[] }
+)
+
+export interface EngineConfiguration {
+    options?: EngineOption[]
+    optionCategories?: { name: string; title: string }[]
 }
 
 export interface EngineMetadata {

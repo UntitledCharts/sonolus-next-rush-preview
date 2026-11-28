@@ -298,6 +298,13 @@ impl Program {
                 state.enqueue(archetype, values).map_err(Flow::Fault)?;
                 0.0
             }
+            Memory(mode, address) => {
+                let mut values = [0.0; 5];
+                for (&id, value) in args.iter().zip(&mut values) {
+                    *value = eval(state, id)?;
+                }
+                memory(state, mode, address, &values)
+            }
             _ => {
                 let mut values = [0.0; 19];
                 for (&id, value) in args.iter().zip(&mut values) {
@@ -365,7 +372,6 @@ impl Program {
             Trunc => x.trunc(),
             Unlerp => unlerp(),
             UnlerpClamped => clamp(unlerp(), 0.0, 1.0),
-            Memory(mode, address) => memory(state, mode, address, a),
             StreamGetNextKey | StreamGetPreviousKey => y,
             StreamGetValue | StreamHas | AddLifeScheduled | DebugLog | DebugPause => 0.0,
             Judge | JudgeSimple => {
@@ -424,7 +430,7 @@ impl Program {
     }
 }
 
-fn memory(state: &mut State, op: Memory, address: Address, a: &[f32]) -> f32 {
+fn memory(state: &mut State, op: Memory, address: Address, a: &[f32; 5]) -> f32 {
     let id = a[0] as i32;
     if a[0] != id as f32 {
         return 0.0;
@@ -443,10 +449,14 @@ fn memory(state: &mut State, op: Memory, address: Address, a: &[f32]) -> f32 {
             a[3],
         ),
     };
+    if matches!(op, Memory::Set) {
+        state.write(id, i, value);
+        return value;
+    }
     let old = state.read(id, i);
     let next = match op {
         Memory::Get => return old,
-        Memory::Set => value,
+        Memory::Set => unreachable!(),
         Memory::Add => old + value,
         Memory::Subtract => old - value,
         Memory::Multiply => old * value,

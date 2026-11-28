@@ -55,6 +55,12 @@ Style the built-in controls with CSS `::part()`. The available parts are `player
 
 To build your own controls, mount with `mountWatchPreview(container, source, { controls: false })`. Connect your controls to the returned player's `play()`, `pause()`, and `seek(seconds)` methods and read `currentTime`, `duration`, and `paused` to update their state.
 
+### Engine settings
+
+Open **Settings** in the built-in playback controls to edit the engine's sliders, toggles, and select options. The controls come from `EngineConfiguration`. **Apply** rebuilds the engine state at the current playback position using the loaded chart and resources.
+
+Use `source.runtime.options` for initial overrides. To build your own settings UI, read `preview.engineOptions`, `preview.optionCategories`, and `preview.getOptions()`. Call `await preview.setOptions({ "#NOTE_SPEED": 7 })` to apply changes by engine option name. The player emits `optionschange` after applying the settings. Pass `{ settings: false }` to `mountWatchPreview()` to hide the built-in panel.
+
 ### Resource sources
 
 Each engine file, chart, texture, particle file, and audio resource can come from a different source. Pass a relative path, public HTTPS URL, presigned GET URL, `URL`, `Request`, `Response`, `Blob`, `ArrayBuffer`, or `Uint8Array`. A function can supply any of these when the player loads the resource. Use a fresh `Response` for each load, since the player consumes its body.
