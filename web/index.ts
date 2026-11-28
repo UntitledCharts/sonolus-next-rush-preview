@@ -202,6 +202,7 @@ export class WatchPreview extends EventTarget {
     }
     pause() {
         this.transition++
+        this.audio?.release()
         if (!this.playing) return
         this.playing = false
         cancelAnimationFrame(this.request)

@@ -12,6 +12,13 @@ function audioContext() {
     return context
 }
 
+let sessionHolders = 0
+// ios mutes web audio in silent mode unless the session is playback (safari 17+)
+function setAudioSession(type: "auto" | "playback") {
+    const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession
+    if (session) session.type = type
+}
+
 export async function loadAudio(bgm: Uint8Array | null, clips: EngineClip[]) {
     if (!bgm && !clips.length) return null
     const ctx = audioContext()
@@ -33,6 +40,7 @@ export class Sound {
     private active = false
     private startTime = 0
     private anchor = 0
+    private holdsSession = false
 
     constructor(
         private readonly context: AudioContext,
@@ -49,7 +57,16 @@ export class Sound {
         return this.startTime + this.context.currentTime - this.anchor
     }
     async ready() {
+        if (!this.holdsSession) {
+            this.holdsSession = true
+            if (sessionHolders++ === 0) setAudioSession("playback")
+        }
         await this.context.resume()
+    }
+    release() {
+        if (!this.holdsSession) return
+        this.holdsSession = false
+        if (--sessionHolders === 0) setAudioSession("auto")
     }
     private source(buffer: AudioBuffer | undefined, when: number, at: number, loop = false) {
         if (!buffer || at >= buffer.duration) return null
@@ -131,6 +148,7 @@ export class Sound {
     }
     dispose() {
         this.stop()
+        this.release()
         this.gain.disconnect()
     }
 }
