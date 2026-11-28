@@ -1,0 +1,845 @@
+use crate::{
+    data::{self, Archetype, Callback, Configuration, Level, Options, Resource, Result, Watch},
+    particle::{ParticleDraw, ParticleSystem},
+    timing::Timing,
+    vm::Program,
+};
+use serde::Serialize;
+use std::collections::HashMap;
+
+const MAX_ENTITIES: usize = 100_000;
+const MAX_JSON: usize = 96 * 1024 * 1024;
+const IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Preprocess,
+    SpawnTime,
+    DespawnTime,
+    Initialize,
+    Sequential,
+    Parallel,
+    Terminate,
+    UpdateSpawn,
+}
+
+impl Phase {
+    fn callback(self, archetype: &Archetype) -> Option<Callback> {
+        match self {
+            Self::Preprocess => archetype.preprocess,
+            Self::SpawnTime => archetype.spawn_time,
+            Self::DespawnTime => archetype.despawn_time,
+            Self::Initialize => archetype.initialize,
+            Self::Sequential => archetype.update_sequential,
+            Self::Parallel => archetype.update_parallel,
+            Self::Terminate => archetype.terminate,
+            Self::UpdateSpawn => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct Draw {
+    pub sprite: usize,
+    pub quad: [f32; 8],
+    pub z: [f32; 4],
+    pub alpha: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curve: Option<(&'static str, u16, [f32; 4])>,
+    #[serde(skip)]
+    entity: usize,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Audio {
+    pub op: &'static str,
+    pub clip: usize,
+    pub time: f32,
+    pub distance: f32,
+    pub handle: f32,
+}
+
+#[derive(Serialize)]
+pub struct Particle {
+    pub op: &'static str,
+    pub effect: usize,
+    pub handle: f32,
+    pub quad: [f32; 8],
+    pub duration: f32,
+    pub looped: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Frame<'a> {
+    pub draws: &'a [Draw],
+    pub particles: &'a [Particle],
+    pub particle_draws: &'a [ParticleDraw],
+    pub audio: &'a [Audio],
+    pub skin_transform: &'a [f32],
+    pub particle_transform: &'a [f32],
+    pub background: &'a [f32],
+    pub projective: bool,
+}
+
+struct Entity {
+    archetype: usize,
+    memory: Vec<f32>,
+    first: f32,
+    last: f32,
+    active: bool,
+    level: bool,
+}
+
+impl Entity {
+    fn new(archetype: usize, memory: Vec<f32>, level: bool) -> Self {
+        Self {
+            archetype,
+            memory,
+            first: 0.0,
+            last: 0.0,
+            active: false,
+            level,
+        }
+    }
+}
+
+struct Block {
+    stride: usize,
+    values: Vec<f32>,
+}
+
+pub(crate) struct State {
+    pub timing: Timing,
+    globals: HashMap<i32, Vec<f32>>,
+    arrays: [Block; 7],
+    entities: Vec<Entity>,
+    level_count: usize,
+    archetype_count: usize,
+    memory_length: usize,
+    entity: Option<usize>,
+    phase: Phase,
+    pending: Vec<(usize, Vec<f32>)>,
+    temporary: [f32; 4096],
+    temp_end: usize,
+    pub instructions: usize,
+    sprites: HashMap<i32, usize>,
+    effects: HashMap<i32, usize>,
+    clips: HashMap<i32, usize>,
+    draws: Vec<Draw>,
+    audio: Vec<Audio>,
+    particles: Vec<Particle>,
+    audio_handle: u32,
+    particle_handle: u32,
+    random_state: u32,
+}
+
+impl State {
+    fn block(&self, id: i32) -> &[f32] {
+        if id == 10000 {
+            return &self.temporary;
+        }
+        if id == 4000 {
+            return self.entity.map_or(&[], |i| &self.entities[i].memory);
+        }
+        let index = if (4001..=4006).contains(&id) {
+            let Some(entity) = self.entity.filter(|&i| self.entities[i].level) else {
+                return &[];
+            };
+            let block = &self.arrays[(id - 4000) as usize];
+            return &block.values[entity * block.stride..(entity + 1) * block.stride];
+        } else if (4101..=4106).contains(&id) && id != 4104 {
+            Some((id - 4100) as usize)
+        } else {
+            None
+        };
+        if let Some(index) = index {
+            &self.arrays[index].values
+        } else {
+            self.globals.get(&id).map_or(&[], Vec::as_slice)
+        }
+    }
+
+    pub fn read(&self, id: i32, offset: i64) -> f32 {
+        usize::try_from(offset)
+            .ok()
+            .and_then(|i| self.block(id).get(i))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    fn writable(&mut self, id: i32) -> &mut [f32] {
+        use Phase::*;
+        if id == 10000 {
+            return &mut self.temporary;
+        }
+        if id == 4000 && self.phase != UpdateSpawn {
+            return self
+                .entity
+                .map_or(&mut [], |i| &mut self.entities[i].memory);
+        }
+        if (4001..=4006).contains(&id) {
+            let Some(entity) = self.entity.filter(|&i| self.entities[i].level) else {
+                return &mut [];
+            };
+            let allowed = match id {
+                4001 | 4005 | 4006 => self.phase == Preprocess,
+                4002 => matches!(self.phase, Preprocess | Sequential),
+                4004 => self.phase != UpdateSpawn,
+                _ => false,
+            };
+            if allowed {
+                let block = &mut self.arrays[(id - 4000) as usize];
+                return &mut block.values[entity * block.stride..(entity + 1) * block.stride];
+            }
+            return &mut [];
+        }
+        let allowed = match id {
+            1000 | 1005 | 1006 | 2001 | 2003..=2005 | 5000 | 5001 | 4101 | 4105 | 4106 => {
+                self.phase == Preprocess
+            }
+            1002..=1004 | 2000 | 4102 => matches!(self.phase, Preprocess | Sequential),
+            _ => false,
+        };
+        if !allowed {
+            return &mut [];
+        }
+        if (4101..=4106).contains(&id) {
+            &mut self.arrays[(id - 4100) as usize].values
+        } else {
+            self.globals.get_mut(&id).map_or(&mut [], Vec::as_mut_slice)
+        }
+    }
+
+    pub fn write(&mut self, id: i32, offset: i64, value: f32) {
+        if let Ok(offset) = usize::try_from(offset)
+            && let Some(cell) = self.writable(id).get_mut(offset)
+        {
+            *cell = value;
+            if id == 10000 {
+                self.temp_end = self.temp_end.max(offset + 1);
+            }
+        }
+    }
+
+    pub fn copy(&mut self, src: i32, si: i64, dst: i32, di: i64, count: i64) {
+        let start = di.max(0);
+        let end = di
+            .saturating_add(count)
+            .min(self.writable(dst).len() as i64);
+        if start >= end {
+            return;
+        }
+        let values: Vec<_> = (start..end)
+            .map(|i| self.read(src, si.saturating_add(i.saturating_sub(di))))
+            .collect();
+        self.writable(dst)[start as usize..end as usize].copy_from_slice(&values);
+        if dst == 10000 {
+            self.temp_end = self.temp_end.max(end as usize);
+        }
+    }
+
+    pub fn enqueue(&mut self, archetype: usize, memory: Vec<f32>) -> Result<()> {
+        if archetype >= self.archetype_count {
+            return Err(format!("Spawn references unknown archetype {archetype}"));
+        }
+        let count = self.entities.len() + self.pending.len() + 1;
+        if count > MAX_ENTITIES || count * self.memory_length > 16_000_000 {
+            return Err("Watch entity limit exceeded".into());
+        }
+        self.pending.push((archetype, memory));
+        Ok(())
+    }
+
+    pub fn random(&mut self) -> f32 {
+        let mut value = self.random_state;
+        value ^= value << 13;
+        value ^= value >> 17;
+        value ^= value << 5;
+        self.random_state = value;
+        (value >> 8) as f32 / 16_777_216.0
+    }
+
+    fn resource(resources: &HashMap<i32, usize>, id: f32) -> Option<usize> {
+        let i = id as i32;
+        (id == i as f32)
+            .then(|| resources.get(&i).copied())
+            .flatten()
+    }
+
+    pub fn has_skin(&self, id: f32) -> bool {
+        Self::resource(&self.sprites, id).is_some()
+    }
+
+    pub fn has_audio(&self, id: f32) -> bool {
+        Self::resource(&self.clips, id).is_some()
+    }
+
+    pub fn has_particle(&self, id: f32) -> bool {
+        Self::resource(&self.effects, id).is_some()
+    }
+
+    pub fn draw(&mut self, a: &[f32], edge: &'static str) {
+        let Some(sprite) = Self::resource(&self.sprites, a[0]) else {
+            return;
+        };
+        if self.draws.len() >= 65_536 || a[1..].iter().any(|v| !v.is_finite()) || a[10] <= 0.0 {
+            return;
+        }
+        let control_count = edge.len() * 2;
+        let curve = (!edge.is_empty()).then(|| {
+            let mut control = [0.0; 4];
+            control[..control_count].copy_from_slice(&a[12..12 + control_count]);
+            (edge, (a[11] as u16).clamp(1, 128), control)
+        });
+        let at = if curve.is_some() {
+            12 + control_count
+        } else {
+            11
+        };
+        let mut z = [a[9]; 4];
+        for (i, &value) in a[at..].iter().enumerate() {
+            z[i + 1] = value;
+        }
+        self.draws.push(Draw {
+            sprite,
+            quad: a[1..9].try_into().unwrap(),
+            z,
+            alpha: a[10].min(1.0),
+            curve,
+            entity: self.entity.map_or(0, |i| i + 1),
+        });
+    }
+
+    pub fn schedule(&mut self, op: &'static str, id: f32, time: f32, distance: f32) -> f32 {
+        if !time.is_finite() || (op == "play" && self.phase != Phase::Preprocess) {
+            return 0.0;
+        }
+        let (clip, handle) = if op == "stop" {
+            (0, id)
+        } else {
+            let Some(clip) = Self::resource(&self.clips, id) else {
+                return 0.0;
+            };
+            let handle = if op == "loop" {
+                self.audio_handle += 1;
+                self.audio_handle as f32
+            } else {
+                0.0
+            };
+            (clip, handle)
+        };
+        if handle.is_finite() && distance.is_finite() {
+            self.audio.push(Audio {
+                op,
+                clip,
+                time,
+                distance,
+                handle,
+            });
+        }
+        if op == "loop" { handle } else { 0.0 }
+    }
+
+    pub fn spawn_particle(&mut self, a: &[f32]) -> f32 {
+        let Some(effect) = Self::resource(&self.effects, a[0]) else {
+            return 0.0;
+        };
+        if self.particles.len() >= 8192 || a[1..11].iter().any(|v| !v.is_finite()) || a[9] <= 0.0 {
+            return 0.0;
+        }
+        self.particle_handle = self.particle_handle % 16_777_215 + 1;
+        let handle = self.particle_handle as f32;
+        self.particles.push(Particle {
+            op: "spawn",
+            effect,
+            handle,
+            quad: a[1..9].try_into().unwrap(),
+            duration: a[9],
+            looped: a[10] != 0.0,
+        });
+        handle
+    }
+
+    pub fn move_particle(&mut self, handle: f32, quad: &[f32]) {
+        if handle.is_finite() && handle != 0.0 && quad.iter().all(|v| v.is_finite()) {
+            self.particles.push(Particle {
+                op: "move",
+                effect: 0,
+                handle,
+                quad: quad.try_into().unwrap(),
+                duration: 0.0,
+                looped: false,
+            });
+        }
+    }
+
+    pub fn destroy_particle(&mut self, handle: f32) {
+        if handle.is_finite() && handle != 0.0 {
+            self.particles.push(Particle {
+                op: "destroy",
+                effect: 0,
+                handle,
+                quad: [0.0; 8],
+                duration: 0.0,
+                looped: false,
+            });
+        }
+    }
+}
+
+pub struct Runtime {
+    program: Program,
+    state: State,
+    archetypes: Vec<Archetype>,
+    update_spawn: usize,
+    level: Level,
+    configuration: Configuration,
+    options: Options,
+    rom: Vec<f32>,
+    projective: bool,
+    duration: f32,
+    last_time: Option<f32>,
+    prep_audio: Vec<Audio>,
+    particle_system: Option<ParticleSystem>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Metadata<'a> {
+    pub duration: f32,
+    pub bgm_offset: f32,
+    pub audio: &'a [Audio],
+}
+
+fn resource_ids(resources: &[Resource], provided: &[String]) -> HashMap<i32, usize> {
+    let names: HashMap<_, _> = provided
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    resources
+        .iter()
+        .filter_map(|resource| Some((resource.id, *names.get(resource.name.as_str())?)))
+        .collect()
+}
+
+impl Runtime {
+    pub fn new(
+        watch: &[u8],
+        level: &[u8],
+        configuration: &[u8],
+        rom: &[u8],
+        options: &[u8],
+    ) -> Result<Self> {
+        let mut watch: Watch =
+            data::json(watch, MAX_JSON).map_err(|e| format!("EngineWatchData: {e}"))?;
+        let level: Level = data::json(level, MAX_JSON).map_err(|e| format!("LevelData: {e}"))?;
+        let configuration: Configuration = if configuration.is_empty() {
+            Configuration::default()
+        } else {
+            data::json(configuration, MAX_JSON).map_err(|e| format!("EngineConfiguration: {e}"))?
+        };
+        let options: Options = if options.is_empty() {
+            Options::default()
+        } else {
+            data::json(options, MAX_JSON).map_err(|e| format!("Preview options: {e}"))?
+        };
+        let rom = data::unpack(rom, 32 * 1024 * 1024).map_err(|e| format!("EngineRom: {e}"))?;
+        if rom.len() % 4 != 0 {
+            return Err("EngineRom must contain little-endian float32 values".into());
+        }
+        let rom = rom
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| f32::from_le_bytes(bytes))
+            .collect();
+        if level.entities.len() > MAX_ENTITIES {
+            return Err("Level entity limit exceeded".into());
+        }
+        let lengths = [
+            watch.entity_memory_length.unwrap_or(64),
+            watch.entity_data_length.unwrap_or(32),
+            watch.entity_shared_memory_length.unwrap_or(32),
+        ];
+        if lengths.iter().any(|&length| length > 4096)
+            || lengths.iter().sum::<usize>() * level.entities.len() > 16_000_000
+        {
+            return Err("Watch memory limit exceeded".into());
+        }
+        let count = level.entities.len();
+        let mut state = State {
+            timing: Timing::default(),
+            globals: HashMap::from([
+                (2003, vec![0.0; watch.buckets.len() * 6]),
+                (5000, vec![0.0; watch.archetypes.len() * 4]),
+                (5001, vec![1.0; watch.archetypes.len()]),
+            ]),
+            arrays: [0, lengths[1], lengths[2], 3, 3, 1, 4].map(|stride| Block {
+                stride,
+                values: vec![0.0; stride * count],
+            }),
+            entities: Vec::new(),
+            level_count: count,
+            archetype_count: watch.archetypes.len(),
+            memory_length: lengths[0],
+            entity: None,
+            phase: Phase::Preprocess,
+            pending: Vec::new(),
+            temporary: [0.0; 4096],
+            temp_end: 0,
+            instructions: 0,
+            sprites: resource_ids(&watch.skin.sprites, &options.skin),
+            effects: resource_ids(&watch.particle.effects, &options.particle),
+            clips: resource_ids(&watch.effect.clips, &options.effect),
+            draws: Vec::new(),
+            audio: Vec::new(),
+            particles: Vec::new(),
+            audio_handle: 0,
+            particle_handle: 0,
+            random_state: 0x89143a9d,
+        };
+        let archetype_ids: HashMap<_, _> = watch
+            .archetypes
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.name.as_str(), i))
+            .collect();
+        let inactive = watch.archetypes.len();
+        let ids: Vec<_> = level
+            .entities
+            .iter()
+            .map(|entity| {
+                archetype_ids
+                    .get(entity.archetype.as_str())
+                    .copied()
+                    .unwrap_or(inactive)
+            })
+            .collect();
+        if ids.contains(&inactive) {
+            watch.archetypes.push(Archetype::default());
+        }
+        state.timing = Timing::new(&level, &watch.archetypes, &ids)?;
+        let mut runtime = Self {
+            program: Program::new(watch.nodes)?,
+            state,
+            archetypes: watch.archetypes,
+            update_spawn: watch.update_spawn,
+            level,
+            configuration,
+            options,
+            rom,
+            projective: watch.skin.render_mode == "lightweight",
+            duration: 0.0,
+            last_time: None,
+            prep_audio: Vec::new(),
+            particle_system: None,
+        };
+        runtime.prepare(runtime.options.aspect.unwrap_or(16.0 / 9.0), &ids)?;
+        Ok(runtime)
+    }
+
+    fn prepare(&mut self, aspect: f32, ids: &[usize]) -> Result<()> {
+        if !aspect.is_finite() || aspect <= 0.0 {
+            return Err("Aspect ratio must be finite and positive".into());
+        }
+        let state = &mut self.state;
+        for id in [2003, 5000, 5001] {
+            state
+                .globals
+                .get_mut(&id)
+                .unwrap()
+                .fill(if id == 5001 { 1.0 } else { 0.0 });
+        }
+        state.globals.extend([
+            (
+                1000,
+                vec![
+                    0.0,
+                    aspect,
+                    self.options.audio_offset,
+                    self.options.input_offset,
+                    0.0,
+                    -aspect,
+                    aspect,
+                    -1.0,
+                    1.0,
+                ],
+            ),
+            (1001, vec![0.0; 4]),
+            (1002, IDENTITY.to_vec()),
+            (1003, IDENTITY.to_vec()),
+            (
+                1004,
+                vec![-aspect, -1.0, -aspect, 1.0, aspect, 1.0, aspect, -1.0],
+            ),
+            (1005, vec![0.0; 100]),
+            (1006, vec![0.0; 12]),
+            (2000, vec![0.0; 4096]),
+            (2001, vec![0.0; 4096]),
+            (
+                2002,
+                self.configuration
+                    .options
+                    .iter()
+                    .map(|o| *self.options.options.get(&o.name).unwrap_or(&o.def))
+                    .collect(),
+            ),
+            (2004, vec![0.0; 12]),
+            (2005, vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1000.0, 1000.0]),
+            (3000, self.rom.clone()),
+        ]);
+        for (i, ui) in self.configuration.ui.entries().into_iter().enumerate() {
+            if let Some(ui) = ui {
+                let config = state.globals.get_mut(&1006).unwrap();
+                config[i * 2] = ui.scale;
+                config[i * 2 + 1] = ui.alpha;
+            }
+        }
+        state.entities.clear();
+        state.pending.clear();
+        state.audio.clear();
+        state.particles.clear();
+        state.draws.clear();
+        state.audio_handle = 0;
+        state.particle_handle = 0;
+        state.random_state = 0x89143a9d;
+        for array in &mut state.arrays {
+            array.values.fill(0.0);
+        }
+
+        let mut names = HashMap::new();
+        for (i, entity) in self.level.entities.iter().enumerate() {
+            if let Some(name) = &entity.name
+                && names.insert(name.as_str(), i).is_some()
+            {
+                return Err(format!("Duplicate level entity name {name}"));
+            }
+        }
+        for (i, (&archetype, entity)) in ids.iter().zip(&self.level.entities).enumerate() {
+            state
+                .entities
+                .push(Entity::new(archetype, vec![0.0; state.memory_length], true));
+            state.arrays[3].values[i * 3..i * 3 + 3].copy_from_slice(&[
+                i as f32,
+                archetype as f32,
+                0.0,
+            ]);
+            state.arrays[4].values[i * 3 + 1] = -1.0;
+            let block = &mut state.arrays[1];
+            for import in &self.archetypes[archetype].imports {
+                if import.index >= block.stride {
+                    return Err(format!("Import {} is outside EntityData", import.name));
+                }
+                let datum = entity.data.iter().find(|datum| datum.name == import.name);
+                let value = match datum {
+                    Some(datum) if datum.reference.is_some() => {
+                        let reference = datum.reference.as_deref().unwrap();
+                        *names
+                            .get(reference)
+                            .ok_or_else(|| format!("Unknown level entity reference {reference}"))?
+                            as f32
+                    }
+                    Some(datum) => datum.value.unwrap_or(import.def),
+                    None => import.def,
+                };
+                block.values[i * block.stride + import.index] = value;
+            }
+        }
+        self.state.instructions = 0;
+        self.run_phase(Phase::Preprocess, (0..self.state.level_count).collect())?;
+        self.admit(0)?;
+        self.last_time = None;
+        self.prep_audio = std::mem::take(&mut self.state.audio);
+        let from_beat = self
+            .level
+            .entities
+            .iter()
+            .flat_map(|entity| entity.data.iter())
+            .filter(|datum| datum.name == "#BEAT")
+            .filter_map(|datum| datum.value)
+            .map(|beat| self.state.timing.beat_time(beat) as f32);
+        let from_input = self.state.arrays[4]
+            .values
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|input| input[1] >= 0.0)
+            .map(|input| input[0]);
+        let last_chart_time = from_beat
+            .chain(from_input)
+            .filter(|t| t.is_finite())
+            .reduce(f32::max);
+        let last = last_chart_time.unwrap_or_else(|| {
+            self.state
+                .entities
+                .iter()
+                .map(|entity| entity.last)
+                .filter(|t| t.is_finite())
+                .fold(0.0_f32, f32::max)
+        });
+        self.duration = self
+            .options
+            .duration
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(last.max(0.0) + 1.0);
+        Ok(())
+    }
+
+    fn run_phase(&mut self, phase: Phase, entities: Vec<usize>) -> Result<()> {
+        let mut entries: Vec<_> = entities
+            .into_iter()
+            .filter_map(|i| {
+                Some((
+                    i,
+                    phase.callback(&self.archetypes[self.state.entities[i].archetype])?,
+                ))
+            })
+            .collect();
+        if matches!(
+            phase,
+            Phase::Preprocess | Phase::SpawnTime | Phase::DespawnTime | Phase::Sequential
+        ) {
+            entries.sort_by(|a, b| a.1.order.total_cmp(&b.1.order).then_with(|| a.0.cmp(&b.0)));
+        }
+        for (entity, callback) in entries {
+            let result = self.run(phase, Some(entity), callback.index)?;
+            match phase {
+                Phase::SpawnTime => self.state.entities[entity].first = result,
+                Phase::DespawnTime => self.state.entities[entity].last = result,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, phase: Phase, entity: Option<usize>, node: usize) -> Result<f32> {
+        let state = &mut self.state;
+        state.entity = entity;
+        state.phase = phase;
+        state.temporary[..state.temp_end].fill(0.0);
+        state.temp_end = 0;
+        self.program.run(node, state).map_err(|e| {
+            let name = entity.map_or("updateSpawn", |i| {
+                self.archetypes[state.entities[i].archetype].name.as_str()
+            });
+            format!("{name} at node {node}: {e}")
+        })
+    }
+
+    fn admit(&mut self, first: usize) -> Result<()> {
+        let state = &mut self.state;
+        let pending = std::mem::take(&mut state.pending);
+        for (archetype, mut values) in pending {
+            values.resize(state.memory_length, 0.0);
+            state.entities.push(Entity::new(archetype, values, false));
+        }
+        let range = first..state.entities.len();
+        self.run_phase(Phase::SpawnTime, range.clone().collect())?;
+        self.run_phase(Phase::DespawnTime, range.collect())?;
+        Ok(())
+    }
+
+    pub fn load_particles(&mut self, data: &[u8]) -> Result<()> {
+        self.particle_system = if data.is_empty() {
+            None
+        } else {
+            Some(ParticleSystem::new(data)?)
+        };
+        Ok(())
+    }
+
+    pub fn resize(&mut self, aspect: f32) -> Result<()> {
+        let ids: Vec<_> = self.state.entities[..self.state.level_count]
+            .iter()
+            .map(|e| e.archetype)
+            .collect();
+        if let Some(system) = &mut self.particle_system {
+            system.clear();
+        }
+        self.prepare(aspect, &ids)
+    }
+
+    pub fn metadata(&self) -> Metadata<'_> {
+        Metadata {
+            duration: self.duration,
+            bgm_offset: self.level.bgm_offset,
+            audio: &self.prep_audio,
+        }
+    }
+
+    pub fn frame(&mut self, time: f32, seek: bool) -> Result<Frame<'_>> {
+        if !time.is_finite() {
+            return Err("Preview time must be finite".into());
+        }
+        let skip = seek || self.last_time.is_none_or(|last| time < last);
+        let delta = if skip {
+            0.0
+        } else {
+            time - self.last_time.unwrap()
+        };
+        let scaled = self.state.timing.scale(time).0;
+        self.state
+            .globals
+            .get_mut(&1001)
+            .unwrap()
+            .copy_from_slice(&[time, delta, scaled, if skip { 1.0 } else { 0.0 }]);
+        self.state.instructions = 0;
+        self.state.draws.clear();
+        self.state.audio.clear();
+        self.state.particles.clear();
+        self.last_time = Some(time);
+        if !self.state.pending.is_empty() {
+            self.admit(self.state.entities.len())?;
+        }
+        let at = self.run(Phase::UpdateSpawn, None, self.update_spawn)?;
+        let mut leaving = Vec::new();
+        let mut entering = Vec::new();
+        let mut active = Vec::new();
+        for (i, e) in self.state.entities.iter().enumerate() {
+            if at >= e.first && at < e.last {
+                active.push(i);
+                if !e.active {
+                    entering.push(i);
+                }
+            } else if e.active {
+                leaving.push(i);
+            }
+        }
+        self.run_phase(Phase::Terminate, leaving.clone())?;
+        for (list, on) in [(&leaving, false), (&entering, true)] {
+            for &i in list {
+                let e = &mut self.state.entities[i];
+                e.active = on;
+                if e.level {
+                    self.state.arrays[3].values[i * 3 + 2] = if on { 1.0 } else { 0.0 };
+                }
+            }
+        }
+        self.run_phase(Phase::Initialize, entering)?;
+        self.run_phase(Phase::Sequential, active.clone())?;
+        self.run_phase(Phase::Parallel, active)?;
+        self.state.draws.sort_by(|a, b| {
+            a.z[0]
+                .total_cmp(&b.z[0])
+                .then_with(|| a.entity.cmp(&b.entity))
+        });
+        let particle_draws = self.particle_system.as_mut().map_or(&[][..], |system| {
+            system.frame(time, skip, &self.state.particles)
+        });
+        Ok(Frame {
+            draws: &self.state.draws,
+            particles: &self.state.particles,
+            particle_draws,
+            audio: &self.state.audio,
+            skin_transform: self.state.block(1002),
+            particle_transform: self.state.block(1003),
+            background: self.state.block(1004),
+            projective: self.projective,
+        })
+    }
+}

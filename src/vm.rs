@@ -1,0 +1,454 @@
+use crate::{
+    data::{RawNode, Result},
+    math::{Ease, clamp, lerp},
+    runtime::State,
+};
+
+#[derive(Clone, Copy)]
+enum Address {
+    Direct,
+    Shifted,
+    Pointed,
+}
+
+#[derive(Clone, Copy)]
+enum Memory {
+    Get,
+    Set,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Mod,
+    Rem,
+    Power,
+    Increment(bool),
+    Decrement(bool),
+}
+
+macro_rules! operations {
+    ($($name:ident: $min:literal $(..= $max:literal)?),*; $($variable:ident: $low:literal),* $(,)?) => {
+        #[derive(Clone, Copy)]
+        enum Op {
+            $($name,)* $($variable,)*
+            Memory(Memory, Address),
+            Ease(Ease),
+        }
+
+        fn opcode(name: &str) -> Option<(Op, usize, usize)> {
+            let result = match name {
+                $(stringify!($name) => (Op::$name, $min, [$min $(, $max)?].into_iter().last().unwrap()),)*
+                $(stringify!($variable) => (Op::$variable, $low, usize::MAX),)*
+                _ => return memory_opcode(name).or_else(|| Some((Op::Ease(Ease::parse(name)?), 1, 1))),
+            };
+            Some(result)
+        }
+    };
+}
+
+operations! {
+    Abs:1, AddLifeScheduled:2, Arccos:1, Arcsin:1, Arctan:1, Arctan2:2,
+    BeatToBPM:1, BeatToStartingBeat:1, BeatToStartingTime:1, BeatToTime:1,
+    Block:1, Break:2, Ceil:1, Clamp:3, Copy:5, Cos:1, Cosh:1, DebugLog:1, DebugPause:0,
+    Degree:1, DestroyParticleEffect:1, DoWhile:2,
+    Draw:11..=14, DrawCurvedB:14..=17, DrawCurvedBT:16..=19, DrawCurvedL:14..=17,
+    DrawCurvedLR:16..=19, DrawCurvedR:14..=17, DrawCurvedT:14..=17,
+    Equal:2, Floor:1, Frac:1, Greater:2, GreaterOr:2,
+    HasEffectClip:1, HasParticleEffect:1, HasSkinSprite:1, If:3,
+    Judge:8, JudgeSimple:5, Lerp:3, LerpClamped:3, Less:2, LessOr:2, Log:1,
+    Max:2, Min:2, MoveParticleEffect:9, Negate:1, Not:1, NotEqual:2,
+    PlayScheduled:3, PlayLoopedScheduled:2, Radian:1, Random:2, RandomInteger:2,
+    Remap:5, RemapClamped:5, Round:1, Sign:1, Sin:1, Sinh:1, SpawnParticleEffect:11,
+    StopLoopedScheduled:2, StreamGetNextKey:2, StreamGetPreviousKey:2, StreamGetValue:2, StreamHas:2,
+    Tan:1, Tanh:1, TimeToScaledTime:1, TimeToStartingScaledTime:1, TimeToStartingTime:1, TimeToTimeScale:1,
+    Trunc:1, Unlerp:3, UnlerpClamped:3, While:2;
+    Add:0, And:0, Divide:0, Execute:0, Execute0:0, JumpLoop:1, Mod:0, Multiply:0, Or:0, Power:0,
+    Rem:0, Spawn:1, Subtract:0, Switch:1, SwitchInteger:1, SwitchIntegerWithDefault:2, SwitchWithDefault:2
+}
+
+fn memory_opcode(name: &str) -> Option<(Op, usize, usize)> {
+    let (name, address, argc) = if let Some(name) = name.strip_suffix("Shifted") {
+        (name, Address::Shifted, 4)
+    } else if let Some(name) = name.strip_suffix("Pointed") {
+        (name, Address::Pointed, 3)
+    } else {
+        (name, Address::Direct, 2)
+    };
+    let (mode, argc) = match name {
+        "Get" => (Memory::Get, argc),
+        "IncrementPre" => (Memory::Increment(true), argc),
+        "IncrementPost" => (Memory::Increment(false), argc),
+        "DecrementPre" => (Memory::Decrement(true), argc),
+        "DecrementPost" => (Memory::Decrement(false), argc),
+        "Set" => (Memory::Set, argc + 1),
+        "SetAdd" => (Memory::Add, argc + 1),
+        "SetSubtract" => (Memory::Subtract, argc + 1),
+        "SetMultiply" => (Memory::Multiply, argc + 1),
+        "SetDivide" => (Memory::Divide, argc + 1),
+        "SetMod" => (Memory::Mod, argc + 1),
+        "SetRem" => (Memory::Rem, argc + 1),
+        "SetPower" => (Memory::Power, argc + 1),
+        _ => return None,
+    };
+    Some((Op::Memory(mode, address), argc, argc))
+}
+
+enum Node {
+    Value(f32),
+    Call(Op, Box<[usize]>),
+}
+
+pub struct Program {
+    nodes: Vec<Node>,
+}
+
+enum Flow {
+    Break(usize, f32),
+    Fault(String),
+}
+
+type Eval = std::result::Result<f32, Flow>;
+
+fn flag(value: bool) -> f32 {
+    if value { 1.0 } else { 0.0 }
+}
+
+fn modulo(a: f32, b: f32) -> f32 {
+    a - (a / b).floor() * b
+}
+
+impl Program {
+    pub fn new(nodes: Vec<RawNode>) -> Result<Self> {
+        let count = nodes.len();
+        let nodes = nodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, node)| {
+                Ok(match node {
+                    RawNode::Value { value } => Node::Value(value),
+                    RawNode::Call { func, args } => {
+                        let (op, min, max) = opcode(&func).ok_or_else(|| {
+                            format!("Unsupported Watch instruction {func} at node {i}")
+                        })?;
+                        if !(min..=max).contains(&args.len()) || args.iter().any(|&x| x >= count) {
+                            return Err(format!("Invalid arguments to {func} at node {i}"));
+                        }
+                        Node::Call(op, args.into_boxed_slice())
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { nodes })
+    }
+
+    pub fn run(&self, index: usize, state: &mut State) -> Result<f32> {
+        match self.eval(index, state, 0) {
+            Ok(value) => Ok(value),
+            Err(Flow::Fault(message)) => Err(message),
+            Err(Flow::Break(_, _)) => Err("Break escaped the Watch callback".into()),
+        }
+    }
+
+    fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
+        state.instructions += 1;
+        if state.instructions > 25_000_000 || depth > 256 {
+            return Err(Flow::Fault("Watch execution limit exceeded".into()));
+        }
+        let (op, args) = match self.nodes.get(node) {
+            Some(Node::Value(value)) => return Ok(*value),
+            Some(Node::Call(op, args)) => (*op, args.as_ref()),
+            None => return Err(Flow::Fault(format!("Missing callback node {node}"))),
+        };
+        let eval = |state: &mut State, id| self.eval(id, state, depth + 1);
+        use Op::*;
+        Ok(match op {
+            If => {
+                let condition = eval(state, args[0])?;
+                eval(state, args[if condition != 0.0 { 1 } else { 2 }])?
+            }
+            And | Or => {
+                let find = matches!(op, Or);
+                let mut last = flag(!find);
+                for &arg in args {
+                    let value = eval(state, arg)?;
+                    last = value;
+                    if (value != 0.0) == find {
+                        return Ok(value);
+                    }
+                }
+                last
+            }
+            Execute | Execute0 => {
+                let mut value = 0.0;
+                for &arg in args {
+                    value = eval(state, arg)?;
+                }
+                if matches!(op, Execute) { value } else { 0.0 }
+            }
+            Block => match eval(state, args[0]) {
+                Ok(result) => result,
+                Err(Flow::Break(1, value)) => value,
+                Err(Flow::Break(count, value)) => {
+                    return Err(Flow::Break(count.saturating_sub(1), value));
+                }
+                Err(error) => return Err(error),
+            },
+            Break => {
+                let count = eval(state, args[0])? as usize;
+                let value = eval(state, args[1])?;
+                return Err(Flow::Break(count, value));
+            }
+            While | DoWhile => {
+                let (test, body) = if matches!(op, DoWhile) {
+                    eval(state, args[0])?;
+                    (args[1], args[0])
+                } else {
+                    (args[0], args[1])
+                };
+                while eval(state, test)? != 0.0 {
+                    eval(state, body)?;
+                }
+                0.0
+            }
+            JumpLoop => {
+                let mut next = 0;
+                loop {
+                    let Some(&branch) = args.get(next) else {
+                        break 0.0;
+                    };
+                    let value = eval(state, branch)?;
+                    if next == args.len() - 1 {
+                        break value;
+                    }
+                    let index = value as usize;
+                    if value != index as f32 {
+                        break 0.0;
+                    }
+                    next = index;
+                }
+            }
+            Switch | SwitchWithDefault | SwitchInteger | SwitchIntegerWithDefault => {
+                let key = eval(state, args[0])?;
+                let branches = &args[1..];
+                let (branches, default) =
+                    if matches!(op, SwitchWithDefault | SwitchIntegerWithDefault) {
+                        let (&default, rest) = branches.split_last().unwrap();
+                        (rest, Some(default))
+                    } else {
+                        (branches, None)
+                    };
+                let branch = if matches!(op, SwitchInteger | SwitchIntegerWithDefault) {
+                    let i = key as usize;
+                    branches.get(i).copied().filter(|_| i as f32 == key)
+                } else {
+                    let mut found = None;
+                    for pair in branches.as_chunks::<2>().0 {
+                        if eval(state, pair[0])? == key {
+                            found = Some(pair[1]);
+                            break;
+                        }
+                    }
+                    found
+                };
+                match branch.or(default) {
+                    Some(branch) => eval(state, branch)?,
+                    None => 0.0,
+                }
+            }
+            Add | Subtract | Multiply | Divide | Mod | Rem | Power => {
+                let (&first, rest) = match args.split_first() {
+                    Some(parts) => parts,
+                    None => return Ok(flag(matches!(op, Multiply | Divide | Power))),
+                };
+                let mut value = eval(state, first)?;
+                for &arg in rest {
+                    let b = eval(state, arg)?;
+                    value = match op {
+                        Add => value + b,
+                        Subtract => value - b,
+                        Multiply => value * b,
+                        Divide => value / b,
+                        Mod => modulo(value, b),
+                        Rem => value % b,
+                        _ => value.powf(b),
+                    };
+                }
+                value
+            }
+            Spawn => {
+                let archetype = eval(state, args[0])? as usize;
+                if args.len() > 4097 {
+                    return Err(Flow::Fault("Spawn has too many arguments".into()));
+                }
+                let values = args[1..]
+                    .iter()
+                    .map(|&id| eval(state, id))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                state.enqueue(archetype, values).map_err(Flow::Fault)?;
+                0.0
+            }
+            _ => {
+                let mut values = [0.0; 19];
+                for (&id, value) in args.iter().zip(&mut values) {
+                    *value = eval(state, id)?;
+                }
+                self.eager(op, &values, args.len(), state)
+            }
+        })
+    }
+
+    fn eager(&self, op: Op, a: &[f32; 19], count: usize, state: &mut State) -> f32 {
+        use Op::*;
+        let [x, y, z, w, q, ..] = *a;
+        let unlerp = || (z - x) / (y - x);
+        match op {
+            Abs => x.abs(),
+            Arccos => x.acos(),
+            Arcsin => x.asin(),
+            Arctan => x.atan(),
+            Arctan2 => x.atan2(y),
+            BeatToBPM => state.timing.bpm(x).0,
+            BeatToStartingBeat => state.timing.bpm(x).1,
+            BeatToStartingTime => state.timing.bpm(x).2,
+            BeatToTime => state.timing.beat_time(x) as f32,
+            Ceil => x.ceil(),
+            Clamp => clamp(x, y, z),
+            Cos => x.cos(),
+            Cosh => x.cosh(),
+            Copy => {
+                state.copy(x as i32, y as i64, z as i32, w as i64, q as i64);
+                0.0
+            }
+            Degree => x.to_degrees(),
+            Ease(ease) => ease.at(x),
+            Equal => flag(x == y),
+            Floor => x.floor(),
+            Frac => x - x.floor(),
+            Greater => flag(x > y),
+            GreaterOr => flag(x >= y),
+            Less => flag(x < y),
+            LessOr => flag(x <= y),
+            Lerp => lerp(x, y, z),
+            LerpClamped => lerp(x, y, clamp(z, 0.0, 1.0)),
+            Log => x.ln(),
+            Min => x.min(y),
+            Max => x.max(y),
+            Negate => -x,
+            Not => flag(x == 0.0),
+            NotEqual => flag(x != y),
+            Radian => x.to_radians(),
+            Random => lerp(x, y, state.random()),
+            RandomInteger => x.trunc() + ((y.trunc() - x.trunc()) * state.random()).floor(),
+            Remap => lerp(z, w, (q - x) / (y - x)),
+            RemapClamped => lerp(z, w, clamp((q - x) / (y - x), 0.0, 1.0)),
+            Round => x.round_ties_even(),
+            Sign => flag(x > 0.0) - flag(x < 0.0),
+            Sin => x.sin(),
+            Sinh => x.sinh(),
+            Tan => x.tan(),
+            Tanh => x.tanh(),
+            TimeToScaledTime => state.timing.scale(x).0,
+            TimeToTimeScale => state.timing.scale(x).1,
+            TimeToStartingTime => state.timing.scale(x).2,
+            TimeToStartingScaledTime => state.timing.scale(x).3,
+            Trunc => x.trunc(),
+            Unlerp => unlerp(),
+            UnlerpClamped => clamp(unlerp(), 0.0, 1.0),
+            Memory(mode, address) => memory(state, mode, address, a),
+            StreamGetNextKey | StreamGetPreviousKey => y,
+            StreamGetValue | StreamHas | AddLifeScheduled | DebugLog | DebugPause => 0.0,
+            Judge | JudgeSimple => {
+                let d = x - y;
+                if matches!(op, JudgeSimple) {
+                    if d.abs() <= z {
+                        1.0
+                    } else if d.abs() <= w {
+                        2.0
+                    } else if d.abs() <= q {
+                        3.0
+                    } else {
+                        0.0
+                    }
+                } else if d >= z && d <= w {
+                    1.0
+                } else if d >= q && d <= a[5] {
+                    2.0
+                } else if d >= a[6] && d <= a[7] {
+                    3.0
+                } else {
+                    0.0
+                }
+            }
+            HasSkinSprite => flag(state.has_skin(x)),
+            HasEffectClip => flag(state.has_audio(x)),
+            HasParticleEffect => flag(state.has_particle(x)),
+            Draw | DrawCurvedB | DrawCurvedBT | DrawCurvedL | DrawCurvedLR | DrawCurvedR
+            | DrawCurvedT => {
+                let curve = match op {
+                    DrawCurvedB => "B",
+                    DrawCurvedBT => "BT",
+                    DrawCurvedL => "L",
+                    DrawCurvedLR => "LR",
+                    DrawCurvedR => "R",
+                    DrawCurvedT => "T",
+                    _ => "",
+                };
+                state.draw(&a[..count], curve);
+                0.0
+            }
+            PlayScheduled => state.schedule("play", x, y, z),
+            PlayLoopedScheduled => state.schedule("loop", x, y, 0.0),
+            StopLoopedScheduled => state.schedule("stop", x, y, 0.0),
+            SpawnParticleEffect => state.spawn_particle(a),
+            MoveParticleEffect => {
+                state.move_particle(x, &a[1..9]);
+                0.0
+            }
+            DestroyParticleEffect => {
+                state.destroy_particle(x);
+                0.0
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn memory(state: &mut State, op: Memory, address: Address, a: &[f32]) -> f32 {
+    let id = a[0] as i32;
+    if a[0] != id as f32 {
+        return 0.0;
+    }
+    let i = i64::from(a[1] as i32);
+    let (id, i, value) = match address {
+        Address::Direct => (id, i, a[2]),
+        Address::Shifted => (
+            id,
+            i + i64::from(a[2] as i32) * i64::from(a[3] as i32),
+            a[4],
+        ),
+        Address::Pointed => (
+            state.read(id, i) as i32,
+            i64::from(state.read(id, i + 1) as i32) + i64::from(a[2] as i32),
+            a[3],
+        ),
+    };
+    let old = state.read(id, i);
+    let next = match op {
+        Memory::Get => return old,
+        Memory::Set => value,
+        Memory::Add => old + value,
+        Memory::Subtract => old - value,
+        Memory::Multiply => old * value,
+        Memory::Divide => old / value,
+        Memory::Mod => modulo(old, value),
+        Memory::Rem => old % value,
+        Memory::Power => old.powf(value),
+        Memory::Increment(_) => old + 1.0,
+        Memory::Decrement(_) => old - 1.0,
+    };
+    state.write(id, i, next);
+    match op {
+        Memory::Increment(true) | Memory::Decrement(true) => old,
+        _ => next,
+    }
+}
