@@ -141,4 +141,8 @@ Run `npm run hooks` to install the local pre-push hook. It runs the same checks 
 
 ## Release
 
-After a successful check, GitHub Actions uploads the npm tarball and the static web ZIP as the `sonolus-next-rush-preview` artifact. To prepare a release, push a version tag such as `v0.1.0`. The workflow creates a draft GitHub release and attaches both files. Publish the draft from GitHub after the workflow completes.
+After a successful check, GitHub Actions uploads the npm tarball and the static web ZIP as the `sonolus-next-rush-preview` artifact.
+
+Publish a GitHub release with the tag you want to build. The workflow builds that tag and uploads both files to the same release, replacing any assets with the same names. To rebuild an existing release, run **Check and build renderer** from the Actions tab and enter its tag in `release_tag`.
+
+If the repository uses immutable releases, push a version tag such as `v0.1.0` first. The workflow creates a draft with both files attached. Publish the draft after the workflow completes.
