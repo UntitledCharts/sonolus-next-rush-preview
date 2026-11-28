@@ -1,39 +1,60 @@
 import { read } from "./assets.js"
+import type { Bridge } from "./assets.js"
+import type { AudioEvent, EffectSource, ResourceSource } from "./types.js"
 
-let context
+interface EffectClip {
+    name: string
+    filename: string
+}
+
+interface SoundClip {
+    name: string
+    buffer: AudioBuffer
+}
+
+let context: AudioContext | undefined
 function audioContext() {
     context ??= new AudioContext()
     return context
 }
 
-export async function loadAudio(vm, effect, bgm) {
+export async function loadAudio(vm: Bridge, effect?: EffectSource, bgm?: ResourceSource) {
     if (!effect && !bgm) return null
     const ctx = audioContext()
-    const decode = bytes => ctx.decodeAudioData(bytes.slice().buffer)
-    const [music, definition, archive] = await Promise.all([
+    const decode = (bytes: Uint8Array<ArrayBuffer>) => ctx.decodeAudioData(bytes.slice().buffer)
+    const [music, clips] = await Promise.all([
         bgm ? read(bgm).then(decode) : null,
-        effect ? read(effect.data).then(vm.json) : null,
-        effect ? read(effect.audio) : null,
+        effect ? loadClips(effect) : [],
     ])
-    const clips = await Promise.all((definition?.clips ?? []).map(async ({ name, filename }) => ({
-        name, buffer: await decode(vm.clip(archive, filename)),
-    })))
     return new Sound(ctx, music, clips)
+
+    async function loadClips(effect: EffectSource) {
+        const [definition, archive] = await Promise.all([read(effect.data), read(effect.audio)])
+        const data = vm.json<{ clips?: EffectClip[] } | null>(definition)
+        return Promise.all((data?.clips ?? []).map(async ({ name, filename }) => ({
+            name, buffer: await decode(vm.clip(archive, filename)),
+        })))
+    }
 }
 
-class Sound {
-    constructor(context, music, clips) {
-        this.context = context
-        this.music = music
-        this.clips = clips
+export class Sound {
+    readonly gain: GainNode
+    private readonly playing = new Set<AudioBufferSourceNode>()
+    private readonly loops = new Map<number, AudioBufferSourceNode>()
+    private readonly counter = new Map<number, number>()
+    private events: AudioEvent[] = []
+    private index = 0
+    private active = false
+    private startTime = 0
+    private anchor = 0
+
+    constructor(
+        private readonly context: AudioContext,
+        private readonly music: AudioBuffer | null,
+        readonly clips: SoundClip[],
+    ) {
         this.gain = context.createGain()
         this.gain.connect(context.destination)
-        this.playing = new Set()
-        this.loops = new Map()
-        this.events = []
-        this.index = 0
-        this.active = false
-        this.counter = new Map()
     }
     get end() {
         return this.music?.duration
@@ -44,7 +65,7 @@ class Sound {
     async ready() {
         await this.context.resume()
     }
-    source(buffer, when, at, loop = false) {
+    private source(buffer: AudioBuffer | undefined, when: number, at: number, loop = false) {
         if (!buffer || at >= buffer.duration) return null
         const source = this.context.createBufferSource()
         source.buffer = buffer
@@ -58,7 +79,7 @@ class Sound {
         source.start(when, at)
         return source
     }
-    start(time, bgmOffset) {
+    start(time: number, bgmOffset: number) {
         this.stop()
         this.startTime = time
         this.anchor = this.context.currentTime
@@ -66,7 +87,7 @@ class Sound {
         this.counter.clear()
         const offset = time + bgmOffset
         if (this.music) this.source(this.music, this.anchor + Math.max(0, -offset), Math.max(0, offset))
-        const currentLoops = new Map()
+        const currentLoops = new Map<number, AudioEvent>()
         this.index = 0
         while (this.index < this.events.length && this.events[this.index].time < time) {
             const event = this.events[this.index++]
@@ -76,10 +97,10 @@ class Sound {
         for (const event of currentLoops.values()) this.schedule(event)
         this.update()
     }
-    setEvents(events) {
+    setEvents(events: AudioEvent[]) {
         this.events = [...events].sort((a, b) => a.time - b.time)
     }
-    schedule(event) {
+    private schedule(event: AudioEvent) {
         const { handle, time, clip, op, distance } = event
         const when = this.anchor + time - this.startTime
         const now = this.context.currentTime
@@ -108,7 +129,7 @@ class Sound {
             }
         }
     }
-    update(events = []) {
+    update(events: AudioEvent[] = []) {
         if (!this.active) return
         const until = this.time + 0.15
         while (this.index < this.events.length && this.events[this.index].time <= until) {

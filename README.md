@@ -1,17 +1,17 @@
-# Sonolus Watch Preview
+# sonolus-next-rush-preview
 
 A web chart player that runs compiled Sonolus Watch engines and LevelData in Rust and WebAssembly. The supplied engine defines how notes, slides, stages, and timing behave. The player supports Watch mode for chart autoplay and requires a browser with WebAssembly and WebGL 2.
 
 ## Embed the player
 
-Install the built package and mount the player in the browser. In Next.js, call `mountWatchPreview()` in a Client Component effect and call `dispose()` when it unmounts.
+Download the `.tgz` from [GitHub Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases), install it with `npm install ./untitledcharts-sonolus-next-rush-preview-0.1.0.tgz`, and mount the player in the browser. In Next.js, call `mountWatchPreview()` in a Client Component effect and call `dispose()` when it unmounts.
 
 ```html
 <div id="chart-preview" style="width:100%;height:300px"></div>
 ```
 
 ```js
-import { mountWatchPreview } from "@untitledcharts/sonolus-watch-preview"
+import { mountWatchPreview } from "@untitledcharts/sonolus-next-rush-preview"
 
 const source = {
     watch: "/sonolus/EngineWatchData",
@@ -32,6 +32,18 @@ The `sonolus-next-rush-engine` npm package exports the engine files by the names
 The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At chart time `t`, the BGM plays from `t + bgmOffset`. A negative BGM position delays playback until it reaches zero. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
 
 Use `WatchPreview.create(canvas, source)` to connect your own controls. The player provides `play()`, `pause()`, and `seek(seconds)` and emits `timeupdate`, `seeked`, and `ended` events. Set engine options by name in `source.runtime.options`.
+
+### Customize playback controls
+
+Style the built-in controls with CSS `::part()`. The available parts are `player`, `canvas`, `controls`, `play-toggle`, `timeline`, and `time-display`.
+
+```css
+.sonolus-next-rush-preview::part(timeline) {
+    accent-color: #f46c91;
+}
+```
+
+To build your own controls, mount with `mountWatchPreview(container, source, { controls: false })`. Connect your controls to the returned player's `play()`, `pause()`, and `seek(seconds)` methods and read `currentTime`, `duration`, and `paused` to update their state.
 
 ### Resource sources
 
@@ -59,13 +71,13 @@ For an authenticated resource endpoint, pass a `Request` with the headers or cre
 
 ## UntitledCharts SvelteKit frontend
 
-In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the built package with `bun add ./untitledcharts-sonolus-watch-preview-0.1.0.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object.
+In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the built package with `bun add ./untitledcharts-sonolus-next-rush-preview-0.1.0.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object.
 
 ```svelte
 <script lang="ts">
     import { onMount } from "svelte"
-    import { mountWatchPreview, type PreviewSource, type WatchPreview } from "@untitledcharts/sonolus-watch-preview"
-    import wasm from "@untitledcharts/sonolus-watch-preview/wasm?url"
+    import { mountWatchPreview, type PreviewSource, type WatchPreview } from "@untitledcharts/sonolus-next-rush-preview"
+    import wasm from "@untitledcharts/sonolus-next-rush-preview/wasm?url"
 
     let { source }: { source: PreviewSource } = $props()
     let host: HTMLDivElement
@@ -95,7 +107,7 @@ In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the
 
 ## Python hosting with FastAPI
 
-UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus-server-web-fastapi) serves its `dist/` directory at `<prefix>/dist/`. After building the player, copy `web/*.js` and `web/sonolus_watch_preview.wasm` into the FastAPI project’s `dist/watch-preview/` directory. In that directory, save the resource URLs in `assets.json` using the same keys as `source` above, and add this `index.html`.
+UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus-server-web-fastapi) serves its `dist/` directory at `<prefix>/dist/`. Extract `sonolus-next-rush-preview.zip` from [GitHub Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases) into the FastAPI project’s `dist/sonolus-next-rush-preview/` directory. For a local build, copy `dist/*.js` and `dist/sonolus_next_rush_preview.wasm` there instead. In that directory, save the resource URLs in `assets.json` using the same keys as `source` above, and add this `index.html`.
 
 ```html
 <!doctype html>
@@ -111,9 +123,11 @@ UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus
 </script>
 ```
 
-Run `python main.py` from the FastAPI project and open `<prefix>/dist/watch-preview/index.html`. For private buckets, serve the resource URL object from an authenticated Python route that generates fresh presigned URLs and fetch that route in place of `./assets.json`.
+Run `python main.py` from the FastAPI project and open `<prefix>/dist/sonolus-next-rush-preview/index.html`. For private buckets, serve the resource URL object from an authenticated Python route that generates fresh presigned URLs and fetch that route in place of `./assets.json`.
 
 ## Build and checks
+
+The build compiles the TypeScript in `web/` and the Rust runtime into `dist/`, including JavaScript modules, type declarations, and WebAssembly.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -124,3 +138,7 @@ npm pack
 ```
 
 Run `npm run hooks` to install the local pre-push hook. It runs the same checks as GitHub Actions, which runs on pushes and pull requests.
+
+## Release
+
+After a successful check, GitHub Actions uploads the npm tarball and the static web ZIP as the `sonolus-next-rush-preview` artifact. To prepare a release, push a version tag such as `v0.1.0`. The workflow creates a draft GitHub release and attaches both files. Publish the draft from GitHub after the workflow completes.

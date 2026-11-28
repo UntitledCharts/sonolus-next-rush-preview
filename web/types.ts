@@ -1,0 +1,107 @@
+export type Binary = string | URL | Uint8Array | ArrayBuffer | Blob
+
+type ResourceValue = Binary | Request | Response
+
+export type ResourceSource = ResourceValue | (() => ResourceValue | Promise<ResourceValue>)
+
+export interface MountOptions {
+    controls?: boolean
+}
+
+export interface AtlasSource {
+    data: ResourceSource
+    texture: ResourceSource
+}
+
+export interface EffectSource {
+    data: ResourceSource
+    audio: ResourceSource
+}
+
+export interface PreviewSource {
+    watch: ResourceSource
+    level: ResourceSource
+    configuration: ResourceSource
+    rom?: ResourceSource
+    skin?: AtlasSource
+    particle?: AtlasSource
+    effect?: EffectSource
+    bgm?: ResourceSource
+    background?: ResourceSource
+    wasm?: ResourceSource
+    runtime?: {
+        duration?: number
+        audioOffset?: number
+        inputOffset?: number
+        options?: Record<string, number>
+    }
+}
+
+export interface WatchDraw {
+    sprite: number
+    quad: number[]
+    z: number[]
+    alpha: number
+    curve?: [string, number, number[]]
+}
+
+export interface AudioEvent {
+    op: "play" | "loop" | "stop"
+    clip: number
+    time: number
+    handle: number
+    distance: number
+}
+
+export interface WatchFrame {
+    draws: WatchDraw[]
+    particles: Array<{ op: "spawn" | "move" | "destroy"; handle: number; effect: number; quad: number[]; duration: number; looped: boolean }>
+    particleDraws: Array<{ sprite: number; quad: number[]; color: number[]; alpha: number }>
+    audio: AudioEvent[]
+    background: number[]
+    skinTransform: number[]
+    particleTransform: number[]
+    projective: boolean
+}
+
+export interface EngineOptions extends NonNullable<PreviewSource["runtime"]> {
+    skin: string[]
+    particle: string[]
+    effect: string[]
+}
+
+export interface EngineMetadata {
+    duration: number
+    bgmOffset: number
+    audio: AudioEvent[]
+}
+
+type Corner = `${"x" | "y"}${1 | 2 | 3 | 4}`
+
+export type SpriteTransform = Partial<Record<Corner, Partial<Record<Corner | "c", number>>>>
+
+export interface AtlasSprite {
+    name: string
+    x: number
+    y: number
+    w: number
+    h: number
+    transform?: SpriteTransform
+}
+
+export interface AtlasData {
+    width: number
+    height: number
+    interpolation?: boolean
+    sprites: AtlasSprite[]
+}
+
+export interface ParticleAtlasData extends AtlasData {
+    effects: { name: string }[]
+}
+
+export interface Atlas<T extends AtlasData = AtlasData> {
+    data: T
+    bytes: Uint8Array
+    image: ImageBitmap
+}

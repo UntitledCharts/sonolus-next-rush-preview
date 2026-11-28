@@ -1,5 +1,5 @@
 /target/
 /node_modules/
-/web/sonolus_watch_preview.wasm
+/dist/
 /test-results/
 /playwright-report/
