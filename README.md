@@ -57,9 +57,15 @@ To build your own controls, mount with `mountWatchPreview(container, source, { c
 
 ### Engine settings
 
-Open **Settings** in the built-in playback controls to edit the engine's sliders, toggles, and select options. The controls come from `EngineConfiguration`. **Apply** rebuilds the engine state at the current playback position using the loaded chart and resources.
+Open **Settings** in the built-in playback controls to edit the engine's sliders, toggles, and select options. The controls come from `EngineConfiguration`. The panel disables options the Watch program never reads unless the web player handles them directly.
 
-Use `source.runtime.options` for initial overrides. To build your own settings UI, read `preview.engineOptions`, `preview.optionCategories`, and `preview.getOptions()`. Call `await preview.setOptions({ "#NOTE_SPEED": 7 })` to apply changes by engine option name. The player emits `optionschange` after applying the settings. Pass `{ settings: false }` to `mountWatchPreview()` to hide the built-in panel.
+- **Playback speed** changes the chart clock and BGM rate together. The engine's **Note speed** controls how fast notes approach the judgment line.
+- **Haptic** sends a short vibration for notes with Watch judgment timings on browsers that provide the Vibration API. It can work without sound effects. **Vibration Mode** in Next RUSH uses Play judgments such as Miss and Good.
+- **Apply** updates playback speed and haptics immediately when they are handled entirely by the web player. Changes that affect the Watch runtime briefly pause playback while it recalculates the chart, then resume at the current position with the loaded resources.
+
+The controls follow the nearest HTML `lang` attribute, including changes while mounted. Built-in translations are available in English, Korean, Japanese, Vietnamese, French, and Russian. Localized engine text falls back to English. Pass `{ locale: "ko" }` to set the language explicitly.
+
+Use `source.runtime.options` for initial overrides. A custom settings UI can read `preview.engineOptions`, `preview.optionCategories`, `preview.getOptions()`, and `preview.isOptionAvailable(name)`. Call `await preview.setOptions({ "#NOTE_SPEED": 7 })` to apply changes by engine option name. The player emits `optionschange` after applying the settings. Pass `{ settings: false }` to `mountWatchPreview()` to hide the built-in panel.
 
 ### Resource sources
 

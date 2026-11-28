@@ -39,6 +39,7 @@ export class Sound {
     private active = false
     private startTime = 0
     private anchor = 0
+    private rate = 1
     private holdsSession = false
 
     constructor(
@@ -53,7 +54,7 @@ export class Sound {
         return this.music?.duration
     }
     get time() {
-        return this.startTime + this.context.currentTime - this.anchor
+        return this.startTime + (this.context.currentTime - this.anchor) * this.rate
     }
     async ready() {
         if (!this.holdsSession) {
@@ -67,11 +68,12 @@ export class Sound {
         this.holdsSession = false
         if (--sessionHolders === 0) setAudioSession("auto")
     }
-    private source(buffer: AudioBuffer | undefined, when: number, at: number, loop = false) {
+    private source(buffer: AudioBuffer | undefined, when: number, at: number, loop = false, rate = 1) {
         if (!buffer || at >= buffer.duration) return null
         const source = this.context.createBufferSource()
         source.buffer = buffer
         source.loop = loop
+        source.playbackRate.value = rate
         source.connect(this.gain)
         this.playing.add(source)
         source.onended = () => {
@@ -81,14 +83,17 @@ export class Sound {
         source.start(when, at)
         return source
     }
-    start(time: number, bgmOffset: number) {
+    start(time: number, bgmOffset: number, rate: number) {
         this.stop()
         this.startTime = time
+        this.rate = rate
         this.anchor = this.context.currentTime
         this.active = true
         this.counter.clear()
         const offset = time + bgmOffset
-        if (this.music) this.source(this.music, this.anchor + Math.max(0, -offset), Math.max(0, offset))
+        if (this.music) {
+            this.source(this.music, this.anchor + Math.max(0, -offset) / rate, Math.max(0, offset), false, rate)
+        }
         const currentLoops = new Map<number, AudioEvent>()
         this.index = 0
         while (this.index < this.events.length && this.events[this.index].time < time) {
@@ -104,7 +109,7 @@ export class Sound {
     }
     private schedule(event: AudioEvent) {
         const { handle, time, clip, op, distance } = event
-        const when = this.anchor + time - this.startTime
+        const when = this.anchor + (time - this.startTime) / this.rate
         const now = this.context.currentTime
         switch (op) {
             case "stop": {
@@ -133,7 +138,7 @@ export class Sound {
     }
     update(events: AudioEvent[] = []) {
         if (!this.active) return
-        const until = this.time + 0.15
+        const until = this.time + 0.15 * this.rate
         while (this.index < this.events.length && this.events[this.index].time <= until) {
             this.schedule(this.events[this.index++])
         }

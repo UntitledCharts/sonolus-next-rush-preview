@@ -349,6 +349,7 @@ test("reports load progress and renders without a worker", async ({ page }) => {
 })
 
 test("loads chart and textures concurrently and applies settings from the Next RUSH configuration", async ({ page }) => {
+    await page.addInitScript(() => { Object.defineProperty(navigator, "vibrate", { value: undefined }) })
     await page.goto(base)
     const initial = await page.evaluate(async () => {
         const { mountWatchPreview } = await import("/index.js")
@@ -376,6 +377,17 @@ test("loads chart and textures concurrently and applies settings from the Next R
     await expect(speed).toHaveValue("6")
     expect(await settings.getByRole("checkbox").count()).toBeGreaterThan(0)
     expect(await settings.getByRole("combobox").count()).toBeGreaterThan(0)
+    await expect(settings.getByRole("checkbox", { name: "Haptic", exact: true })).toBeDisabled()
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeDisabled()
+    await expect(settings.getByRole("combobox", { name: "Preview Display Mode", exact: true })).toBeDisabled()
+    await page.evaluate(() => { document.documentElement.lang = "ko-KR" })
+    const korean = page.getByRole("form", { name: "엔진 설정" })
+    await expect(korean.getByRole("slider", { name: "노트 속도", exact: true })).toHaveValue("6")
+    await expect(korean.getByRole("slider", { name: "롱 노트 불투명도", exact: true })).toBeVisible()
+    await expect(korean.getByRole("combobox", { name: "진동 모드", exact: true }).locator("option[value='0']")).toHaveText("사용 안 함")
+    await expect(page.getByRole("button", { name: "재생", exact: true })).toBeVisible()
+    await page.evaluate(() => { document.documentElement.lang = "es-MX" })
+    await expect(settings.getByRole("slider", { name: "Long Note Transparency", exact: true })).toBeVisible()
     await speed.fill("10")
     await settings.getByRole("button", { name: "Apply" }).click()
     await expect(settings).not.toBeVisible()
@@ -388,4 +400,79 @@ test("loads chart and textures concurrently and applies settings from the Next R
     expect(applied.time).toBe(1.75)
     expect(applied.draws).not.toEqual(initial.draws)
     await page.evaluate(() => window.settingsPlayer.dispose())
+})
+
+test("applies playback speed and note haptics without pausing or reloading resources", async ({ page }) => {
+    await page.addInitScript(() => {
+        window.pulses = []
+        Object.defineProperty(navigator, "vibrate", {
+            value: duration => { window.pulses.push(duration); return true },
+        })
+        window.musicStarts = []
+        const start = AudioBufferSourceNode.prototype.start
+        AudioBufferSourceNode.prototype.start = function (...args) {
+            window.musicStarts.push({ rate: this.playbackRate.value, offset: args[1] })
+            return start.apply(this, args)
+        }
+    })
+    await page.goto(base)
+    await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const player = await WatchPreview.create(document.querySelector("canvas"), {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" }, bgm: "/bgm.wav",
+        })
+        window.speedPlayer = player
+        await player.seek(1.3)
+        const button = document.createElement("button")
+        button.textContent = "Start preview"
+        button.onclick = () => player.play()
+        document.body.append(button)
+    })
+    const requests = []
+    page.on("request", request => { if (request.resourceType() === "fetch") requests.push(request.url()) })
+    await page.getByRole("button", { name: "Start preview" }).click()
+    await expect.poll(() => page.evaluate(() => window.speedPlayer.paused)).toBe(false)
+    const state = await page.evaluate(async () => {
+        const player = window.speedPlayer
+        let pauses = 0
+        player.addEventListener("pause", () => pauses++)
+        const position = player.currentTime
+        await player.setOptions({ "#SPEED": 2, "#HAPTIC": 1 })
+        return {
+            available: player.isOptionAvailable("#HAPTIC"),
+            pauses,
+            paused: player.paused,
+            position,
+            musicStarts: window.musicStarts,
+        }
+    })
+    expect(state.available).toBe(true)
+    expect(state.pauses).toBe(0)
+    expect(state.paused).toBe(false)
+    expect(state.musicStarts.map(start => start.rate)).toEqual([1, 2])
+    expect(state.musicStarts[1].offset).toBeCloseTo(state.position + 0.5, 3)
+    await expect.poll(() => page.evaluate(() => window.pulses.length)).toBeGreaterThan(0)
+    const rebuild = await page.evaluate(async () => {
+        const player = window.speedPlayer
+        let pausedAt
+        player.addEventListener("pause", () => { pausedAt = player.currentTime }, { once: true })
+        const resumedAt = new Promise(resolve => {
+            player.addEventListener("play", () => resolve(player.currentTime), { once: true })
+        })
+        await player.setOptions({ "#NOTE_SPEED": 7 })
+        return { pausedAt, resumedAt: await resumedAt, speed: player.getOptions()["#NOTE_SPEED"] }
+    })
+    expect(rebuild.speed).toBe(7)
+    expect(rebuild.resumedAt).toBe(rebuild.pausedAt)
+    const seek = await page.evaluate(async () => {
+        const player = window.speedPlayer
+        player.pause()
+        const pulses = window.pulses.length
+        await player.seek(4.8)
+        player.dispose()
+        return { before: pulses, after: window.pulses.length }
+    })
+    expect(seek.after).toBe(seek.before)
+    expect(requests).toEqual([])
 })

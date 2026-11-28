@@ -8,6 +8,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) const OPTION_BLOCK: i32 = 2002;
 const MAX_ENTITIES: usize = 1_000_000;
 const MAX_ENTITY_MEMORY: usize = 128_000_000;
 const MAX_JSON: usize = 160 * 1024 * 1024;
@@ -431,6 +432,8 @@ pub struct Runtime {
     duration: f32,
     last_time: Option<f32>,
     prep_audio: Vec<Audio>,
+    haptic_times: Vec<f32>,
+    option_usage: Vec<bool>,
     particle_system: Option<ParticleSystem>,
 }
 
@@ -440,6 +443,8 @@ pub struct Metadata<'a> {
     pub duration: f32,
     pub bgm_offset: f32,
     pub audio: &'a [Audio],
+    pub haptic_times: &'a [f32],
+    pub option_usage: &'a [bool],
 }
 
 fn resource_ids(resources: &[Resource], provided: &[String]) -> IdMap<usize> {
@@ -560,8 +565,10 @@ impl Runtime {
             watch.archetypes.push(Archetype::default());
         }
         state.timing = Timing::new(&level, &watch.archetypes, &ids)?;
+        let program = Program::new(watch.nodes)?;
+        let option_usage = program.option_usage(configuration.options.len());
         let mut runtime = Self {
-            program: Program::new(watch.nodes)?,
+            program,
             state,
             archetypes: watch.archetypes,
             update_spawn: watch.update_spawn,
@@ -573,6 +580,8 @@ impl Runtime {
             duration: 0.0,
             last_time: None,
             prep_audio: Vec::new(),
+            haptic_times: Vec::new(),
+            option_usage,
             particle_system: None,
         };
         runtime.prepare(runtime.options.aspect.unwrap_or(16.0 / 9.0), &ids)?;
@@ -618,7 +627,7 @@ impl Runtime {
             (2000, vec![0.0; 4096]),
             (2001, vec![0.0; 4096]),
             (
-                2002,
+                OPTION_BLOCK,
                 self.configuration
                     .options
                     .iter()
@@ -710,6 +719,21 @@ impl Runtime {
             .iter()
             .filter(|input| input[1] >= 0.0)
             .map(|input| input[0]);
+        self.haptic_times.clear();
+        if self
+            .configuration
+            .options
+            .iter()
+            .any(|option| option.name == "#HAPTIC")
+        {
+            self.haptic_times.extend(
+                from_input
+                    .clone()
+                    .filter(|time| time.is_finite() && *time >= 0.0),
+            );
+            self.haptic_times.sort_unstable_by(f32::total_cmp);
+            self.haptic_times.dedup();
+        }
         let last_chart_time = from_beat
             .chain(from_input)
             .filter(|t| t.is_finite())
@@ -827,6 +851,8 @@ impl Runtime {
             duration: self.duration,
             bgm_offset: self.level.bgm_offset,
             audio: &self.prep_audio,
+            haptic_times: &self.haptic_times,
+            option_usage: &self.option_usage,
         }
     }
 

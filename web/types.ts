@@ -12,6 +12,7 @@ export interface CreateOptions {
 export interface MountOptions extends CreateOptions {
     controls?: boolean
     settings?: boolean
+    locale?: string
 }
 
 export interface AtlasSource {
@@ -99,6 +100,8 @@ export interface EngineMetadata {
     duration: number
     bgmOffset: number
     audio: AudioEvent[]
+    hapticTimes?: number[]
+    optionUsage?: boolean[]
 }
 
 type Corner = `${"x" | "y"}${1 | 2 | 3 | 4}`

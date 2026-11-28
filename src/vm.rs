@@ -1,7 +1,7 @@
 use crate::{
     data::{RawNode, Result},
     math::{Ease, clamp, lerp},
-    runtime::State,
+    runtime::{OPTION_BLOCK, State},
 };
 
 const MAX_DEPTH: usize = 256;
@@ -142,6 +142,50 @@ impl Program {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { nodes })
+    }
+
+    pub fn option_usage(&self, option_count: usize) -> Vec<bool> {
+        let mut used = vec![false; option_count];
+        let value = |index| match self.nodes.get(index) {
+            Some(Node::Value(value)) => Some(*value),
+            _ => None,
+        };
+        for node in &self.nodes {
+            let Node::Call(op, args) = node else { continue };
+            match op {
+                Op::Memory(_, Address::Pointed) => return vec![true; option_count],
+                Op::Memory(Memory::Set, _) => (),
+                Op::Memory(_, address) => match value(args[0]).map(|block| block as i32) {
+                    Some(OPTION_BLOCK) => {
+                        let Some(offset) = value(args[1]) else {
+                            return vec![true; option_count];
+                        };
+                        let offset = i64::from(offset as i32);
+                        let offset = if matches!(address, Address::Shifted) {
+                            let (Some(index), Some(stride)) = (value(args[2]), value(args[3]))
+                            else {
+                                return vec![true; option_count];
+                            };
+                            offset + i64::from(index as i32) * i64::from(stride as i32)
+                        } else {
+                            offset
+                        };
+                        if let Ok(index) = usize::try_from(offset)
+                            && let Some(usage) = used.get_mut(index)
+                        {
+                            *usage = true;
+                        }
+                    }
+                    None => return vec![true; option_count],
+                    _ => (),
+                },
+                Op::Copy if value(args[0]).is_none_or(|block| block as i32 == OPTION_BLOCK) => {
+                    return vec![true; option_count];
+                }
+                _ => (),
+            }
+        }
+        used
     }
 
     pub fn run(&self, index: usize, state: &mut State) -> Result<f32> {

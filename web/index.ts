@@ -4,6 +4,8 @@ import type { Sound } from "./audio.js"
 import { inlineEngine, workerEngine } from "./engine.js"
 import type { Engine } from "./engine.js"
 import { Graphics } from "./graphics.js"
+import { languageOf, observeLanguage, translator } from "./localization.js"
+import type { Translate } from "./localization.js"
 import { createSettings } from "./settings.js"
 import type { CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ResourceSource, WatchFrame } from "./types.js"
 
@@ -75,6 +77,9 @@ export class WatchPreview extends EventTarget {
     }
     private engineConfiguration: EngineConfiguration = {}
     private optionValues: Record<string, number> = {}
+    private engineOptionReads = new Set<string>()
+    private hapticTimes: number[] = []
+    private nextHaptic = 0
     private updatingOptions = false
     private graphics?: Graphics
     private audio: Sound | null = null
@@ -125,23 +130,44 @@ export class WatchPreview extends EventTarget {
     getOptions(): Record<string, number> {
         return { ...this.optionValues }
     }
+    isOptionAvailable(name: string): boolean {
+        if (name === "#SPEED") return Object.hasOwn(this.optionValues, name)
+        if (name === "#HAPTIC") return this.hapticTimes.length > 0 && typeof navigator.vibrate === "function"
+        return this.engineOptionReads.has(name)
+    }
+    private get playbackRate(): number {
+        const rate = this.optionValues["#SPEED"]
+        return Number.isFinite(rate) && rate > 0 ? rate : 1
+    }
     async setOptions(options: Record<string, number>): Promise<void> {
         if (!this.engine) throw new Error("The preview was disposed")
         if (this.updatingOptions) throw new Error("Engine settings are being applied")
         const changes = Object.entries(options).filter(([name, value]) => {
             if (!Object.hasOwn(this.optionValues, name)) throw new Error(`Unknown engine option: ${name}`)
-            if (!Number.isFinite(value)) throw new Error(`Invalid value for engine option: ${name}`)
+            if (!Number.isFinite(value) || (name === "#SPEED" && value <= 0)) {
+                throw new Error(`Invalid value for engine option: ${name}`)
+            }
             return this.optionValues[name] !== value
         })
         if (!changes.length) return
+        const values = { ...this.optionValues, ...Object.fromEntries(changes) }
+        if (!changes.some(([name]) => this.engineOptionReads.has(name))) {
+            const rate = this.playbackRate
+            const haptic = this.optionValues["#HAPTIC"]
+            this.optionValues = values
+            if (this.playing && rate !== this.playbackRate) this.rebase()
+            else if (haptic !== values["#HAPTIC"]) this.resetHaptics()
+            this.dispatchEvent(new Event("optionschange"))
+            return
+        }
         this.updatingOptions = true
         const wasPlaying = this.playing
         this.pause()
         const transition = this.transition
         try {
-            const metadata = await this.engine.setOptions(Object.fromEntries(changes))
+            const metadata = await this.engine.setOptions(values)
             if (this.disposed) return
-            this.optionValues = { ...this.optionValues, ...Object.fromEntries(changes) }
+            this.optionValues = values
             this.configure(metadata)
             await this.seek(this.position)
             this.dispatchEvent(new Event("optionschange"))
@@ -151,6 +177,11 @@ export class WatchPreview extends EventTarget {
         }
     }
     private configure(metadata: EngineMetadata) {
+        this.engineOptionReads = new Set(this.engineOptions
+            .filter((_, index) => metadata.optionUsage?.[index] ?? true)
+            .map(option => option.name))
+        this.hapticTimes = metadata.hapticTimes ?? []
+        this.resetHaptics()
         this.bgmOffset = metadata.bgmOffset
         const music = this.audio?.end === undefined ? 0 : this.audio.end - metadata.bgmOffset
         this.durationSeconds = this.fixedDuration ? metadata.duration : Math.max(metadata.duration, music)
@@ -210,8 +241,9 @@ export class WatchPreview extends EventTarget {
         }
     }
     private rebase() {
-        this.since = performance.now() - this.position * 1000
-        this.audio?.start(this.position, this.bgmOffset)
+        this.since = performance.now() - this.position * 1000 / this.playbackRate
+        this.audio?.start(this.position, this.bgmOffset, this.playbackRate)
+        this.resetHaptics()
     }
     async play() {
         if (this.disposed || this.playing || this.updatingOptions) return
@@ -227,8 +259,9 @@ export class WatchPreview extends EventTarget {
     private tick = (now: number) => {
         if (!this.playing || this.disposed) return
         try {
-            const time = this.audio?.time ?? (now - this.since) / 1000
+            const time = this.audio?.time ?? (now - this.since) * this.playbackRate / 1000
             this.position = Math.min(this.duration, Math.max(this.position, time))
+            this.tickHaptics()
             this.render(false)
             this.dispatchEvent(new Event("timeupdate"))
             if (this.position >= this.duration) {
@@ -239,6 +272,26 @@ export class WatchPreview extends EventTarget {
             }
         } catch (error) {
             reportError(this, error)
+        }
+    }
+    private resetHaptics() {
+        let low = 0
+        let high = this.hapticTimes.length
+        while (low < high) {
+            const middle = Math.floor((low + high) / 2)
+            if (this.hapticTimes[middle] <= this.position) low = middle + 1
+            else high = middle
+        }
+        this.nextHaptic = low
+    }
+    private tickHaptics() {
+        if (this.optionValues["#HAPTIC"] !== 1 || typeof navigator.vibrate !== "function") return
+        let last = -Infinity
+        while (this.nextHaptic < this.hapticTimes.length && this.hapticTimes[this.nextHaptic] <= this.position) {
+            last = this.hapticTimes[this.nextHaptic++]
+        }
+        if (document.visibilityState === "visible" && this.position - last <= 0.1 * this.playbackRate) {
+            navigator.vibrate(15)
         }
     }
     pause() {
@@ -280,7 +333,7 @@ function reportError(player: WatchPreview, error: unknown) {
     player.dispatchEvent(new CustomEvent("error", { detail: error }))
 }
 
-export async function mountWatchPreview(container: HTMLElement, source: PreviewSource, { controls = true, settings = true, ...options }: MountOptions = {}) {
+export async function mountWatchPreview(container: HTMLElement, source: PreviewSource, { controls = true, settings = true, locale, ...options }: MountOptions = {}) {
     const host = document.createElement("div")
     host.className = "sonolus-next-rush-preview"
     host.style.cssText = "width:100%;height:100%;min-width:0;min-height:0"
@@ -299,6 +352,7 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
         .settings-panel fieldset { min-width:0; margin:0 0 8px; border:1px solid #525c72; border-radius:4px }
         .settings-panel label { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:3px 0 }
         .settings-panel input[type=range], .settings-panel select { width:40%; min-width:0; accent-color:#93abff }
+        .settings-panel .unavailable { opacity:.6 }
         .settings-panel [role=alert] { color:#ffb4b4 }
         @container (max-width:230px) { .controls > output { display:none } }
     `
@@ -307,9 +361,10 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
     view.className = "player"
     view.setAttribute("part", "player")
     const canvas = document.createElement("canvas")
-    canvas.setAttribute("aria-label", "Chart autoplay preview")
+    const translate = translator(locale ?? languageOf(container))
+    canvas.setAttribute("aria-label", translate("chartPreview"))
     canvas.setAttribute("part", "canvas")
-    const playback = controls ? createControls() : undefined
+    const playback = controls ? createControls(translate) : undefined
     view.append(canvas)
     if (playback) view.append(playback.element)
     shadow.append(style, view)
@@ -323,21 +378,30 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
         throw error
     }
     player.addEventListener("dispose", () => host.remove(), { once: true })
-    playback?.connect(player)
-    if (playback && settings) {
-        const panel = createSettings(player)
-        if (panel) playback.element.append(panel)
+    const localizeControls = playback?.connect(player)
+    const panel = playback && settings ? createSettings(player, translate) : null
+    if (panel) playback?.element.append(panel.element)
+    if (locale === undefined) {
+        const updateLanguage = (language: string) => {
+            const next = translator(language)
+            canvas.setAttribute("aria-label", next("chartPreview"))
+            localizeControls?.(next)
+            panel?.localize(next)
+        }
+        const observer = observeLanguage(container, updateLanguage)
+        updateLanguage(languageOf(container))
+        player.addEventListener("dispose", () => observer.disconnect(), { once: true })
     }
     return player
 }
 
-function createControls() {
+function createControls(translate: Translate) {
     const controls = document.createElement("div")
     controls.className = "controls"
     controls.setAttribute("part", "controls")
     const button = document.createElement("button")
     button.type = "button"
-    button.textContent = "Play"
+    button.textContent = translate("play")
     button.disabled = true
     button.setAttribute("part", "play-toggle")
     const timeline = document.createElement("input")
@@ -346,7 +410,7 @@ function createControls() {
     timeline.value = "0"
     timeline.step = "0.01"
     timeline.disabled = true
-    timeline.setAttribute("aria-label", "Playback position")
+    timeline.setAttribute("aria-label", translate("playbackPosition"))
     timeline.setAttribute("part", "timeline")
     const display = document.createElement("output")
     display.setAttribute("part", "time-display")
@@ -364,7 +428,7 @@ function createControls() {
             display.value = `${time(player.currentTime)} / ${time(player.duration)}`
             timeline.setAttribute("aria-valuetext", display.value)
         }
-        const toggle = () => { button.textContent = player.paused ? "Play" : "Pause" }
+        const toggle = () => { button.textContent = translate(player.paused ? "play" : "pause") }
         button.addEventListener("click", () => {
             if (player.paused) player.play().catch(error => reportError(player, error))
             else player.pause()
@@ -376,5 +440,10 @@ function createControls() {
         update()
         button.disabled = false
         timeline.disabled = false
+        return (next: Translate) => {
+            translate = next
+            toggle()
+            timeline.setAttribute("aria-label", translate("playbackPosition"))
+        }
     }
 }
