@@ -3,25 +3,40 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const empty = new Uint8Array()
 
+const resolveSource = source => typeof source === "function" ? source() : source
+
+async function fetchResource(resource) {
+    const response = resource instanceof Response ? resource : await fetch(resource)
+    if (!response.ok) throw new Error(`Could not load resource (HTTP ${response.status})`)
+    return response
+}
+
 export async function read(source) {
-    if (source == null) return empty
-    if (source instanceof Uint8Array) return source
-    if (source instanceof ArrayBuffer) return new Uint8Array(source)
-    if (source instanceof Blob) return new Uint8Array(await source.arrayBuffer())
-    const response = await fetch(source)
-    if (!response.ok) throw new Error(`Could not load ${source} (HTTP ${response.status})`)
+    const resource = await resolveSource(source)
+    if (resource == null) return empty
+    if (resource instanceof Uint8Array) return resource
+    if (resource instanceof ArrayBuffer) return new Uint8Array(resource)
+    if (resource instanceof Blob) return new Uint8Array(await resource.arrayBuffer())
+    const response = await fetchResource(resource)
     return new Uint8Array(await response.arrayBuffer())
 }
 
-export async function vm(url) {
-    const key = String(url)
+function compile(source) {
+    if (typeof source !== "string" && !(source instanceof URL)) {
+        return read(source).then(WebAssembly.compile)
+    }
+    const key = String(source)
     if (!modules.has(key)) {
-        modules.set(key, read(url).then(WebAssembly.compile).catch(error => {
+        modules.set(key, read(source).then(WebAssembly.compile).catch(error => {
             modules.delete(key)
             throw error
         }))
     }
-    const { exports } = await WebAssembly.instantiate(await modules.get(key))
+    return modules.get(key)
+}
+
+export async function vm(source) {
+    const { exports } = await WebAssembly.instantiate(await compile(source))
     function call(name, args, buffers = [], format = "json") {
         const allocations = []
         try {
@@ -49,10 +64,12 @@ export async function vm(url) {
 }
 
 async function bitmap(source) {
-    if (source instanceof Blob) return createImageBitmap(source)
-    if (source instanceof Uint8Array || source instanceof ArrayBuffer) return createImageBitmap(new Blob([source]))
-    const response = await fetch(source)
-    if (!response.ok) throw new Error(`Could not load texture ${source} (HTTP ${response.status})`)
+    const resource = await resolveSource(source)
+    if (resource instanceof Blob) return createImageBitmap(resource)
+    if (resource instanceof Uint8Array || resource instanceof ArrayBuffer) {
+        return createImageBitmap(new Blob([resource]))
+    }
+    const response = await fetchResource(resource)
     return createImageBitmap(await response.blob())
 }
 

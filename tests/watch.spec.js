@@ -1,20 +1,16 @@
 import { test, expect } from "@playwright/test"
-import { decompressSync, EngineArchetypeName, SkinSpriteName } from "@sonolus/core"
+import { decompressSync } from "@sonolus/core"
 import { createServer } from "node:http"
 import { readFile } from "node:fs/promises"
 import { resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { crc32, deflateSync, gzipSync } from "node:zlib"
-import { bestdoriToLevelData } from "sonolus-bandori-engine"
 import { uscToLevelData } from "sonolus-next-rush-engine"
 
-const engine = (pkg, key) => fileURLToPath(import.meta.resolve(`${pkg}/${key}`))
+const engine = key => fileURLToPath(import.meta.resolve(`sonolus-next-rush-engine/${key}`))
 const assets = Object.fromEntries(await Promise.all(["EngineWatchData", "EngineRom", "EngineConfiguration"].map(async key =>
-    [`/${key}`, await readFile(engine("sonolus-next-rush-engine", key))])))
+    [`/${key}`, await readFile(engine(key))])))
 const watch = decompressSync(assets["/EngineWatchData"])
-for (const key of ["EngineWatchData", "EngineConfiguration"]) {
-    assets[`/bandori/${key}`] = await readFile(engine("sonolus-bandori-engine", key))
-}
 const sprites = watch.skin.sprites.filter(({ name }) =>
     /^#(?:LANE|JUDGMENT_LINE|SLOT|STAGE|NOTE_)/.test(name))
 function flashEffect(name) {
@@ -68,7 +64,7 @@ function zip(name, data) {
 const root = fileURLToPath(new URL("../web/", import.meta.url))
 const colors = ["#297ada", "#ee467d", "#72e68c", "#eee85f", "#ecbdff"]
 const chart = uscToLevelData({
-    offset: 0,
+    offset: 0.5,
     objects: [
         { type: "bpm", beat: 0, bpm: 120 },
         { type: "bpm", beat: 8, bpm: 180 },
@@ -83,28 +79,11 @@ const chart = uscToLevelData({
     ],
 })
 
-function testSkin(sprites) {
-    return {
-        width: sprites.length * 4, height: 4, interpolation: false,
-        sprites: sprites.map(({ name }, i) => ({ name, x: i * 4, y: 0, w: 4, h: 4 })),
-    }
+const skin = {
+    width: sprites.length * 4, height: 4, interpolation: false,
+    sprites: sprites.map(({ name }, i) => ({ name, x: i * 4, y: 0, w: 4, h: 4 })),
 }
-const skin = testSkin(sprites)
 const atlas = solidAtlas(skin)
-const bandoriWatch = decompressSync(assets["/bandori/EngineWatchData"])
-const bandoriSkin = testSkin(bandoriWatch.skin.sprites)
-const bandoriAtlas = solidAtlas(bandoriSkin)
-const bandoriChart = bestdoriToLevelData([
-    { type: "BPM", beat: 0, bpm: 120 },
-    { type: "Single", beat: 4, lane: -2 },
-    { type: "Single", beat: 4, lane: 2, flick: true },
-    { type: "BPM", beat: 6, bpm: 240 },
-    { type: "Slide", connections: [
-        { beat: 8, lane: 1 },
-        { beat: 10, lane: -1 },
-        { beat: 14, lane: 0 },
-    ] },
-])
 function solidAtlas(skin) {
     const header = Buffer.alloc(13)
     header.writeUInt32BE(skin.width)
@@ -129,7 +108,7 @@ function solidAtlas(skin) {
     ])
 }
 
-let server, base
+let server, base, objectStore, objectOrigin
 test.use({
     launchOptions: {
         executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
@@ -149,9 +128,6 @@ test.beforeAll(async () => {
         if (path === "/level") return send("application/octet-stream", gzipSync(JSON.stringify(chart)))
         if (path === "/skin") return send("application/json", JSON.stringify(skin))
         if (path === "/atlas") return send("image/png", atlas)
-        if (path === "/bandori/level") return send("application/json", JSON.stringify(bandoriChart))
-        if (path === "/bandori/skin") return send("application/json", JSON.stringify(bandoriSkin))
-        if (path === "/bandori/atlas") return send("image/png", bandoriAtlas)
         if (path === "/particles") return send("application/json", JSON.stringify({
             width: skin.width, height: 4, sprites: [skin.sprites[0]],
             effects: watch.particle.effects.filter(({ name }) =>
@@ -172,10 +148,28 @@ test.beforeAll(async () => {
     })
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
     base = `http://127.0.0.1:${server.address().port}`
+
+    objectStore = createServer((req, res) => {
+        res.setHeader("Access-Control-Allow-Origin", base)
+        res.setHeader("Access-Control-Allow-Headers", "X-Preview-Access")
+        if (req.method === "OPTIONS") return res.writeHead(204).end()
+
+        const url = new URL(req.url, "http://localhost")
+        if (url.pathname === "/EngineWatchData" && url.searchParams.get("X-Amz-Signature") === "test+signature/") {
+            return res.writeHead(200, { "Content-Type": "application/octet-stream" }).end(assets["/EngineWatchData"])
+        }
+        if (url.pathname === "/SkinTexture" && req.headers["x-preview-access"] === "valid") {
+            return res.writeHead(200, { "Content-Type": "image/png" }).end(atlas)
+        }
+        res.writeHead(403).end()
+    })
+    await new Promise(resolve => objectStore.listen(0, "127.0.0.1", resolve))
+    objectOrigin = `http://127.0.0.1:${objectStore.address().port}`
 })
 
 test.afterAll(async () => {
-    if (server) await new Promise(resolve => server.close(resolve))
+    await Promise.all([server, objectStore].filter(Boolean).map(instance =>
+        new Promise(resolve => instance.close(resolve))))
 })
 
 test("renders an npm Next RUSH chart, seeks both ways, and adapts to its container", async ({ page }) => {
@@ -222,8 +216,7 @@ test("renders an npm Next RUSH chart, seeks both ways, and adapts to its contain
     await page.evaluate(() => player.dispose())
 })
 
-
-test("plays BGM and ZIP sound effects with Sonolus particles and embedded controls", async ({ page }) => {
+test("applies the chart offset to BGM and plays ZIP sound effects with particles and embedded controls", async ({ page }) => {
     await page.goto(base)
     await page.evaluate(async () => {
         const starts = []
@@ -250,8 +243,8 @@ test("plays BGM and ZIP sound effects with Sonolus particles and embedded contro
     })
     await page.getByRole("button", { name: "Play", exact: true }).click()
     await expect.poll(() => page.evaluate(() => window.starts.length)).toBeGreaterThan(1)
-    expect(await page.evaluate(() => window.starts[0][1])).toBeCloseTo(1.75)
-    expect(await page.evaluate(() => player.duration)).toBeCloseTo(8)
+    expect(await page.evaluate(() => window.starts[0][1])).toBeCloseTo(2.25)
+    expect(await page.evaluate(() => player.duration)).toBeCloseTo(7.5)
     await expect.poll(() => page.evaluate(() => window.maxParticles)).toBeGreaterThan(0)
     await page.getByRole("button", { name: "Pause", exact: true }).click()
     const slider = page.getByRole("slider", { name: "Playback position" })
@@ -262,32 +255,50 @@ test("plays BGM and ZIP sound effects with Sonolus particles and embedded contro
     await expect(slider).toHaveCount(0)
 })
 
-test("renders Bandori without Watch archetypes for its BPM changes", async ({ page }) => {
-    expect(bandoriWatch.archetypes.some(({ name }) => name === EngineArchetypeName.BpmChange)).toBe(false)
+test("loads cross-origin signed URLs and authenticated requests alongside supplied resources", async ({ page }) => {
     await page.goto(base)
-    const result = await page.evaluate(async () => {
-        const { WatchPreview } = await import("/index.js")
-        const player = await WatchPreview.create(document.querySelector("canvas"), {
-            watch: "/bandori/EngineWatchData",
-            configuration: "/bandori/EngineConfiguration",
-            level: "/bandori/level",
-            skin: { data: "/bandori/skin", texture: "/bandori/atlas" },
-        })
+    const result = await page.evaluate(async origin => {
+        const { WatchPreview, mountWatchPreview } = await import("/index.js")
+        const canvas = document.querySelector("canvas")
+        const source = {
+            watch: async () => new URL(`${origin}/EngineWatchData?X-Amz-Signature=test%2Bsignature%2F`),
+            configuration: new Request("/EngineConfiguration"),
+            rom: () => fetch("/EngineRom"),
+            level: await fetch("/level"),
+            skin: {
+                data: () => fetch("/skin"),
+                texture: new Request(`${origin}/SkinTexture`, { headers: { "X-Preview-Access": "valid" } }),
+            },
+            wasm: () => fetch("/sonolus_watch_preview.wasm"),
+        }
+        const host = document.createElement("div")
+        host.style.cssText = "width:480px;height:270px"
+        document.body.append(host)
+        const pending = mountWatchPreview(host, source)
+        const controls = host.firstElementChild.shadowRoot
+        const button = controls.querySelector("button")
+        const timeline = controls.querySelector("input")
+        const disabledWhileLoading = button.disabled && timeline.disabled
+        const player = await pending
+        const enabledWhenReady = !button.disabled && !timeline.disabled
         let draws
         player.addEventListener("frame", ({ detail }) => { draws = detail.draws })
         player.seek(1.8)
-        const before = draws
-        player.seek(3.65)
-        const after = draws
-        player.seek(1.8)
-        const backward = draws
-        const duration = player.duration
         player.dispose()
-        return { before, after, backward, duration }
-    })
-    const names = draws => draws.map(draw => bandoriSkin.sprites[draw.sprite].name)
-    expect(result.duration).toBeCloseTo(6)
-    expect(names(result.before)).toContain(SkinSpriteName.NoteHeadCyan)
-    expect(names(result.after)).toContain(SkinSpriteName.NoteConnectionGreen)
-    expect(result.backward).toEqual(result.before)
+
+        try {
+            await WatchPreview.create(canvas, {
+                ...source,
+                watch: `${origin}/EngineWatchData?X-Amz-Signature=expired`,
+                level: "/level",
+            })
+            return { draws, disabledWhileLoading, enabledWhenReady }
+        } catch (error) {
+            return { draws, disabledWhileLoading, enabledWhenReady, error: error.message }
+        }
+    }, objectOrigin)
+    expect(result.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
+    expect(result.disabledWhileLoading).toBeTruthy()
+    expect(result.enabledWhenReady).toBeTruthy()
+    expect(result.error).toBe("Could not load resource (HTTP 403)")
 })

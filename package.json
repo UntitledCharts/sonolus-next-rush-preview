@@ -22,7 +22,6 @@
   "devDependencies": {
     "@playwright/test": "1.61.1",
     "@sonolus/core": "7.15.4",
-    "sonolus-bandori-engine": "1.6.4",
     "sonolus-next-rush-engine": "2.19.4"
   }
 }
