@@ -3,7 +3,14 @@ name: Check and build renderer
 on:
   pull_request:
   push:
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to rebuild. Leave empty to build the selected ref.
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -13,6 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -38,11 +47,11 @@ jobs:
           compression-level: 0
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release' || inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v')
     needs: check
     runs-on: ubuntu-latest
     concurrency:
-      group: release-${{ github.ref }}
+      group: release-${{ inputs.release_tag || github.event.release.tag_name || github.ref_name }}
     permissions:
       contents: write
     steps:
@@ -54,17 +63,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name || github.ref_name }}
+          REPLACE_ASSETS: ${{ github.event_name == 'release' || inputs.release_tag != '' }}
         shell: bash
         run: |
           assets=(release-assets/*.tgz release-assets/sonolus-next-rush-preview.zip)
-          names="$RUNNER_TEMP/release-asset-names"
-          if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > "$names"; then
-            for asset in "${assets[@]}"; do
-              if ! grep -Fxq -- "${asset##*/}" "$names"; then
-                gh release upload "$RELEASE_TAG" "$asset"
-              fi
-            done
-          else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes --draft
+          for asset in "${assets[@]}"; do
+            test -f "$asset"
+          done
+
+          if ! release_url=$(gh release view --json apiUrl --jq '.apiUrl' -- "$RELEASE_TAG"); then
+            if [[ "$REPLACE_ASSETS" == true ]]; then
+              exit 1
+            fi
+            gh release create --verify-tag --generate-notes --draft -- "$RELEASE_TAG" "${assets[@]}"
+            exit 0
           fi
+
+          release="$RUNNER_TEMP/preview-release.json"
+          gh api "$release_url" > "$release"
+          immutable=$(jq -r '.immutable // false' "$release")
+          if [[ "$REPLACE_ASSETS" == true && "$immutable" != true ]]; then
+            gh release upload --clobber -- "$RELEASE_TAG" "${assets[@]}"
+            exit 0
+          fi
+
+          names="$RUNNER_TEMP/release-asset-names"
+          jq -r '.assets[].name' "$release" > "$names"
+          missing=()
+          for asset in "${assets[@]}"; do
+            if ! grep -Fxq -- "${asset##*/}" "$names"; then
+              missing+=("$asset")
+            fi
+          done
+          if [[ ${#missing[@]} -eq 0 ]]; then
+            exit 0
+          fi
+          if [[ "$immutable" == true ]]; then
+            echo "::error::This immutable release is missing built files. Attach them to a draft before publishing a new release."
+            exit 1
+          fi
+          gh release upload -- "$RELEASE_TAG" "${missing[@]}"
