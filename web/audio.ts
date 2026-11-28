@@ -42,9 +42,6 @@ export class Sound {
         this.gain = context.createGain()
         this.gain.connect(context.destination)
     }
-    get end() {
-        return this.music?.duration
-    }
     get time() {
         return this.startTime + this.context.currentTime - this.anchor
     }

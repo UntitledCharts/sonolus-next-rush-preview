@@ -4,7 +4,7 @@ A web chart player that runs compiled Sonolus Watch engines and LevelData in Rus
 
 ## Embed the player
 
-Download the `.tgz` from [GitHub Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases), install it with `npm install ./untitledcharts-sonolus-next-rush-preview-0.2.0.tgz`, and mount the player in the browser. In Next.js, call `mountWatchPreview()` in a Client Component effect and call `dispose()` when it unmounts.
+Download the `.tgz` from [GitHub Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases), install it with `npm install ./untitledcharts-sonolus-next-rush-preview-0.2.1.tgz`, and mount the player in the browser. In Next.js, call `mountWatchPreview()` in a Client Component effect and call `dispose()` when it unmounts.
 
 ```html
 <div id="chart-preview" style="width:100%;height:300px"></div>
@@ -33,7 +33,7 @@ The background image keeps its aspect ratio and is cropped to cover the engine�
 
 The engine lays out the stage for the canvas’s aspect ratio when the player loads. Later size changes scale that layout to fit the canvas, with black bars where the aspect ratios differ.
 
-The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At chart time `t`, the BGM plays from `t + bgmOffset`. A negative BGM position delays playback until it reaches zero. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
+The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At chart time `t`, the BGM plays from `t + bgmOffset`. A negative BGM position delays playback until it reaches zero. The preview lasts as long as the chart, until one second after its last note or for `source.runtime.duration` when set. If the BGM ends first, the chart keeps playing without it, and a longer BGM stops when the preview ends. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
 
 Use `WatchPreview.create(canvas, source)` to connect your own controls. The player provides `play()`, `pause()`, and `seek(seconds)` and emits `timeupdate`, `seeked`, and `ended` events. `seek()` returns a promise that resolves once the frame at the new time is drawn, when `seeked` fires. Set engine options by name in `source.runtime.options`.
 
@@ -81,7 +81,7 @@ For an authenticated resource endpoint, pass a `Request` with the headers or cre
 
 ## UntitledCharts SvelteKit frontend
 
-In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the built package with `bun add ./untitledcharts-sonolus-next-rush-preview-0.2.0.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object. Vite builds the worker from the `?worker` import.
+In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the built package with `bun add ./untitledcharts-sonolus-next-rush-preview-0.2.1.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object. Vite builds the worker from the `?worker` import.
 
 ```svelte
 <script lang="ts">
