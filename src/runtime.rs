@@ -7,8 +7,9 @@ use crate::{
 use serde::Serialize;
 use std::collections::HashMap;
 
-const MAX_ENTITIES: usize = 100_000;
-const MAX_JSON: usize = 96 * 1024 * 1024;
+const MAX_ENTITIES: usize = 500_000;
+const MAX_ENTITY_MEMORY: usize = 64_000_000;
+const MAX_JSON: usize = 160 * 1024 * 1024;
 const BASE_INSTRUCTIONS: usize = 25_000_000;
 const INSTRUCTIONS_PER_ENTITY: usize = 5_000;
 const IDENTITY: [f32; 16] = [
@@ -249,7 +250,7 @@ impl State {
             return Err(format!("Spawn references unknown archetype {archetype}"));
         }
         let count = self.entities.len() + self.pending.len() + 1;
-        if count > MAX_ENTITIES || count * self.memory_length > 16_000_000 {
+        if count > MAX_ENTITIES || count * self.memory_length > MAX_ENTITY_MEMORY {
             return Err("Watch entity limit exceeded".into());
         }
         self.pending.push((archetype, memory));
@@ -470,7 +471,7 @@ impl Runtime {
             watch.entity_shared_memory_length.unwrap_or(32),
         ];
         if lengths.iter().any(|&length| length > 4096)
-            || lengths.iter().sum::<usize>() * level.entities.len() > 16_000_000
+            || lengths.iter().sum::<usize>() * level.entities.len() > MAX_ENTITY_MEMORY
         {
             return Err("Watch memory limit exceeded".into());
         }
