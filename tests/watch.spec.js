@@ -1,0 +1,239 @@
+import { test, expect } from "@playwright/test"
+import { createServer } from "node:http"
+import { readFile } from "node:fs/promises"
+import { resolve, sep } from "node:path"
+import { fileURLToPath } from "node:url"
+import { crc32, deflateSync, gzipSync, gunzipSync } from "node:zlib"
+import { uscToLevelData } from "sonolus-next-rush-engine"
+
+const engine = key => fileURLToPath(import.meta.resolve(`sonolus-next-rush-engine/${key}`))
+const assets = Object.fromEntries(await Promise.all(["EngineWatchData", "EngineRom", "EngineConfiguration"].map(async key =>
+    [`/${key}`, await readFile(engine(key))])))
+const watch = JSON.parse(gunzipSync(assets["/EngineWatchData"]))
+const sprites = watch.skin.sprites.filter(({ name }) =>
+    /^#(?:LANE|JUDGMENT_LINE|SLOT|STAGE|NOTE_)/.test(name))
+function flashEffect(name) {
+    const size = { from: { c: 0.6 }, to: { c: 1 } }
+    return { name, groups: [{ count: 1, particles: [{
+        sprite: 0, color: "#24ff8a", start: 0, duration: 1, w: size, h: size,
+        a: { from: { c: 1 }, to: { c: 0.4 } },
+    }] }] }
+}
+
+function wav(seconds = 0.1) {
+    const samples = Math.round(seconds * 8000)
+    const data = Buffer.alloc(44 + samples * 2)
+    data.write("RIFF", 0)
+    data.writeUInt32LE(data.length - 8, 4)
+    data.write("WAVEfmt ", 8)
+    data.writeUInt32LE(16, 16)
+    data.writeUInt16LE(1, 20)
+    data.writeUInt16LE(1, 22)
+    data.writeUInt32LE(8000, 24)
+    data.writeUInt32LE(16000, 28)
+    data.writeUInt16LE(2, 32)
+    data.writeUInt16LE(16, 34)
+    data.write("data", 36)
+    data.writeUInt32LE(samples * 2, 40)
+    return data
+}
+
+function zip(name, data) {
+    const filename = Buffer.from(name)
+    const entry = Buffer.alloc(30)
+    entry.writeUInt32LE(0x04034b50)
+    entry.writeUInt16LE(20, 4)
+    entry.writeUInt32LE(crc32(data), 14)
+    entry.writeUInt32LE(data.length, 18)
+    entry.writeUInt32LE(data.length, 22)
+    entry.writeUInt16LE(filename.length, 26)
+    const directory = Buffer.alloc(46)
+    directory.writeUInt32LE(0x02014b50)
+    directory.writeUInt16LE(20, 4)
+    entry.copy(directory, 6, 4, 28)
+    const end = Buffer.alloc(22)
+    end.writeUInt32LE(0x06054b50)
+    end.writeUInt16LE(1, 8)
+    end.writeUInt16LE(1, 10)
+    end.writeUInt32LE(directory.length + filename.length, 12)
+    end.writeUInt32LE(entry.length + filename.length + data.length, 16)
+    return Buffer.concat([entry, filename, data, directory, filename, end])
+}
+
+const root = fileURLToPath(new URL("../web/", import.meta.url))
+const colors = ["#297ada", "#ee467d", "#72e68c", "#eee85f", "#ecbdff"]
+const chart = uscToLevelData({
+    offset: 0,
+    objects: [
+        { type: "bpm", beat: 0, bpm: 120 },
+        { type: "bpm", beat: 8, bpm: 180 },
+        { type: "timeScaleGroup", changes: [{ beat: 0, timeScale: 1 }, { beat: 7, timeScale: 0.75 }] },
+        { type: "single", beat: 4, lane: -3, size: 1, timeScaleGroup: 0, critical: false, trace: false },
+        { type: "single", beat: 6, lane: 3, size: 1, timeScaleGroup: 0, critical: true, trace: false, direction: "up" },
+        { type: "slide", critical: false, connections: [
+            { type: "start", beat: 8, lane: -2, size: 1, timeScaleGroup: 0, critical: false, ease: "inout", judgeType: "normal" },
+            { type: "tick", beat: 9, lane: 0, size: 1, timeScaleGroup: 0, ease: "out" },
+            { type: "end", beat: 11, lane: 4, size: 1, timeScaleGroup: 0, critical: false, judgeType: "normal" },
+        ] },
+    ],
+})
+
+const skin = {
+    width: sprites.length * 4, height: 4, interpolation: false,
+    sprites: sprites.map(({ name }, i) => ({ name, x: i * 4, y: 0, w: 4, h: 4 })),
+}
+const definition = Buffer.from(JSON.stringify(skin))
+function solidAtlas() {
+    const header = Buffer.alloc(13)
+    header.writeUInt32BE(skin.width)
+    header.writeUInt32BE(skin.height, 4)
+    header.set([8, 2], 8)
+    const row = Buffer.alloc(1 + skin.width * 3)
+    for (let x = 0; x < skin.width; x++) {
+        const color = colors[Math.floor(x / 4) % colors.length].slice(1)
+        Buffer.from(color, "hex").copy(row, 1 + x * 3)
+    }
+    const chunk = (type, bytes) => {
+        const data = Buffer.concat([Buffer.from(type), bytes])
+        const size = Buffer.alloc(4), checksum = Buffer.alloc(4)
+        size.writeUInt32BE(bytes.length)
+        checksum.writeUInt32BE(crc32(data))
+        return Buffer.concat([size, data, checksum])
+    }
+    return Buffer.concat([
+        Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header),
+        chunk("IDAT", deflateSync(Buffer.concat(Array(skin.height).fill(row)))),
+        chunk("IEND", Buffer.alloc(0)),
+    ])
+}
+const atlas = solidAtlas()
+
+let server, base
+test.use({
+    launchOptions: {
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
+        args: ["--enable-unsafe-swiftshader"],
+    },
+})
+
+test.beforeAll(async () => {
+    server = createServer(async (req, res) => {
+        const path = new URL(req.url, "http://localhost").pathname
+        function send(type, bytes) {
+            res.setHeader("Content-Type", type)
+            res.end(bytes)
+        }
+        if (Object.hasOwn(assets, path)) return send("application/octet-stream", assets[path])
+        if (path === "/") return send("text/html", '<!doctype html><canvas style="display:block;width:480px;height:270px"></canvas>')
+        if (path === "/level") return send("application/octet-stream", gzipSync(JSON.stringify(chart)))
+        if (path === "/skin") return send("application/json", definition)
+        if (path === "/atlas") return send("image/png", atlas)
+        if (path === "/particles") return send("application/json", JSON.stringify({
+            width: skin.width, height: 4, sprites: [skin.sprites[0]],
+            effects: watch.particle.effects.filter(({ name }) =>
+                /^#(?:NOTE|LANE)/.test(name)).map(({ name }) => flashEffect(name)),
+        }))
+        if (path === "/effect") return send("application/json", JSON.stringify({
+            clips: [{ name: "#PERFECT", filename: "hit.wav" }, { name: "#PERFECT_ALTERNATIVE", filename: "hit.wav" }],
+        }))
+        if (path === "/audio.zip") return send("application/zip", zip("hit.wav", wav()))
+        if (path === "/bgm.wav") return send("audio/wav", wav(8))
+        try {
+            const file = resolve(root, `.${path}`)
+            if (!file.startsWith(root.endsWith(sep) ? root : root + sep)) throw new Error()
+            send(path.endsWith(".wasm") ? "application/wasm" : "text/javascript", await readFile(file))
+        } catch {
+            res.writeHead(404).end()
+        }
+    })
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
+    base = `http://127.0.0.1:${server.address().port}`
+})
+
+test.afterAll(async () => {
+    if (server) await new Promise(resolve => server.close(resolve))
+})
+
+test("renders an npm Next RUSH chart, seeks both ways, and adapts to its container", async ({ page }) => {
+    await page.goto(base)
+    const initial = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const canvas = document.querySelector("canvas")
+        const player = await WatchPreview.create(canvas, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        })
+        window.player = player
+        player.addEventListener("frame", event => { window.frame = event.detail })
+        player.seek(1.8)
+        const gl = canvas.getContext("webgl2")
+        const pixels = new Uint8Array(canvas.width * canvas.height * 4)
+        gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+        return { duration: player.duration, frame: window.frame, lit: pixels.some((v, i) => i % 4 !== 3 && v !== 0) }
+    })
+    expect(initial.duration).toBeCloseTo(6)
+    expect(initial.lit).toBeTruthy()
+    expect(initial.frame.draws.length).toBeGreaterThan(1)
+    expect(initial.frame.draws.some(d => sprites[d.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
+    const seek = await page.evaluate(() => {
+        const before = window.frame.draws
+        player.seek(4.6)
+        const forward = window.frame.draws
+        player.seek(1.8)
+        return { before, forward, backward: window.frame.draws, time: player.currentTime }
+    })
+    expect(seek.time).toBe(1.8)
+    expect(seek.forward).not.toEqual(initial.frame.draws)
+    expect(seek.backward).toEqual(seek.before)
+
+    await page.evaluate(() => { player.canvas.style.cssText = "width:211px;height:300px;display:block" })
+    await expect.poll(() => page.evaluate(() => player.canvas.width / player.canvas.height)).toBeCloseTo(211 / 300)
+    expect(await page.evaluate(() => window.frame.background[0])).not.toBe(initial.frame.background[0])
+    expect(await page.evaluate(() => window.frame.draws.length)).toBeGreaterThan(0)
+
+    await page.evaluate(() => player.play())
+    await expect.poll(() => page.evaluate(() => player.currentTime)).toBeGreaterThan(1.85)
+    await page.evaluate(() => player.pause())
+    expect(await page.evaluate(() => player.paused)).toBeTruthy()
+    await page.evaluate(() => player.dispose())
+})
+
+
+test("plays BGM and ZIP sound effects with Sonolus particles and embedded controls", async ({ page }) => {
+    await page.goto(base)
+    await page.evaluate(async () => {
+        const starts = []
+        const start = AudioBufferSourceNode.prototype.start
+        AudioBufferSourceNode.prototype.start = function (...args) {
+            starts.push(args)
+            return start.apply(this, args)
+        }
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:420px;height:270px"
+        document.body.replaceChildren(container)
+        const player = await mountWatchPreview(container, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+            particle: { data: "/particles", texture: "/atlas" },
+            effect: { data: "/effect", audio: "/audio.zip" }, bgm: "/bgm.wav",
+        })
+        window.player = player
+        window.starts = starts
+        window.maxParticles = 0
+        player.addEventListener("frame", ({ detail }) => window.maxParticles = Math.max(window.maxParticles, detail.particleDraws.length))
+        player.seek(1.75)
+    })
+    await page.getByRole("button", { name: "Play", exact: true }).click()
+    await expect.poll(() => page.evaluate(() => window.starts.length)).toBeGreaterThan(1)
+    expect(await page.evaluate(() => window.starts[0][1])).toBeCloseTo(1.75)
+    expect(await page.evaluate(() => player.duration)).toBeCloseTo(8)
+    await expect.poll(() => page.evaluate(() => window.maxParticles)).toBeGreaterThan(0)
+    await page.getByRole("button", { name: "Pause", exact: true }).click()
+    const slider = page.getByRole("slider", { name: "Playback position" })
+    await slider.focus()
+    await page.keyboard.press("Home")
+    await expect.poll(() => page.evaluate(() => player.currentTime)).toBe(0)
+    await page.evaluate(() => player.dispose())
+    await expect(slider).toHaveCount(0)
+})
