@@ -3,7 +3,7 @@ import { decodeAudio, loadAudio } from "./audio.js"
 import type { Sound } from "./audio.js"
 import { inlineEngine, workerEngine } from "./engine.js"
 import type { Engine } from "./engine.js"
-import { Graphics } from "./graphics.js"
+import { Graphics, graphicsContext } from "./graphics.js"
 import { languageOf, observeLanguage, translator } from "./localization.js"
 import type { Translate } from "./localization.js"
 import { createSettings } from "./settings.js"
@@ -13,14 +13,30 @@ export type { Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, 
 
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
 
+function previewWorker(worker?: Worker | false) {
+    if (worker === false || typeof Worker === "undefined") return null
+    try {
+        return worker ?? new Worker(new URL("./worker.js", import.meta.url), { type: "module" })
+    } catch {
+        return null
+    }
+}
+
 function image(source?: ResourceSource) {
     return source === undefined ? null : bitmap(source)
 }
 
+function volume(value: number): number {
+    if (!Number.isFinite(value)) throw new TypeError("Volume must be a finite number")
+    return Math.max(0, Math.min(1, value))
+}
+
 export class WatchPreview extends EventTarget {
-    static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress }: CreateOptions = {}) {
-        const instance = worker === false || typeof Worker === "undefined"
-            ? null : worker ?? new Worker(new URL("./worker.js", import.meta.url), { type: "module" })
+    static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress, bgmVolume = 1, sfxVolume = 1 }: CreateOptions = {}) {
+        const bgmGain = volume(bgmVolume)
+        const sfxGain = volume(sfxVolume)
+        const context = graphicsContext(canvas)
+        const instance = previewWorker(worker)
         const engine = instance ? workerEngine(instance) : inlineEngine()
         const fixed = source.runtime?.duration
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
@@ -51,7 +67,9 @@ export class WatchPreview extends EventTarget {
                 source.bgm ? read(source.bgm).then(decodeAudio) : null,
             ])
             player.audio = await loadAudio(music, loaded.clips)
-            player.graphics = new Graphics(canvas,
+            player.bgmVolume = bgmGain
+            player.sfxVolume = sfxGain
+            player.graphics = new Graphics(context,
                 loaded.skin && skin ? { data: loaded.skin, image: skin } : null,
                 loaded.particle && particle ? { data: loaded.particle, image: particle } : null,
                 background,
@@ -72,7 +90,9 @@ export class WatchPreview extends EventTarget {
             throw error
         } finally {
             loading = false
-            for (const pending of images) void pending?.then(image => image.close(), () => {})
+            for (const pending of images) void pending?.then(image => {
+                if ("close" in image) image.close()
+            }, () => {})
         }
     }
     private engineConfiguration: EngineConfiguration = {}
@@ -83,6 +103,8 @@ export class WatchPreview extends EventTarget {
     private updatingOptions = false
     private graphics?: Graphics
     private audio: Sound | null = null
+    private bgmLevel = 1
+    private sfxLevel = 1
     private observer?: ResizeObserver
     private position = 0
     private since = 0
@@ -120,6 +142,22 @@ export class WatchPreview extends EventTarget {
     }
     set muted(value: boolean) {
         if (this.audio) this.audio.gain.gain.value = value ? 0 : 1
+    }
+    get bgmVolume() {
+        return this.bgmLevel
+    }
+    set bgmVolume(value: number) {
+        this.bgmLevel = volume(value)
+        if (this.audio) this.audio.bgmGain.gain.value = this.bgmLevel
+        this.dispatchEvent(new Event("volumechange"))
+    }
+    get sfxVolume() {
+        return this.sfxLevel
+    }
+    set sfxVolume(value: number) {
+        this.sfxLevel = volume(value)
+        if (this.audio) this.audio.sfxGain.gain.value = this.sfxLevel
+        this.dispatchEvent(new Event("volumechange"))
     }
     get engineOptions(): Readonly<NonNullable<EngineConfiguration["options"]>> {
         return this.engineConfiguration.options ?? []
@@ -352,7 +390,6 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
         .settings-panel fieldset { min-width:0; margin:0 0 8px; border:1px solid #525c72; border-radius:4px }
         .settings-panel label { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:3px 0 }
         .settings-panel input[type=range], .settings-panel select { width:40%; min-width:0; accent-color:#93abff }
-        .settings-panel .unavailable { opacity:.6 }
         .settings-panel [role=alert] { color:#ffb4b4 }
         @container (max-width:230px) { .controls > output { display:none } }
     `

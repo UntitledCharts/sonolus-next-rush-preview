@@ -99,6 +99,7 @@ fn memory_opcode(name: &str) -> Option<(Op, usize, usize)> {
 enum Node {
     Value(f32),
     Call(Op, Box<[usize]>),
+    DirectMemory(Memory, i32, i32, Option<usize>),
 }
 
 pub struct Program {
@@ -123,7 +124,7 @@ fn modulo(a: f32, b: f32) -> f32 {
 impl Program {
     pub fn new(nodes: Vec<RawNode>) -> Result<Self> {
         let count = nodes.len();
-        let nodes = nodes
+        let mut nodes = nodes
             .into_iter()
             .enumerate()
             .map(|(i, node)| {
@@ -141,6 +142,19 @@ impl Program {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        for index in 0..nodes.len() {
+            let Node::Call(Op::Memory(mode, Address::Direct), args) = &nodes[index] else {
+                continue;
+            };
+            let (Node::Value(block), Node::Value(offset)) = (&nodes[args[0]], &nodes[args[1]])
+            else {
+                continue;
+            };
+            let id = *block as i32;
+            if id as f32 == *block {
+                nodes[index] = Node::DirectMemory(*mode, id, *offset as i32, args.get(2).copied());
+            }
+        }
         Ok(Self { nodes })
     }
 
@@ -151,6 +165,13 @@ impl Program {
             _ => None,
         };
         for node in &self.nodes {
+            if let Node::DirectMemory(mode, OPTION_BLOCK, offset, _) = node
+                && !matches!(mode, Memory::Set)
+                && let Ok(index) = usize::try_from(*offset)
+                && let Some(usage) = used.get_mut(index)
+            {
+                *usage = true;
+            }
             let Node::Call(op, args) = node else { continue };
             match op {
                 Op::Memory(_, Address::Pointed) => return vec![true; option_count],
@@ -196,22 +217,40 @@ impl Program {
         }
     }
 
-    fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
-        state.instructions += 1;
-        if state.instructions.is_multiple_of(PROGRESS_STEP) && state.load_estimate > 0 {
+    #[inline]
+    fn steps(state: &mut State, count: usize) -> std::result::Result<(), Flow> {
+        state.instructions += count;
+        if state.instructions % PROGRESS_STEP < count && state.load_estimate > 0 {
+            let completed = state.instructions / PROGRESS_STEP * PROGRESS_STEP;
             crate::report_progress(
-                (state.loaded + state.instructions as u64) as f64 / state.load_estimate as f64,
+                (state.loaded + completed as u64) as f64 / state.load_estimate as f64,
             );
         }
         if state.instructions > state.instruction_limit {
             return Err(Flow::Fault("Watch execution limit exceeded".into()));
         }
+        Ok(())
+    }
+
+    fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
+        Self::steps(state, 1)?;
         if depth > MAX_DEPTH {
             return Err(Flow::Fault("Watch call depth limit exceeded".into()));
         }
         let (op, args) = match self.nodes.get(node) {
             Some(Node::Value(value)) => return Ok(*value),
             Some(Node::Call(op, args)) => (*op, args.as_ref()),
+            Some(Node::DirectMemory(op, block, offset, value)) => {
+                Self::steps(state, 2)?;
+                if depth == MAX_DEPTH {
+                    return Err(Flow::Fault("Watch call depth limit exceeded".into()));
+                }
+                let value = match value {
+                    Some(node) => self.eval(*node, state, depth + 1)?,
+                    None => 0.0,
+                };
+                return Ok(access_memory(state, *op, *block, i64::from(*offset), value));
+            }
             None => return Err(Flow::Fault(format!("Missing callback node {node}"))),
         };
         let eval = |state: &mut State, id| self.eval(id, state, depth + 1);
@@ -493,6 +532,10 @@ fn memory(state: &mut State, op: Memory, address: Address, a: &[f32; 5]) -> f32 
             a[3],
         ),
     };
+    access_memory(state, op, id, i, value)
+}
+
+fn access_memory(state: &mut State, op: Memory, id: i32, i: i64, value: f32) -> f32 {
     if matches!(op, Memory::Set) {
         state.write(id, i, value);
         return value;

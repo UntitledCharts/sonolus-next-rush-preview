@@ -1,4 +1,4 @@
-import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, WatchDraw, WatchFrame } from "./types.js"
+import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, TextureImage, WatchDraw, WatchFrame } from "./types.js"
 
 type Mapping = "projective" | "bilinear" | "affine"
 
@@ -166,7 +166,35 @@ function drawSprite(
     }
 }
 
-function shader(gl: WebGL2RenderingContext, type: number, source: string) {
+interface GraphicsContext {
+    gl: WebGLRenderingContext | WebGL2RenderingContext
+    modern: boolean
+}
+
+export function graphicsContext(canvas: HTMLCanvasElement): GraphicsContext {
+    const attributes: WebGLContextAttributes = { alpha: false, antialias: true }
+    const modern = canvas.getContext("webgl2", attributes)
+    if (modern) return { gl: modern, modern: true }
+    const gl = canvas.getContext("webgl", attributes)
+    if (!gl) throw new Error("This browser could not start WebGL. Chart rendering requires a working WebGL context.")
+    return { gl, modern: false }
+}
+
+const vertex1 = vertex.replace(/^#version 300 es\n/, "")
+    .replace(/^in /gm, "attribute ")
+    .replace(/^(?:flat )?out /gm, "varying ")
+const fragment1 = fragment.replace(/^#version 300 es\n/, "")
+    .replace(/^(?:flat )?in /gm, "varying ")
+    .replace(/^out vec4 pixel;\n/m, "")
+    .replace("pixel = texture(", "gl_FragColor = texture2D(")
+const vertex1LowPrecision = vertex1.replace(/^varying /gm, "varying mediump ")
+const fragment1LowPrecision = `precision mediump float;
+uniform sampler2D atlas;
+varying vec2 texCoord;
+varying vec4 tint;
+void main() { gl_FragColor = texture2D(atlas, texCoord) * tint; }`
+
+function shader(gl: GraphicsContext["gl"], type: number, source: string) {
     const shader = gl.createShader(type)
     if (!shader) throw new Error("Could not create WebGL shader")
     gl.shaderSource(shader, source)
@@ -178,7 +206,7 @@ function shader(gl: WebGL2RenderingContext, type: number, source: string) {
 }
 
 export class Graphics {
-    readonly gl: WebGL2RenderingContext
+    readonly gl: GraphicsContext["gl"]
     private readonly program: WebGLProgram
     private readonly buffer: WebGLBuffer
     private readonly skin: TextureAtlas | null
@@ -186,14 +214,16 @@ export class Graphics {
     private readonly background: WebGLTexture | null
     private readonly backgroundAspect: number
 
-    constructor(canvas: HTMLCanvasElement, skin: Atlas | null, particle: Atlas | null, background: ImageBitmap | null) {
-        const gl = canvas.getContext("webgl2", { alpha: false, antialias: true })
-        if (!gl) throw new Error("This preview requires WebGL 2")
+    constructor({ gl, modern }: GraphicsContext, skin: Atlas | null, particle: Atlas | null, background: TextureImage | null) {
         this.gl = gl
         const program = gl.createProgram()
         if (!program) throw new Error("Could not create WebGL program")
         this.program = program
-        const shaders = [shader(gl, gl.VERTEX_SHADER, vertex), shader(gl, gl.FRAGMENT_SHADER, fragment)]
+        const precise = modern || Boolean(gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision)
+        const shaders = [
+            shader(gl, gl.VERTEX_SHADER, modern ? vertex : precise ? vertex1 : vertex1LowPrecision),
+            shader(gl, gl.FRAGMENT_SHADER, modern ? fragment : precise ? fragment1 : fragment1LowPrecision),
+        ]
         for (const shader of shaders) gl.attachShader(this.program, shader)
         gl.linkProgram(this.program)
         for (const shader of shaders) gl.deleteShader(shader)
@@ -209,6 +239,7 @@ export class Graphics {
         ] as const
         for (const [name, length, offset] of attributes) {
             const location = gl.getAttribLocation(this.program, name)
+            if (location < 0) continue
             gl.vertexAttribPointer(location, length, gl.FLOAT, false, 92, offset * 4)
             gl.enableVertexAttribArray(location)
         }
@@ -219,7 +250,7 @@ export class Graphics {
         this.background = background && this.texture(background, true)
         this.backgroundAspect = background ? background.width / background.height : 1
     }
-    private texture(image: ImageBitmap, smooth?: boolean) {
+    private texture(image: TextureImage, smooth?: boolean) {
         const gl = this.gl
         const texture = gl.createTexture()
         if (!texture) throw new Error("Could not create WebGL texture")

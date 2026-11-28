@@ -1,4 +1,4 @@
-import type { EngineMetadata, EngineOptions, ResourceSource, WatchFrame } from "./types.js"
+import type { EngineMetadata, EngineOptions, ResourceSource, TextureImage, WatchFrame } from "./types.js"
 
 type Operation = "load" | "set_options" | "frame" | "decode_json" | "zip_file"
 
@@ -94,13 +94,35 @@ export type Bridge = Awaited<ReturnType<typeof vm>>
 
 const straightAlpha: ImageBitmapOptions = { premultiplyAlpha: "none" }
 
+async function decodeImage(blob: Blob): Promise<TextureImage> {
+    if (typeof createImageBitmap === "function") {
+        try {
+            return await createImageBitmap(blob, straightAlpha)
+        } catch {
+            // Older browsers can reject the bitmap options even when the image is valid.
+        }
+    }
+    const url = URL.createObjectURL(blob)
+    try {
+        const image = new Image()
+        await new Promise<void>((resolve, reject) => {
+            image.onload = () => resolve()
+            image.onerror = () => reject(new Error("The browser could not decode the texture image"))
+            image.src = url
+        })
+        return image
+    } finally {
+        URL.revokeObjectURL(url)
+    }
+}
+
 export async function bitmap(source: ResourceSource) {
     const resource = await resolveSource(source)
-    if (resource instanceof Blob) return createImageBitmap(resource, straightAlpha)
+    if (resource instanceof Blob) return decodeImage(resource)
     if (resource instanceof Uint8Array || resource instanceof ArrayBuffer) {
-        return createImageBitmap(new Blob([await read(resource)]), straightAlpha)
+        return decodeImage(new Blob([await read(resource)]))
     }
     if (resource == null) throw new Error("Missing texture resource")
     const response = await fetchResource(resource)
-    return createImageBitmap(await response.blob(), straightAlpha)
+    return decodeImage(await response.blob())
 }

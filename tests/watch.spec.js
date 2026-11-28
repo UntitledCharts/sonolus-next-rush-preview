@@ -236,9 +236,17 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
     await page.goto(base)
     await page.evaluate(async () => {
         const starts = []
+        const outputs = new WeakMap()
+        const connect = AudioBufferSourceNode.prototype.connect
+        AudioBufferSourceNode.prototype.connect = function (output, ...args) {
+            outputs.set(this, output)
+            return connect.call(this, output, ...args)
+        }
+        window.outputsByStart = []
         const start = AudioBufferSourceNode.prototype.start
         AudioBufferSourceNode.prototype.start = function (...args) {
             starts.push(args)
+            window.outputsByStart.push(outputs.get(this))
             return start.apply(this, args)
         }
         const { mountWatchPreview } = await import("/index.js")
@@ -262,6 +270,22 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
     expect(await page.evaluate(() => window.starts[0][1])).toBeCloseTo(2.25)
     expect(await page.evaluate(() => player.duration)).toBeCloseTo(7.5)
     await expect.poll(() => page.evaluate(() => window.maxParticles)).toBeGreaterThan(0)
+    await page.getByText("Settings", { exact: true }).click()
+    const music = page.getByRole("slider", { name: "Music volume", exact: true })
+    const effects = page.getByRole("slider", { name: "Sound effect volume", exact: true })
+    await page.addStyleTag({ content: ".sonolus-next-rush-preview::part(bgm-volume) { accent-color: rgb(255, 96, 128) }" })
+    await expect(music).toHaveCSS("accent-color", "rgb(255, 96, 128)")
+    await music.fill("25")
+    await effects.fill("60")
+    const mix = await page.evaluate(() => ({
+        bgm: window.outputsByStart[0].gain.value,
+        sfx: window.outputsByStart[1].gain.value,
+        paused: player.paused,
+    }))
+    expect(mix.bgm).toBeCloseTo(0.25)
+    expect(mix.sfx).toBeCloseTo(0.6)
+    expect(mix.paused).toBe(false)
+    await page.getByText("Settings", { exact: true }).click()
     await page.getByRole("button", { name: "Pause", exact: true }).click()
     const slider = page.getByRole("slider", { name: "Playback position" })
     await page.addStyleTag({ content: ".sonolus-next-rush-preview::part(timeline) { accent-color: rgb(255, 96, 128) }" })
@@ -377,9 +401,9 @@ test("loads chart and textures concurrently and applies settings from the Next R
     await expect(speed).toHaveValue("6")
     expect(await settings.getByRole("checkbox").count()).toBeGreaterThan(0)
     expect(await settings.getByRole("combobox").count()).toBeGreaterThan(0)
-    await expect(settings.getByRole("checkbox", { name: "Haptic", exact: true })).toBeDisabled()
-    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeDisabled()
-    await expect(settings.getByRole("combobox", { name: "Preview Display Mode", exact: true })).toBeDisabled()
+    await expect(settings.getByRole("checkbox", { name: "Haptic", exact: true })).toBeEnabled()
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeEnabled()
+    await expect(settings.getByRole("combobox", { name: "Preview Display Mode", exact: true })).toBeEnabled()
     await page.evaluate(() => { document.documentElement.lang = "ko-KR" })
     const korean = page.getByRole("form", { name: "엔진 설정" })
     await expect(korean.getByRole("slider", { name: "노트 속도", exact: true })).toHaveValue("6")
@@ -475,4 +499,40 @@ test("applies playback speed and note haptics without pausing or reloading resou
     })
     expect(seek.after).toBe(seek.before)
     expect(requests).toEqual([])
+})
+
+test("falls back to inline WASM, regular images, and WebGL 1 on a limited browser", async ({ page }) => {
+    await page.addInitScript(() => {
+        const send = Worker.prototype.postMessage
+        Worker.prototype.postMessage = function (message, ...args) {
+            if (message.type === "probe") throw new DOMException("WebAssembly.Module cannot be cloned", "DataCloneError")
+            return send.call(this, message, ...args)
+        }
+        window.createImageBitmap = undefined
+        const getContext = HTMLCanvasElement.prototype.getContext
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+            return type === "webgl2" ? null : getContext.call(this, type, ...args)
+        }
+    })
+    await page.goto(base)
+    const requests = []
+    page.on("request", request => { if (new URL(request.url()).pathname === "/level") requests.push(request.url()) })
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const player = await WatchPreview.create(document.querySelector("canvas"), {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        })
+        let frame
+        player.addEventListener("frame", event => { frame = event.detail })
+        await player.seek(1.8)
+        const gl = player.canvas.getContext("webgl")
+        const pixels = new Uint8Array(player.canvas.width * player.canvas.height * 4)
+        gl.readPixels(0, 0, player.canvas.width, player.canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+        player.dispose()
+        return { frame, lit: pixels.some((value, index) => index % 4 !== 3 && value !== 0) }
+    })
+    expect(requests).toHaveLength(1)
+    expect(result.lit).toBeTruthy()
+    expect(result.frame.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
 })

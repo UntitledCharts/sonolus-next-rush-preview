@@ -7,6 +7,8 @@ export type ResourceSource = ResourceValue | (() => ResourceValue | Promise<Reso
 export interface CreateOptions {
     worker?: Worker | false
     onProgress?: (value: number) => void
+    bgmVolume?: number
+    sfxVolume?: number
 }
 
 export interface MountOptions extends CreateOptions {
@@ -128,7 +130,9 @@ export interface ParticleAtlasData extends AtlasData {
     effects: { name: string }[]
 }
 
+export type TextureImage = ImageBitmap | HTMLImageElement
+
 export interface Atlas<T extends AtlasData = AtlasData> {
     data: T
-    image: ImageBitmap
+    image: TextureImage
 }

@@ -8,7 +8,11 @@ interface SoundClip {
 
 let context: AudioContext | undefined
 function audioContext() {
-    context ??= new AudioContext()
+    const Audio = globalThis.AudioContext ?? (globalThis as typeof globalThis & {
+        webkitAudioContext?: typeof AudioContext
+    }).webkitAudioContext
+    if (!Audio) throw new Error("This browser does not support Web Audio")
+    context ??= new Audio()
     return context
 }
 
@@ -31,6 +35,8 @@ export async function loadAudio(music: AudioBuffer | null, clips: EngineClip[]) 
 
 export class Sound {
     readonly gain: GainNode
+    readonly bgmGain: GainNode
+    readonly sfxGain: GainNode
     private readonly playing = new Set<AudioBufferSourceNode>()
     private readonly loops = new Map<number, AudioBufferSourceNode>()
     private readonly counter = new Map<number, number>()
@@ -48,6 +54,10 @@ export class Sound {
         readonly clips: SoundClip[],
     ) {
         this.gain = context.createGain()
+        this.bgmGain = context.createGain()
+        this.sfxGain = context.createGain()
+        this.bgmGain.connect(this.gain)
+        this.sfxGain.connect(this.gain)
         this.gain.connect(context.destination)
     }
     get end() {
@@ -68,13 +78,13 @@ export class Sound {
         this.holdsSession = false
         if (--sessionHolders === 0) setAudioSession("auto")
     }
-    private source(buffer: AudioBuffer | undefined, when: number, at: number, loop = false, rate = 1) {
+    private source(buffer: AudioBuffer | undefined, when: number, at: number, loop = false, rate = 1, output = this.sfxGain) {
         if (!buffer || at >= buffer.duration) return null
         const source = this.context.createBufferSource()
         source.buffer = buffer
         source.loop = loop
         source.playbackRate.value = rate
-        source.connect(this.gain)
+        source.connect(output)
         this.playing.add(source)
         source.onended = () => {
             this.playing.delete(source)
@@ -92,7 +102,7 @@ export class Sound {
         this.counter.clear()
         const offset = time + bgmOffset
         if (this.music) {
-            this.source(this.music, this.anchor + Math.max(0, -offset) / rate, Math.max(0, offset), false, rate)
+            this.source(this.music, this.anchor + Math.max(0, -offset) / rate, Math.max(0, offset), false, rate, this.bgmGain)
         }
         const currentLoops = new Map<number, AudioEvent>()
         this.index = 0
@@ -153,6 +163,8 @@ export class Sound {
     dispose() {
         this.stop()
         this.release()
+        this.bgmGain.disconnect()
+        this.sfxGain.disconnect()
         this.gain.disconnect()
     }
 }
