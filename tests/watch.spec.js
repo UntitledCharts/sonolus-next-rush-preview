@@ -186,7 +186,7 @@ test("renders an npm Next RUSH chart, seeks both ways, and adapts to its contain
         const { canvas } = player
         window.player = player
         player.addEventListener("frame", event => { window.frame = event.detail })
-        player.seek(1.8)
+        await player.seek(1.8)
         const gl = canvas.getContext("webgl2")
         const pixels = new Uint8Array(canvas.width * canvas.height * 4)
         gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
@@ -197,11 +197,11 @@ test("renders an npm Next RUSH chart, seeks both ways, and adapts to its contain
     expect(initial.lit).toBeTruthy()
     expect(initial.frame.draws.length).toBeGreaterThan(1)
     expect(initial.frame.draws.some(d => sprites[d.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
-    const seek = await page.evaluate(() => {
+    const seek = await page.evaluate(async () => {
         const before = window.frame.draws
-        player.seek(4.6)
+        await player.seek(4.6)
         const forward = window.frame.draws
-        player.seek(1.8)
+        await player.seek(1.8)
         return { before, forward, backward: window.frame.draws, time: player.currentTime }
     })
     expect(seek.time).toBe(1.8)
@@ -210,8 +210,20 @@ test("renders an npm Next RUSH chart, seeks both ways, and adapts to its contain
 
     await page.evaluate(() => { player.canvas.style.cssText = "width:211px;height:300px;display:block" })
     await expect.poll(() => page.evaluate(() => player.canvas.width / player.canvas.height)).toBeCloseTo(211 / 300)
-    expect(await page.evaluate(() => window.frame.background[0])).not.toBe(initial.frame.background[0])
-    expect(await page.evaluate(() => window.frame.draws.length)).toBeGreaterThan(0)
+    const resized = await page.evaluate(async () => {
+        await player.seek(player.currentTime)
+        const { canvas } = player
+        const gl = canvas.getContext("webgl2")
+        const lit = (y, height) => {
+            const pixels = new Uint8Array(canvas.width * height * 4)
+            gl.readPixels(0, y, canvas.width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+            return pixels.some((v, i) => i % 4 !== 3 && v !== 0)
+        }
+        return { bars: lit(0, 1) || lit(canvas.height - 1, 1), view: lit(0, canvas.height), background: window.frame.background[0] }
+    })
+    expect(resized.bars).toBeFalsy()
+    expect(resized.view).toBeTruthy()
+    expect(resized.background).toBe(initial.frame.background[0])
 
     await page.evaluate(() => player.play())
     await expect.poll(() => page.evaluate(() => player.currentTime)).toBeGreaterThan(1.85)
@@ -243,7 +255,7 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
         window.starts = starts
         window.maxParticles = 0
         player.addEventListener("frame", ({ detail }) => window.maxParticles = Math.max(window.maxParticles, detail.particleDraws.length))
-        player.seek(1.75)
+        await player.seek(1.75)
     })
     await page.getByRole("button", { name: "Play", exact: true }).click()
     await expect.poll(() => page.evaluate(() => window.starts.length)).toBeGreaterThan(1)
@@ -289,7 +301,7 @@ test("loads cross-origin signed URLs and authenticated requests alongside suppli
         const enabledWhenReady = !button.disabled && !timeline.disabled
         let draws
         player.addEventListener("frame", ({ detail }) => { draws = detail.draws })
-        player.seek(1.8)
+        await player.seek(1.8)
         player.dispose()
 
         try {
@@ -307,4 +319,31 @@ test("loads cross-origin signed URLs and authenticated requests alongside suppli
     expect(result.disabledWhileLoading).toBeTruthy()
     expect(result.enabledWhenReady).toBeTruthy()
     expect(result.error).toBe("Could not load resource (HTTP 403)")
+})
+
+test("reports load progress and renders without a worker", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const canvas = document.querySelector("canvas")
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        const progress = []
+        const worker = await WatchPreview.create(canvas, source, { onProgress: value => progress.push(value) })
+        worker.dispose()
+        const inline = await WatchPreview.create(canvas, source, { worker: false })
+        let draws
+        inline.addEventListener("frame", ({ detail }) => { draws = detail.draws })
+        let seeked = false
+        inline.addEventListener("seeked", () => { seeked = true })
+        await inline.seek(1.8)
+        inline.dispose()
+        return { progress, draws, seeked }
+    })
+    expect(result.progress.at(-1)).toBe(1)
+    expect(result.progress.every((value, i) => i === 0 || value >= result.progress[i - 1])).toBeTruthy()
+    expect(result.seeked).toBeTruthy()
+    expect(result.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
 })

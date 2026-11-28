@@ -1,6 +1,6 @@
-import type { Atlas, AtlasData, AtlasSource, EngineMetadata, EngineOptions, ParticleAtlasData, ResourceSource, WatchFrame } from "./types.js"
+import type { EngineMetadata, EngineOptions, ResourceSource, WatchFrame } from "./types.js"
 
-type Operation = "load" | "frame" | "resize" | "decode_json" | "zip_file"
+type Operation = "load" | "frame" | "decode_json" | "zip_file"
 
 type WasmExports = WebAssembly.Exports & Record<Operation, (...args: number[]) => number> & {
     memory: WebAssembly.Memory
@@ -37,7 +37,7 @@ export async function read(source?: ResourceSource): Promise<Uint8Array<ArrayBuf
     return new Uint8Array(await response.arrayBuffer())
 }
 
-function compile(source: ResourceSource) {
+export function compile(source: ResourceSource) {
     if (typeof source !== "string" && !(source instanceof URL)) {
         return read(source).then(WebAssembly.compile)
     }
@@ -57,8 +57,8 @@ function parse<T>(bytes: Uint8Array<ArrayBuffer>): T {
     return JSON.parse(decoder.decode(bytes)) as T
 }
 
-export async function vm(source: ResourceSource) {
-    const instance = await WebAssembly.instantiate(await compile(source))
+export async function vm(module: WebAssembly.Module, progress: (value: number) => void = () => {}) {
+    const instance = await WebAssembly.instantiate(module, { env: { progress } })
     const exports = instance.exports as WasmExports
     function call<T>(name: Operation, args: number[], buffers: Uint8Array[], decode: (bytes: Uint8Array<ArrayBuffer>) => T): T {
         const allocations: [number, number][] = []
@@ -80,7 +80,6 @@ export async function vm(source: ResourceSource) {
         load: (watch: Uint8Array, level: Uint8Array, config: Uint8Array, rom: Uint8Array, options: EngineOptions & { aspect: number }, particle: Uint8Array = empty) =>
             call("load", [], [watch, level, config, rom, encoder.encode(JSON.stringify(options)), particle], parse<EngineMetadata>),
         frame: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], parse<WatchFrame>),
-        resize: (aspect: number) => call("resize", [aspect], [], parse<EngineMetadata>),
         json: <T>(data: Uint8Array) => call("decode_json", [], [data], parse<T>),
         clip: (archive: Uint8Array, filename: string) => call("zip_file", [], [archive, encoder.encode(filename)], bytes => bytes.slice()),
     }
@@ -88,7 +87,7 @@ export async function vm(source: ResourceSource) {
 
 export type Bridge = Awaited<ReturnType<typeof vm>>
 
-async function bitmap(source: ResourceSource) {
+export async function bitmap(source: ResourceSource) {
     const resource = await resolveSource(source)
     if (resource instanceof Blob) return createImageBitmap(resource)
     if (resource instanceof Uint8Array || resource instanceof ArrayBuffer) {
@@ -97,21 +96,4 @@ async function bitmap(source: ResourceSource) {
     if (resource == null) throw new Error("Missing texture resource")
     const response = await fetchResource(resource)
     return createImageBitmap(await response.blob())
-}
-
-export function atlases(renderer: Bridge, skin?: AtlasSource, particle?: AtlasSource, background?: ResourceSource) {
-    const loadAtlas = async <T extends AtlasData>(asset: AtlasSource | undefined, key: "sprites" | "effects"): Promise<Atlas<T> | null> => {
-        if (!asset) return null
-        const bytes = await read(asset.data)
-        const data = renderer.json<T>(bytes)
-        if (!Array.isArray(data?.sprites) || (key === "effects" && !("effects" in data && Array.isArray(data.effects)))) {
-            throw new Error(`Invalid Sonolus ${key} data`)
-        }
-        return { data, bytes, image: await bitmap(asset.texture) }
-    }
-    return Promise.all([
-        loadAtlas<AtlasData>(skin, "sprites"),
-        loadAtlas<ParticleAtlasData>(particle, "effects"),
-        background ? bitmap(background) : null,
-    ])
 }

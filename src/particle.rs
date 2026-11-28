@@ -92,12 +92,6 @@ impl ParticleSystem {
         })
     }
 
-    pub fn clear(&mut self) {
-        self.instances.clear();
-        self.draws.clear();
-        self.random = 0x159badef;
-    }
-
     pub fn frame(&mut self, time: f32, skip: bool, commands: &[Particle]) -> &[ParticleDraw] {
         if skip {
             self.instances.retain(|item| item.looped);

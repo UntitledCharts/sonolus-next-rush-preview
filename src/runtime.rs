@@ -7,8 +7,8 @@ use crate::{
 use serde::Serialize;
 use std::collections::HashMap;
 
-const MAX_ENTITIES: usize = 500_000;
-const MAX_ENTITY_MEMORY: usize = 64_000_000;
+const MAX_ENTITIES: usize = 1_000_000;
+const MAX_ENTITY_MEMORY: usize = 128_000_000;
 const MAX_JSON: usize = 160 * 1024 * 1024;
 const BASE_INSTRUCTIONS: usize = 25_000_000;
 const INSTRUCTIONS_PER_ENTITY: usize = 5_000;
@@ -129,6 +129,8 @@ pub(crate) struct State {
     temp_end: usize,
     pub instructions: usize,
     pub instruction_limit: usize,
+    pub loaded: u64,
+    pub load_estimate: u64,
     sprites: HashMap<i32, usize>,
     effects: HashMap<i32, usize>,
     clips: HashMap<i32, usize>,
@@ -431,6 +433,11 @@ fn resource_ids(resources: &[Resource], provided: &[String]) -> HashMap<i32, usi
         .collect()
 }
 
+fn load_estimate(entities: usize) -> u64 {
+    let entities = entities.max(1) as f64;
+    (entities * (2_100.0 * entities.ln() - 2_700.0).max(8_000.0)) as u64
+}
+
 impl Runtime {
     pub fn new(
         watch: &[u8],
@@ -498,6 +505,8 @@ impl Runtime {
             temp_end: 0,
             instructions: 0,
             instruction_limit: BASE_INSTRUCTIONS + INSTRUCTIONS_PER_ENTITY * count,
+            loaded: 0,
+            load_estimate: 0,
             sprites: resource_ids(&watch.skin.sprites, &options.skin),
             effects: resource_ids(&watch.particle.effects, &options.particle),
             clips: resource_ids(&watch.effect.clips, &options.effect),
@@ -655,8 +664,10 @@ impl Runtime {
                 block.values[i * block.stride + import.index] = value;
             }
         }
+        self.state.load_estimate = load_estimate(self.state.level_count);
         self.run_phase(Phase::Preprocess, (0..self.state.level_count).collect())?;
         self.admit(0)?;
+        self.state.load_estimate = 0;
         self.last_time = None;
         self.prep_audio = std::mem::take(&mut self.state.audio);
         let from_beat = self
@@ -728,7 +739,16 @@ impl Runtime {
         state.temporary[..state.temp_end].fill(0.0);
         state.temp_end = 0;
         state.instructions = 0;
-        self.program.run(node, state).map_err(|e| {
+        let result = self.program.run(node, state);
+        if state.load_estimate > 0 {
+            let step = crate::vm::PROGRESS_STEP as u64;
+            let before = state.loaded;
+            state.loaded += state.instructions as u64;
+            if before / step != state.loaded / step {
+                crate::report_progress(state.loaded as f64 / state.load_estimate as f64);
+            }
+        }
+        result.map_err(|e| {
             let name = entity.map_or("updateSpawn", |i| {
                 self.archetypes[state.entities[i].archetype].name.as_str()
             });
@@ -756,17 +776,6 @@ impl Runtime {
             Some(ParticleSystem::new(data)?)
         };
         Ok(())
-    }
-
-    pub fn resize(&mut self, aspect: f32) -> Result<()> {
-        let ids: Vec<_> = self.state.entities[..self.state.level_count]
-            .iter()
-            .map(|e| e.archetype)
-            .collect();
-        if let Some(system) = &mut self.particle_system {
-            system.clear();
-        }
-        self.prepare(aspect, &ids)
     }
 
     pub fn metadata(&self) -> Metadata<'_> {

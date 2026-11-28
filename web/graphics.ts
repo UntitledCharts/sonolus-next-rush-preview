@@ -119,6 +119,23 @@ function quadVertices(out: number[], quad: number[], uv: number[][], color: numb
     }
 }
 
+function parseColor(color: string) {
+    const hex = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(color)?.[1]
+    if (!hex) throw new Error(`Invalid background mask color ${color}`)
+    const digits = hex.length <= 4 ? [...hex].map(digit => digit + digit) : hex.match(/../g) ?? []
+    const [r, g, b, a = 255] = digits.map(pair => parseInt(pair, 16))
+    return [r / 255, g / 255, b / 255, a / 255]
+}
+
+function cover(quad: number[], image: number) {
+    const width = Math.hypot(quad[6] - quad[0], quad[7] - quad[1])
+    const height = Math.hypot(quad[2] - quad[0], quad[3] - quad[1])
+    const target = height > 0 ? width / height : image
+    const u = image > target ? (1 - target / image) / 2 : 0
+    const v = image < target ? (1 - image / target) / 2 : 0
+    return [[u, 1 - v], [u, v], [1 - u, v], [1 - u, 1 - v]]
+}
+
 function drawSprite(
     out: number[], command: Pick<WatchDraw, "quad" | "alpha" | "curve">, sprite: AtlasSprite | undefined,
     atlas: AtlasData, matrix: number[], aspect: number, mapping: Mapping, tint = [1, 1, 1],
@@ -175,8 +192,11 @@ export class Graphics {
     private readonly skin: TextureAtlas | null
     private readonly particle: TextureAtlas | null
     private readonly background: WebGLTexture | null
+    private readonly backgroundAspect: number
+    private readonly mask: number[] | null
+    private readonly solid: WebGLTexture
 
-    constructor(canvas: HTMLCanvasElement, skin: Atlas | null, particle: Atlas | null, background: ImageBitmap | null) {
+    constructor(canvas: HTMLCanvasElement, skin: Atlas | null, particle: Atlas | null, background: ImageBitmap | null, mask?: string) {
         const gl = canvas.getContext("webgl2", { alpha: false, antialias: true })
         if (!gl) throw new Error("This preview requires WebGL 2")
         this.gl = gl
@@ -207,8 +227,11 @@ export class Graphics {
         this.skin = skin && { data: skin.data, texture: this.texture(skin.image, skin.data.interpolation) }
         this.particle = particle && { data: particle.data, texture: this.texture(particle.image, particle.data.interpolation) }
         this.background = background && this.texture(background, true)
+        this.backgroundAspect = background ? background.width / background.height : 1
+        this.mask = mask ? parseColor(mask) : null
+        this.solid = this.texture(new ImageData(new Uint8ClampedArray([255, 255, 255, 255]), 1, 1))
     }
-    private texture(image: ImageBitmap, smooth?: boolean) {
+    private texture(image: TexImageSource, smooth?: boolean) {
         const gl = this.gl
         const texture = gl.createTexture()
         if (!texture) throw new Error("Could not create WebGL texture")
@@ -225,16 +248,23 @@ export class Graphics {
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STREAM_DRAW)
         gl.drawArrays(gl.TRIANGLES, 0, vertices.length / 23)
     }
-    frame(frame: WatchFrame, width: number, height: number) {
+    frame(frame: WatchFrame, width: number, height: number, aspect: number) {
         const gl = this.gl
-        const aspect = width / height
         gl.viewport(0, 0, width, height)
         gl.clearColor(0, 0, 0, 1)
         gl.clear(gl.COLOR_BUFFER_BIT)
+        const fit = Math.min(width, height * aspect)
+        const w = Math.max(1, Math.round(fit)), h = Math.max(1, Math.round(fit / aspect))
+        gl.viewport(Math.floor((width - w) / 2), Math.floor((height - h) / 2), w, h)
         if (this.background) {
             const vertices: number[] = []
-            quadVertices(vertices, frame.background, [[0, 1], [0, 0], [1, 0], [1, 1]], [1, 1, 1, 1], aspect, "projective")
+            quadVertices(vertices, frame.background, cover(frame.background, this.backgroundAspect), [1, 1, 1, 1], aspect, "projective")
             this.draw(this.background, vertices)
+            if (this.mask) {
+                const mask: number[] = []
+                quadVertices(mask, frame.background, [[0, 1], [0, 0], [1, 0], [1, 1]], this.mask, aspect, "affine")
+                this.draw(this.solid, mask)
+            }
         }
         if (this.skin) {
             const { data, texture } = this.skin
@@ -251,7 +281,7 @@ export class Graphics {
     }
     dispose() {
         const gl = this.gl
-        for (const texture of [this.skin?.texture, this.particle?.texture, this.background]) if (texture) gl.deleteTexture(texture)
+        for (const texture of [this.skin?.texture, this.particle?.texture, this.background, this.solid]) if (texture) gl.deleteTexture(texture)
         gl.deleteBuffer(this.buffer)
         gl.deleteProgram(this.program)
     }

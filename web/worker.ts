@@ -1,0 +1,44 @@
+import type { Bridge } from "./assets.js"
+import { startEngine } from "./engine.js"
+import type { WorkerRequest, WorkerResponse } from "./engine.js"
+
+interface WorkerScope {
+    addEventListener(type: "message", listener: (event: MessageEvent<WorkerRequest>) => void): void
+    postMessage(message: WorkerResponse): void
+}
+
+const scope = globalThis as unknown as WorkerScope
+let bridge: Bridge | null = null
+
+function answer(id: number, run: () => unknown) {
+    try {
+        scope.postMessage({ type: "result", id, ok: true, value: run() })
+    } catch (error) {
+        scope.postMessage({ type: "result", id, ok: false, error: error instanceof Error ? error.message : String(error) })
+    }
+}
+
+function loaded() {
+    if (!bridge) throw new Error("No Watch session loaded")
+    return bridge
+}
+
+scope.addEventListener("message", event => {
+    const request = event.data
+    if (request.type === "load") {
+        startEngine(request.files, value => scope.postMessage({ type: "progress", value })).then(
+            started => {
+                bridge = started.bridge
+                scope.postMessage({ type: "result", id: request.id, ok: true, value: started.result })
+            },
+            error => scope.postMessage({
+                type: "result",
+                id: request.id,
+                ok: false,
+                error: error instanceof Error ? error.message : String(error),
+            }),
+        )
+    } else {
+        answer(request.id, () => loaded().frame(request.time, request.seek))
+    }
+})

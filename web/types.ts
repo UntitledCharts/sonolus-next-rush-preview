@@ -4,7 +4,12 @@ type ResourceValue = Binary | Request | Response
 
 export type ResourceSource = ResourceValue | (() => ResourceValue | Promise<ResourceValue>)
 
-export interface MountOptions {
+export interface CreateOptions {
+    worker?: Worker | false
+    onProgress?: (value: number) => void
+}
+
+export interface MountOptions extends CreateOptions {
     controls?: boolean
 }
 
@@ -28,6 +33,7 @@ export interface PreviewSource {
     effect?: EffectSource
     bgm?: ResourceSource
     background?: ResourceSource
+    backgroundMask?: string
     wasm?: ResourceSource
     runtime?: {
         duration?: number
@@ -102,6 +108,5 @@ export interface ParticleAtlasData extends AtlasData {
 
 export interface Atlas<T extends AtlasData = AtlasData> {
     data: T
-    bytes: Uint8Array
     image: ImageBitmap
 }

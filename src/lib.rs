@@ -8,6 +8,19 @@ mod vm;
 pub use particle::ParticleDraw;
 pub use runtime::{Audio, Draw, Frame, Metadata, Particle, Runtime};
 
+pub(crate) fn report_progress(value: f64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        #[link(wasm_import_module = "env")]
+        unsafe extern "C" {
+            safe fn progress(value: f32);
+        }
+        progress(value.clamp(0.0, 1.0) as f32);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = value;
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::{Runtime, data};
@@ -98,14 +111,6 @@ mod web {
                 Ok(metadata)
             }),
         )
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn resize(aspect: f32) -> i32 {
-        output(runtime(|r| {
-            r.resize(aspect)?;
-            json(r.metadata())
-        }))
     }
 
     #[unsafe(no_mangle)]

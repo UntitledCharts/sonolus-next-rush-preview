@@ -7,7 +7,8 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./wasm": "./dist/sonolus_next_rush_preview.wasm"
+    "./wasm": "./dist/sonolus_next_rush_preview.wasm",
+    "./worker": "./dist/worker.js"
   },
   "files": [
     "dist"

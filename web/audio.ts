@@ -1,11 +1,5 @@
-import { read } from "./assets.js"
-import type { Bridge } from "./assets.js"
-import type { AudioEvent, EffectSource, ResourceSource } from "./types.js"
-
-interface EffectClip {
-    name: string
-    filename: string
-}
+import type { EngineClip } from "./engine.js"
+import type { AudioEvent } from "./types.js"
 
 interface SoundClip {
     name: string
@@ -18,23 +12,15 @@ function audioContext() {
     return context
 }
 
-export async function loadAudio(vm: Bridge, effect?: EffectSource, bgm?: ResourceSource) {
-    if (!effect && !bgm) return null
+export async function loadAudio(bgm: Uint8Array | null, clips: EngineClip[]) {
+    if (!bgm && !clips.length) return null
     const ctx = audioContext()
-    const decode = (bytes: Uint8Array<ArrayBuffer>) => ctx.decodeAudioData(bytes.slice().buffer)
-    const [music, clips] = await Promise.all([
-        bgm ? read(bgm).then(decode) : null,
-        effect ? loadClips(effect) : [],
+    const decode = (bytes: Uint8Array) => ctx.decodeAudioData(bytes.slice().buffer)
+    const [music, sounds] = await Promise.all([
+        bgm ? decode(bgm) : null,
+        Promise.all(clips.map(async ({ name, bytes }) => ({ name, buffer: await decode(bytes) }))),
     ])
-    return new Sound(ctx, music, clips)
-
-    async function loadClips(effect: EffectSource) {
-        const [definition, archive] = await Promise.all([read(effect.data), read(effect.audio)])
-        const data = vm.json<{ clips?: EffectClip[] } | null>(definition)
-        return Promise.all((data?.clips ?? []).map(async ({ name, filename }) => ({
-            name, buffer: await decode(vm.clip(archive, filename)),
-        })))
-    }
+    return new Sound(ctx, music, sounds)
 }
 
 export class Sound {

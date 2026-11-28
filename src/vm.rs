@@ -5,6 +5,7 @@ use crate::{
 };
 
 const MAX_DEPTH: usize = 256;
+pub(crate) const PROGRESS_STEP: usize = 1 << 22;
 
 #[derive(Clone, Copy)]
 enum Address {
@@ -153,6 +154,11 @@ impl Program {
 
     fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
         state.instructions += 1;
+        if state.instructions.is_multiple_of(PROGRESS_STEP) && state.load_estimate > 0 {
+            crate::report_progress(
+                (state.loaded + state.instructions as u64) as f64 / state.load_estimate as f64,
+            );
+        }
         if state.instructions > state.instruction_limit {
             return Err(Flow::Fault("Watch execution limit exceeded".into()));
         }

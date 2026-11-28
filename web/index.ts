@@ -1,54 +1,75 @@
-import { atlases, read, vm } from "./assets.js"
-import type { Bridge } from "./assets.js"
+import { bitmap, compile, read } from "./assets.js"
 import { loadAudio } from "./audio.js"
 import type { Sound } from "./audio.js"
+import { inlineEngine, workerEngine } from "./engine.js"
+import type { Engine, EngineFiles } from "./engine.js"
 import { Graphics } from "./graphics.js"
-import type { EngineMetadata, EngineOptions, MountOptions, PreviewSource } from "./types.js"
+import type { Atlas, AtlasData, CreateOptions, EngineMetadata, MountOptions, PreviewSource, ResourceSource, WatchFrame } from "./types.js"
 
-export type { Binary, MountOptions, PreviewSource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
+export type { Binary, CreateOptions, MountOptions, PreviewSource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
 
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
 
+function engineFor(worker: CreateOptions["worker"]): Engine {
+    if (worker === false || typeof Worker === "undefined") return inlineEngine()
+    return workerEngine(worker ?? new Worker(new URL("./worker.js", import.meta.url), { type: "module" }))
+}
+
+async function texture<T extends AtlasData>(data: T | null, source: ResourceSource | undefined): Promise<Atlas<T> | null> {
+    if (!data || source === undefined) return null
+    return { data, image: await bitmap(source) }
+}
+
 export class WatchPreview extends EventTarget {
-    static async create(canvas: HTMLCanvasElement, source: PreviewSource) {
-        const bridge = await vm(source.wasm ?? defaultWasm)
-        const [watch, level, configuration, rom, [skin, particle, background], audio] = await Promise.all([
+    static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress }: CreateOptions = {}) {
+        const [wasm, watch, level, configuration, rom, skin, particle, effectData, effectAudio, bgm] = await Promise.all([
+            compile(source.wasm ?? defaultWasm),
             read(source.watch), read(source.level), read(source.configuration), read(source.rom),
-            atlases(bridge, source.skin, source.particle, source.background),
-            loadAudio(bridge, source.effect, source.bgm),
+            source.skin ? read(source.skin.data) : null,
+            source.particle ? read(source.particle.data) : null,
+            source.effect ? read(source.effect.data) : null,
+            source.effect ? read(source.effect.audio) : null,
+            source.bgm ? read(source.bgm) : null,
         ])
-        const options: EngineOptions = {
-            ...source.runtime,
-            skin: skin?.data.sprites.map(sprite => sprite.name) ?? [],
-            particle: particle?.data.effects.map(effect => effect.name) ?? [],
-            effect: audio?.clips.map(clip => clip.name) ?? [],
-        }
-        const player = new WatchPreview(canvas, bridge, options, audio)
+        const engine = engineFor(worker)
+        const player = new WatchPreview(canvas, engine, source.runtime?.duration)
         try {
             player.measure()
-            const metadata = bridge.load(watch, level, configuration, rom, { ...options, aspect: player.aspect }, particle?.bytes)
-            player.graphics = new Graphics(canvas, skin, particle, background)
-            player.configure(metadata)
-            player.render(true)
-            player.observer = new ResizeObserver(() => {
-                try {
-                    player.resize()
-                } catch (error) {
-                    reportError(player, error)
-                }
-            })
+            player.aspect = canvas.width / canvas.height
+            const files: EngineFiles = {
+                wasm, watch, level, configuration, rom, skin, particle,
+                effect: effectData && effectAudio ? { data: effectData, audio: effectAudio } : null,
+                runtime: source.runtime,
+                aspect: player.aspect,
+            }
+            const loaded = await engine.load(files, value => onProgress?.(Math.min(0.99, value)))
+            const [skinAtlas, particleAtlas, background, audio] = await Promise.all([
+                texture(loaded.skin, source.skin?.texture),
+                texture(loaded.particle, source.particle?.texture),
+                source.background ? bitmap(source.background) : null,
+                loadAudio(bgm, loaded.clips),
+            ])
+            try {
+                player.audio = audio
+                player.graphics = new Graphics(canvas, skinAtlas, particleAtlas, background, source.backgroundMask)
+            } finally {
+                skinAtlas?.image.close()
+                particleAtlas?.image.close()
+                background?.close()
+            }
+            player.configure(loaded.metadata)
+            await player.draw(true)
+            onProgress?.(1)
+            player.observer = new ResizeObserver(() => player.resize())
             player.observer.observe(canvas)
             return player
         } catch (error) {
             player.dispose()
             throw error
-        } finally {
-            skin?.image.close()
-            particle?.image.close()
-            background?.close()
         }
     }
     private graphics?: Graphics
+    private audio: Sound | null = null
     private observer?: ResizeObserver
     private position = 0
     private since = 0
@@ -59,12 +80,16 @@ export class WatchPreview extends EventTarget {
     private aspect = 1
     private bgmOffset = 0
     private durationSeconds = 0
+    private drawing = false
+    private wanted = false
+    private wantedSeek = false
+    private seekWaiters: Array<() => void> = []
+    private lastFrame: WatchFrame | null = null
 
     private constructor(
         readonly canvas: HTMLCanvasElement,
-        private bridge: Bridge | null,
-        private readonly options: EngineOptions,
-        private readonly audio: Sound | null,
+        private engine: Engine | null,
+        private readonly fixedDuration: number | undefined,
     ) {
         super()
     }
@@ -86,7 +111,7 @@ export class WatchPreview extends EventTarget {
     private configure(metadata: EngineMetadata) {
         this.bgmOffset = metadata.bgmOffset
         const audioEnd = this.audio?.end
-        const duration = this.options.duration
+        const duration = this.fixedDuration
         const audioDuration = audioEnd === undefined ? 0 : audioEnd - this.bgmOffset
         this.durationSeconds = duration !== undefined && Number.isFinite(duration) && duration > 0
             ? duration : (audioDuration > 0 ? audioDuration : metadata.duration)
@@ -103,25 +128,47 @@ export class WatchPreview extends EventTarget {
             this.canvas.width = width
             this.canvas.height = height
         }
-        this.aspect = width / height
         return changed
     }
     private resize() {
-        if (!this.bridge) return
-        const old = this.aspect
-        if (!this.measure()) return
-        if (old !== this.aspect) {
-            this.configure(this.bridge.resize(this.aspect))
-            if (this.playing) this.audio?.start(this.position, this.bgmOffset)
+        if (!this.measure() || !this.graphics || !this.lastFrame) return
+        try {
+            this.graphics.frame(this.lastFrame, this.canvas.width, this.canvas.height, this.aspect)
+        } catch (error) {
+            reportError(this, error)
         }
-        this.render(old !== this.aspect)
     }
     private render(seek: boolean) {
-        if (!this.bridge || !this.graphics) return
-        const frame = this.bridge.frame(this.position, seek)
-        this.graphics.frame(frame, this.canvas.width, this.canvas.height)
-        this.audio?.update(frame.audio)
-        this.dispatchEvent(new CustomEvent("frame", { detail: frame }))
+        this.wanted = true
+        this.wantedSeek ||= seek
+        if (!this.drawing) void this.draw(false).catch(error => reportError(this, error))
+    }
+    private async draw(seek: boolean) {
+        this.wanted = true
+        this.wantedSeek ||= seek
+        if (this.drawing) return
+        this.drawing = true
+        try {
+            while (this.wanted && this.engine && this.graphics && !this.disposed) {
+                const seeking = this.wantedSeek
+                const waiters = seeking ? this.seekWaiters.splice(0) : []
+                this.wanted = false
+                this.wantedSeek = false
+                try {
+                    const frame = await this.engine.frame(this.position, seeking)
+                    if (this.disposed || !this.graphics) return
+                    this.lastFrame = frame
+                    this.graphics.frame(frame, this.canvas.width, this.canvas.height, this.aspect)
+                    this.audio?.update(frame.audio)
+                    this.dispatchEvent(new CustomEvent("frame", { detail: frame }))
+                    if (seeking) this.dispatchEvent(new Event("seeked"))
+                } finally {
+                    for (const resolve of waiters) resolve()
+                }
+            }
+        } finally {
+            this.drawing = false
+        }
     }
     private rebase() {
         this.since = performance.now() - this.position * 1000
@@ -164,13 +211,14 @@ export class WatchPreview extends EventTarget {
         this.dispatchEvent(new Event("pause"))
     }
     seek(seconds: number) {
-        if (this.disposed) return
+        if (this.disposed) return Promise.resolve()
         if (!Number.isFinite(seconds)) throw new TypeError("Seek time must be finite")
         this.position = Math.min(this.duration, Math.max(0, seconds))
         if (this.playing) this.rebase()
-        this.render(true)
         this.dispatchEvent(new Event("timeupdate"))
-        this.dispatchEvent(new Event("seeked"))
+        const seeked = new Promise<void>(resolve => this.seekWaiters.push(resolve))
+        this.render(true)
+        return seeked
     }
     dispose() {
         if (this.disposed) return
@@ -179,7 +227,10 @@ export class WatchPreview extends EventTarget {
         this.observer?.disconnect()
         this.audio?.dispose()
         this.graphics?.dispose()
-        this.bridge = null
+        this.engine?.dispose()
+        this.engine = null
+        this.lastFrame = null
+        for (const resolve of this.seekWaiters.splice(0)) resolve()
         this.dispatchEvent(new Event("dispose"))
     }
 }
@@ -189,7 +240,7 @@ function reportError(player: WatchPreview, error: unknown) {
     player.dispatchEvent(new CustomEvent("error", { detail: error }))
 }
 
-export async function mountWatchPreview(container: HTMLElement, source: PreviewSource, { controls = true }: MountOptions = {}) {
+export async function mountWatchPreview(container: HTMLElement, source: PreviewSource, { controls = true, ...options }: MountOptions = {}) {
     const host = document.createElement("div")
     host.className = "sonolus-next-rush-preview"
     host.style.cssText = "width:100%;height:100%;min-width:0;min-height:0"
@@ -220,7 +271,7 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
 
     let player: WatchPreview
     try {
-        player = await WatchPreview.create(canvas, source)
+        player = await WatchPreview.create(canvas, source, options)
     } catch (error) {
         host.remove()
         throw error

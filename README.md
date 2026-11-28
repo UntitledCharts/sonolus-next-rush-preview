@@ -29,9 +29,19 @@ const preview = await mountWatchPreview(document.querySelector("#chart-preview")
 
 The `sonolus-next-rush-engine` npm package exports the engine files by the names shown above. The player accepts plain JSON and Sonolus gzip-compressed JSON. `EngineRom` contains little-endian 32-bit floats, and `EffectAudio` is a Sonolus ZIP archive.
 
+Set `backgroundMask` to a hex color such as `#0008` to draw it over the background image, like the mask in a Sonolus background configuration. The background image keeps its aspect ratio and is cropped to cover the engine’s background area.
+
+The engine lays out the stage for the canvas’s aspect ratio when the player loads. Later size changes scale that layout to fit the canvas, with black bars where the aspect ratios differ.
+
 The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At chart time `t`, the BGM plays from `t + bgmOffset`. A negative BGM position delays playback until it reaches zero. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
 
-Use `WatchPreview.create(canvas, source)` to connect your own controls. The player provides `play()`, `pause()`, and `seek(seconds)` and emits `timeupdate`, `seeked`, and `ended` events. Set engine options by name in `source.runtime.options`.
+Use `WatchPreview.create(canvas, source)` to connect your own controls. The player provides `play()`, `pause()`, and `seek(seconds)` and emits `timeupdate`, `seeked`, and `ended` events. `seek()` returns a promise that resolves once the frame at the new time is drawn, when `seeked` fires. Set engine options by name in `source.runtime.options`.
+
+### Loading in a worker
+
+The engine runs in a module worker, so loading a large chart does not block the page. WebGL and audio stay on the page. Pass `onProgress` to `WatchPreview.create(canvas, source, options)` or `mountWatchPreview(container, source, options)` to receive load progress from 0 to 1. Progress reaches 1 when the first frame is drawn.
+
+The player starts the worker from `worker.js` next to `index.js`. If your bundler moves or renames that file, create the worker yourself from the `@untitledcharts/sonolus-next-rush-preview/worker` export and pass it as `worker`. The player terminates it on `dispose()`, so pass a new worker for each player. Pass `worker: false` to run the engine on the calling thread.
 
 ### Customize playback controls
 
@@ -71,23 +81,28 @@ For an authenticated resource endpoint, pass a `Request` with the headers or cre
 
 ## UntitledCharts SvelteKit frontend
 
-In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the built package with `bun add ./untitledcharts-sonolus-next-rush-preview-0.1.0.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object.
+In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the built package with `bun add ./untitledcharts-sonolus-next-rush-preview-0.1.0.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object. Vite builds the worker from the `?worker` import.
 
 ```svelte
 <script lang="ts">
     import { onMount } from "svelte"
     import { mountWatchPreview, type PreviewSource, type WatchPreview } from "@untitledcharts/sonolus-next-rush-preview"
     import wasm from "@untitledcharts/sonolus-next-rush-preview/wasm?url"
+    import PreviewWorker from "@untitledcharts/sonolus-next-rush-preview/worker?worker"
 
     let { source }: { source: PreviewSource } = $props()
     let host: HTMLDivElement
     let error = $state("")
+    let progress = $state(0)
 
     onMount(() => {
         let disposed = false
         let preview: WatchPreview | undefined
 
-        mountWatchPreview(host, { ...source, wasm: source.wasm ?? wasm }).then(player => {
+        mountWatchPreview(host, { ...source, wasm: source.wasm ?? wasm }, {
+            worker: new PreviewWorker(),
+            onProgress: value => progress = value,
+        }).then(player => {
             if (disposed) player.dispose()
             else preview = player
         }).catch(reason => {
@@ -102,6 +117,7 @@ In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the
 </script>
 
 <div bind:this={host} style="width:100%;height:300px"></div>
+{#if progress < 1 && !error}<progress value={progress}></progress>{/if}
 {#if error}<p role="alert">{error}</p>{/if}
 ```
 
