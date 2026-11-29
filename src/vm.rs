@@ -1,7 +1,7 @@
 use crate::{
     data::{RawNode, Result},
     math::{Ease, clamp, lerp},
-    runtime::{OPTION_BLOCK, State},
+    runtime::{OPTION_BLOCK, State, TEMPORARY_BLOCK},
 };
 
 const MAX_DEPTH: usize = 256;
@@ -96,9 +96,20 @@ fn memory_opcode(name: &str) -> Option<(Op, usize, usize)> {
     Some((Op::Memory(mode, address), argc, argc))
 }
 
+#[derive(Clone, Copy)]
+enum Offset {
+    Fixed(i32),
+    Node(usize),
+}
+
 enum Node {
     Value(f32),
     Call(Op, Box<[usize]>),
+    Read(i32, Offset),
+    Write(i32, Offset, usize),
+    ReadTemporary(Offset),
+    WriteTemporary(Offset, usize),
+    WriteValue(i32, i32, f32),
     DirectMemory(Memory, i32, i32, Option<usize>),
 }
 
@@ -146,13 +157,35 @@ impl Program {
             let Node::Call(Op::Memory(mode, Address::Direct), args) = &nodes[index] else {
                 continue;
             };
-            let (Node::Value(block), Node::Value(offset)) = (&nodes[args[0]], &nodes[args[1]])
-            else {
+            let Node::Value(block) = nodes[args[0]] else {
                 continue;
             };
-            let id = *block as i32;
-            if id as f32 == *block {
-                nodes[index] = Node::DirectMemory(*mode, id, *offset as i32, args.get(2).copied());
+            let id = block as i32;
+            if id as f32 != block {
+                continue;
+            }
+            let offset = match nodes[args[1]] {
+                Node::Value(offset) => Offset::Fixed(offset as i32),
+                _ => Offset::Node(args[1]),
+            };
+            match mode {
+                Memory::Get if id == TEMPORARY_BLOCK => nodes[index] = Node::ReadTemporary(offset),
+                Memory::Get => nodes[index] = Node::Read(id, offset),
+                Memory::Set => {
+                    let value = args[2];
+                    nodes[index] = match (offset, &nodes[value]) {
+                        (Offset::Fixed(offset), Node::Value(value)) => {
+                            Node::WriteValue(id, offset, *value)
+                        }
+                        _ if id == TEMPORARY_BLOCK => Node::WriteTemporary(offset, value),
+                        _ => Node::Write(id, offset, value),
+                    };
+                }
+                _ => {
+                    if let Offset::Fixed(offset) = offset {
+                        nodes[index] = Node::DirectMemory(*mode, id, offset, args.get(2).copied());
+                    }
+                }
             }
         }
         Ok(Self { nodes })
@@ -165,9 +198,13 @@ impl Program {
             _ => None,
         };
         for node in &self.nodes {
-            if let Node::DirectMemory(mode, OPTION_BLOCK, offset, _) = node
-                && !matches!(mode, Memory::Set)
-                && let Ok(index) = usize::try_from(*offset)
+            let static_read = match node {
+                Node::Read(OPTION_BLOCK, Offset::Fixed(offset)) => Some(*offset),
+                Node::Read(OPTION_BLOCK, Offset::Node(_)) => return vec![true; option_count],
+                Node::DirectMemory(_, OPTION_BLOCK, offset, _) => Some(*offset),
+                _ => None,
+            };
+            if let Some(index) = static_read.and_then(|offset| usize::try_from(offset).ok())
                 && let Some(usage) = used.get_mut(index)
             {
                 *usage = true;
@@ -232,6 +269,28 @@ impl Program {
         Ok(())
     }
 
+    #[inline(always)]
+    fn memory_offset(
+        &self,
+        state: &mut State,
+        offset: Offset,
+        depth: usize,
+    ) -> std::result::Result<i64, Flow> {
+        if depth == MAX_DEPTH {
+            return Err(Flow::Fault("Watch call depth limit exceeded".into()));
+        }
+        match offset {
+            Offset::Fixed(offset) => {
+                Self::steps(state, 2)?;
+                Ok(i64::from(offset))
+            }
+            Offset::Node(node) => {
+                Self::steps(state, 1)?;
+                Ok(i64::from(self.eval(node, state, depth + 1)? as i32))
+            }
+        }
+    }
+
     fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
         Self::steps(state, 1)?;
         if depth > MAX_DEPTH {
@@ -240,6 +299,38 @@ impl Program {
         let (op, args) = match self.nodes.get(node) {
             Some(Node::Value(value)) => return Ok(*value),
             Some(Node::Call(op, args)) => (*op, args.as_ref()),
+            Some(Node::Read(block, offset)) => {
+                let offset = self.memory_offset(state, *offset, depth)?;
+                return Ok(state.read(*block, offset));
+            }
+            Some(Node::Write(block, offset, value)) => {
+                let offset = self.memory_offset(state, *offset, depth)?;
+                let value = self.eval(*value, state, depth + 1)?;
+                state.write(*block, offset, value);
+                return Ok(value);
+            }
+            Some(Node::ReadTemporary(offset)) => {
+                let offset = self.memory_offset(state, *offset, depth)?;
+                return Ok(state.read_temporary(offset));
+            }
+            Some(Node::WriteTemporary(offset, value)) => {
+                let offset = self.memory_offset(state, *offset, depth)?;
+                let value = self.eval(*value, state, depth + 1)?;
+                state.write_temporary(offset, value);
+                return Ok(value);
+            }
+            Some(Node::WriteValue(block, offset, value)) => {
+                if depth == MAX_DEPTH {
+                    return Err(Flow::Fault("Watch call depth limit exceeded".into()));
+                }
+                Self::steps(state, 3)?;
+                if *block == TEMPORARY_BLOCK {
+                    state.write_temporary(i64::from(*offset), *value);
+                } else {
+                    state.write(*block, i64::from(*offset), *value);
+                }
+                return Ok(*value);
+            }
             Some(Node::DirectMemory(op, block, offset, value)) => {
                 Self::steps(state, 2)?;
                 if depth == MAX_DEPTH {

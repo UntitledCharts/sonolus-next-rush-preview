@@ -7,6 +7,7 @@ export type ResourceSource = ResourceValue | (() => ResourceValue | Promise<Reso
 export interface CreateOptions {
     worker?: Worker | false
     onProgress?: (value: number) => void
+    renderer?: "auto" | "canvas2d"
     bgmVolume?: number
     sfxVolume?: number
 }

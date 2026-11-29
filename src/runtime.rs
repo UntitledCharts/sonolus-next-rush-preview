@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub(crate) const OPTION_BLOCK: i32 = 2002;
+pub(crate) const TEMPORARY_BLOCK: i32 = 10000;
 const MAX_ENTITIES: usize = 1_000_000;
 const MAX_ENTITY_MEMORY: usize = 128_000_000;
 const MAX_JSON: usize = 160 * 1024 * 1024;
@@ -167,7 +168,7 @@ pub(crate) struct State {
 
 impl State {
     fn block(&self, id: i32) -> &[f32] {
-        if id == 10000 {
+        if id == TEMPORARY_BLOCK {
             return &self.temporary;
         }
         if id == 4000 {
@@ -199,9 +200,28 @@ impl State {
             .unwrap_or(0.0)
     }
 
+    #[inline(always)]
+    pub(crate) fn read_temporary(&self, offset: i64) -> f32 {
+        usize::try_from(offset)
+            .ok()
+            .and_then(|offset| self.temporary.get(offset))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_temporary(&mut self, offset: i64, value: f32) {
+        if let Ok(offset) = usize::try_from(offset)
+            && let Some(cell) = self.temporary.get_mut(offset)
+        {
+            *cell = value;
+            self.temp_end = self.temp_end.max(offset + 1);
+        }
+    }
+
     fn writable(&mut self, id: i32) -> &mut [f32] {
         use Phase::*;
-        if id == 10000 {
+        if id == TEMPORARY_BLOCK {
             return &mut self.temporary;
         }
         if id == 4000 && self.phase != UpdateSpawn {
@@ -247,7 +267,7 @@ impl State {
             && let Some(cell) = self.writable(id).get_mut(offset)
         {
             *cell = value;
-            if id == 10000 {
+            if id == TEMPORARY_BLOCK {
                 self.temp_end = self.temp_end.max(offset + 1);
             }
         }
@@ -265,7 +285,7 @@ impl State {
             .map(|i| self.read(src, si.saturating_add(i.saturating_sub(di))))
             .collect();
         self.writable(dst)[start as usize..end as usize].copy_from_slice(&values);
-        if dst == 10000 {
+        if dst == TEMPORARY_BLOCK {
             self.temp_end = self.temp_end.max(end as usize);
         }
     }

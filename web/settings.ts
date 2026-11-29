@@ -2,20 +2,22 @@ import type { WatchPreview } from "./index.js"
 import type { EngineOption } from "./types.js"
 import type { Translate } from "./localization.js"
 
-function field(option: EngineOption) {
+function field(option: EngineOption, available = true) {
     const row = document.createElement("label")
-    row.setAttribute("part", "settings-row")
+    row.setAttribute("part", available ? "settings-row" : "settings-row settings-unavailable")
     const name = document.createElement("span")
     name.setAttribute("part", "settings-label")
     const setText = (translate: Translate) => {
         name.textContent = translate(option.title ?? option.name, option.name)
         if (option.description) name.title = translate(option.description)
+        if (!available) row.title = translate("unavailableOption")
     }
     row.append(name)
     if (option.type === "select") {
         const input = document.createElement("select")
         input.append(...option.values.map((_, index) => new Option("", String(index))))
         input.setAttribute("part", "settings-input settings-select")
+        input.disabled = !available
         row.append(input)
         return {
             row,
@@ -29,6 +31,7 @@ function field(option: EngineOption) {
     }
     const input = document.createElement("input")
     row.append(input)
+    input.disabled = !available
     if (option.type === "toggle") {
         input.type = "checkbox"
         input.setAttribute("part", "settings-input settings-checkbox")
@@ -76,7 +79,7 @@ export function createSettings(player: WatchPreview, translate: Translate) {
             form.append(group)
             groups.set(key, group)
         }
-        const input = field(option)
+        const input = field(option, player.isOptionAvailable(option.name))
         group.append(input.row)
         return { name: option.name, ...input }
     })

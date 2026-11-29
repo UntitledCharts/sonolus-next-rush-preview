@@ -399,11 +399,13 @@ test("loads chart and textures concurrently and applies settings from the Next R
     const settings = page.getByRole("form", { name: "Engine settings" })
     const speed = settings.getByRole("slider", { name: "Note speed", exact: true })
     await expect(speed).toHaveValue("6")
+    await expect(speed).toBeEnabled()
+    await expect(settings.getByRole("slider", { name: "Speed", exact: true })).toBeEnabled()
     expect(await settings.getByRole("checkbox").count()).toBeGreaterThan(0)
     expect(await settings.getByRole("combobox").count()).toBeGreaterThan(0)
-    await expect(settings.getByRole("checkbox", { name: "Haptic", exact: true })).toBeEnabled()
-    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeEnabled()
-    await expect(settings.getByRole("combobox", { name: "Preview Display Mode", exact: true })).toBeEnabled()
+    await expect(settings.getByRole("checkbox", { name: "Haptic", exact: true })).toBeDisabled()
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeDisabled()
+    await expect(settings.getByRole("combobox", { name: "Preview Display Mode", exact: true })).toBeDisabled()
     await page.evaluate(() => { document.documentElement.lang = "ko-KR" })
     const korean = page.getByRole("form", { name: "엔진 설정" })
     await expect(korean.getByRole("slider", { name: "노트 속도", exact: true })).toHaveValue("6")
@@ -535,4 +537,51 @@ test("falls back to inline WASM, regular images, and WebGL 1 on a limited browse
     expect(requests).toHaveLength(1)
     expect(result.lit).toBeTruthy()
     expect(result.frame.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
+})
+
+test("renders with Canvas 2D and keeps settings available when an engine reads dynamic option indices", async ({ page }) => {
+    await page.addInitScript(() => {
+        const getContext = HTMLCanvasElement.prototype.getContext
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+            return type === "webgl2" || type === "webgl" ? null : getContext.call(this, type, ...args)
+        }
+    })
+    await page.goto(base)
+    const program = { ...watch, nodes: [...watch.nodes] }
+    const levelOptionBlock = 2002
+    const optionBlock = program.nodes.findIndex(node => node.value === levelOptionBlock)
+    const literal = program.nodes.findIndex(node => node.value === 0)
+    const dynamic = program.nodes.push({ func: "Add", args: [literal, literal] }) - 1
+    program.nodes.push({ func: "Get", args: [optionBlock, dynamic] })
+    const result = await page.evaluate(async watchData => {
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        const player = await mountWatchPreview(container, {
+            watch: new Blob([watchData]), configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        })
+        window.canvasPlayer = player
+        let draws
+        player.addEventListener("frame", ({ detail }) => { draws = detail.draws })
+        const ctx = player.canvas.getContext("2d")
+        const read = () => ctx.getImageData(0, 0, player.canvas.width, player.canvas.height).data
+        await player.seek(1.8)
+        const before = read()
+        await player.seek(4.6)
+        const pixels = read()
+        return {
+            draws,
+            lit: pixels.some((value, index) => index % 4 !== 3 && value !== 0),
+            moved: pixels.some((value, index) => value !== before[index]),
+        }
+    }, JSON.stringify(program))
+    expect(result.lit).toBeTruthy()
+    expect(result.moved).toBeTruthy()
+    expect(result.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
+    await page.getByText("Settings", { exact: true }).click()
+    const settings = page.getByRole("form", { name: "Engine settings" })
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeEnabled()
+    await page.evaluate(() => window.canvasPlayer.dispose())
 })

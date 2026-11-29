@@ -1,6 +1,6 @@
 # sonolus-next-rush-preview
 
-A web chart player that runs compiled Sonolus Watch engines and LevelData in Rust and WebAssembly. The supplied engine defines how notes, slides, stages, and timing behave. The player supports Watch mode for chart autoplay and requires a browser with WebAssembly and WebGL.
+A web chart player that runs compiled Sonolus Watch engines and LevelData in Rust and WebAssembly. The supplied engine defines how notes, slides, stages, and timing behave. The player supports Watch mode for chart autoplay and requires WebAssembly and a WebGL or Canvas 2D context.
 
 ## Embed the player
 
@@ -41,7 +41,7 @@ Use `WatchPreview.create(canvas, source)` to connect your own controls. The play
 
 The engine runs in a module worker, so loading a large chart does not block the page. WebGL and audio stay on the page. Pass `onProgress` to `WatchPreview.create(canvas, source, options)` or `mountWatchPreview(container, source, options)` to receive load progress from 0 to 1. Progress reaches 1 when the first frame is drawn.
 
-The player starts the worker from `worker.js` next to `index.js`. If your bundler moves or renames that file, create the worker yourself from the `@untitledcharts/sonolus-next-rush-preview/worker` export and pass it as `worker`. The player terminates it on `dispose()`, so pass a new worker for each player. If the browser cannot start the worker or send it a WebAssembly module, the player can initialize on the calling thread with the downloaded chart. Pass `worker: false` to select this path directly. WebAssembly and a working WebGL context are required. The player can use WebGL 1 if WebGL 2 is unavailable and decode textures with a regular image element if `createImageBitmap()` is unavailable. Very old GPUs without high-precision fragment shaders use simpler texture interpolation.
+The player starts the worker from `worker.js` next to `index.js`. If your bundler moves or renames that file, create the worker yourself from the `@untitledcharts/sonolus-next-rush-preview/worker` export and pass it as `worker`. The player terminates it on `dispose()`, so pass a new worker for each player. If the browser cannot start the worker or send it a WebAssembly module, the player can initialize on the calling thread with the downloaded chart. Pass `worker: false` to select this path directly. The player tries WebGL 2, WebGL 1, then Canvas 2D. Pass `{ renderer: "canvas2d" }` to use the Canvas 2D renderer directly. Canvas 2D uses the same Watch frames and approximates warped textures with triangles. It can be slower on dense charts. Very old WebGL GPUs without high-precision fragment shaders also use simpler texture interpolation. The player can decode textures with a regular image element if `createImageBitmap()` is unavailable.
 
 ### Customize playback controls
 
@@ -57,7 +57,7 @@ To build your own controls, mount with `mountWatchPreview(container, source, { c
 
 ### Engine settings
 
-Open **Settings** in the built-in playback controls to edit the engine's sliders, toggles, and select options. The controls come from `EngineConfiguration`. The panel keeps options declared by the engine available for editing. Their effects depend on the supplied engine and the features it uses in Watch mode.
+Open **Settings** in the built-in playback controls to edit the engine's sliders, toggles, and select options. The controls come from `EngineConfiguration`. The panel lists options from the supplied engine. An option is disabled when the compiled Watch program can be shown to skip it and the player has no use for it. Indirect or unknown option reads stay enabled.
 
 - **Music volume** and **Sound effect volume** change the mix immediately. Set `preview.bgmVolume` and `preview.sfxVolume` from `0` to `1`, or pass those values as initial mount options. `volumechange` fires when either volume changes.
 - **Playback speed** changes the chart clock and BGM rate together. The engine's **Note speed** controls how fast notes approach the judgment line.
@@ -68,7 +68,7 @@ The controls follow the nearest HTML `lang` attribute, including changes while m
 
 Use `source.runtime.options` for initial overrides. A custom settings UI can read `preview.engineOptions`, `preview.optionCategories`, `preview.getOptions()`, and `preview.isOptionAvailable(name)`. Call `await preview.setOptions({ "#NOTE_SPEED": 7 })` to apply changes by engine option name. The player emits `optionschange` after applying the settings. Pass `{ settings: false }` to `mountWatchPreview()` to hide the built-in panel.
 
-Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-value)`, `::part(settings-apply)`, and `::part(settings-error)`. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`.
+Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-unavailable)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-value)`, `::part(settings-apply)`, and `::part(settings-error)`. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`.
 
 ```css
 .sonolus-next-rush-preview::part(settings-panel) { background: #262642; }

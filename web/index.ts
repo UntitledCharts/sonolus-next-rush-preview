@@ -32,10 +32,10 @@ function volume(value: number): number {
 }
 
 export class WatchPreview extends EventTarget {
-    static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress, bgmVolume = 1, sfxVolume = 1 }: CreateOptions = {}) {
+    static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1 }: CreateOptions = {}) {
         const bgmGain = volume(bgmVolume)
         const sfxGain = volume(sfxVolume)
-        const context = graphicsContext(canvas)
+        const context = graphicsContext(canvas, renderer)
         const instance = previewWorker(worker)
         const engine = instance ? workerEngine(instance) : inlineEngine()
         const fixed = source.runtime?.duration
@@ -169,9 +169,10 @@ export class WatchPreview extends EventTarget {
         return { ...this.optionValues }
     }
     isOptionAvailable(name: string): boolean {
+        if (this.engineOptionReads.has(name)) return true
         if (name === "#SPEED") return Object.hasOwn(this.optionValues, name)
         if (name === "#HAPTIC") return this.hapticTimes.length > 0 && typeof navigator.vibrate === "function"
-        return this.engineOptionReads.has(name)
+        return false
     }
     private get playbackRate(): number {
         const rate = this.optionValues["#SPEED"]
@@ -227,8 +228,7 @@ export class WatchPreview extends EventTarget {
     }
     private measure() {
         const pixel = window.devicePixelRatio || 1
-        const gl = this.graphics?.gl
-        const max = gl?.getParameter(gl.MAX_RENDERBUFFER_SIZE) ?? 4096
+        const max = this.graphics?.maxSize ?? 4096
         const width = Math.max(1, Math.min(max, Math.round(this.canvas.clientWidth * pixel)))
         const height = Math.max(1, Math.min(max, Math.round(this.canvas.clientHeight * pixel)))
         const changed = this.canvas.width !== width || this.canvas.height !== height
@@ -390,6 +390,7 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
         .settings-panel fieldset { min-width:0; margin:0 0 8px; border:1px solid #525c72; border-radius:4px }
         .settings-panel label { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:3px 0 }
         .settings-panel input[type=range], .settings-panel select { width:40%; min-width:0; accent-color:#93abff }
+        .settings-panel [part~="settings-unavailable"] { opacity:.65 }
         .settings-panel [role=alert] { color:#ffb4b4 }
         @container (max-width:230px) { .controls > output { display:none } }
     `

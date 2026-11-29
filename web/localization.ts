@@ -10,6 +10,7 @@ const terms: Record<string, string[]> = {
     engineSettings: ["Engine settings", "엔진 설정", "エンジン設定", "Cài đặt engine", "Paramètres du moteur", "Настройки движка"],
     apply: ["Apply", "적용", "適用", "Áp dụng", "Appliquer", "Применить"],
     applying: ["Applying…", "적용 중…", "適用中…", "Đang áp dụng…", "Application…", "Применение…"],
+    unavailableOption: ["Unavailable in this preview", "이 미리보기에서 사용할 수 없음", "このプレビューでは利用できません", "Không dùng được trong bản xem trước", "Indisponible dans cet aperçu", "Недоступно в этом просмотре"],
     mixer: ["Playback audio", "재생 오디오", "再生音量", "Âm thanh phát", "Audio de lecture", "Звук воспроизведения"],
     bgmVolume: ["Music volume", "곡 볼륨", "楽曲音量", "Âm lượng nhạc", "Volume de la musique", "Громкость музыки"],
     sfxVolume: ["Sound effect volume", "효과음 볼륨", "効果音の音量", "Âm lượng hiệu ứng", "Volume des effets sonores", "Громкость звуковых эффектов"],
