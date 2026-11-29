@@ -4,7 +4,13 @@ A web chart player that runs compiled Sonolus Watch engines and LevelData in Rus
 
 ## Embed the player
 
-Download the `.tgz` from [GitHub Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases), install it with `npm install ./untitledcharts-sonolus-next-rush-preview-0.2.3.tgz`, and mount the player in the browser. In Next.js, call `mountWatchPreview()` in a Client Component effect and call `dispose()` when it unmounts.
+Download the npm tarball from the [latest release](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases/latest) and install it using the downloaded file's path.
+
+```sh
+npm install ./path/to/downloaded-package.tgz
+```
+
+Mount the player in the browser. In Next.js, call `mountWatchPreview()` in a Client Component effect and call `dispose()` when it unmounts.
 
 ```html
 <div id="chart-preview" style="width:100%;height:300px"></div>
@@ -101,7 +107,7 @@ For an authenticated resource endpoint, pass a `Request` with the headers or cre
 
 ## UntitledCharts SvelteKit frontend
 
-In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the built package with `bun add ./untitledcharts-sonolus-next-rush-preview-0.2.3.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object. Vite builds the worker from the `?worker` import.
+In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the downloaded npm tarball with `bun add ./path/to/downloaded-package.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object. Vite builds the worker from the `?worker` import.
 
 ```svelte
 <script lang="ts">
@@ -143,7 +149,7 @@ In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the
 
 ## Python hosting with FastAPI
 
-UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus-server-web-fastapi) serves its `dist/` directory at `<prefix>/dist/`. Extract `sonolus-next-rush-preview.zip` from [GitHub Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases) into the FastAPI project’s `dist/sonolus-next-rush-preview/` directory. For a local build, copy `dist/*.js` and `dist/sonolus_next_rush_preview.wasm` there instead. In that directory, save the resource URLs in `assets.json` using the same keys as `source` above, and add this `index.html`.
+UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus-server-web-fastapi) serves its `dist/` directory at `<prefix>/dist/`. Extract `sonolus-next-rush-preview.zip` from [the latest release](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases/latest) into the FastAPI project’s `dist/sonolus-next-rush-preview/` directory. For a local build, copy `dist/*.js` and `dist/sonolus_next_rush_preview.wasm` there instead. In that directory, save the resource URLs in `assets.json` using the same keys as `source` above, and add this `index.html`.
 
 ```html
 <!doctype html>
@@ -181,4 +187,4 @@ After a successful check, GitHub Actions uploads the npm tarball and the static 
 
 Publish a GitHub release with the tag you want to build. The workflow builds that tag and uploads both files to the same release, replacing any assets with the same names. To rebuild an existing release, run **Check and build renderer** from the Actions tab and enter its tag in `release_tag`.
 
-If the repository uses immutable releases, push a version tag such as `v0.1.0` first. The workflow creates a draft with both files attached. Publish the draft after the workflow completes.
+If the repository uses immutable releases, push a `v<version>` tag first. The workflow creates a draft with both files attached. Publish the draft after the workflow completes.

@@ -111,10 +111,27 @@ enum Node {
     WriteTemporary(Offset, usize),
     WriteValue(i32, i32, f32),
     DirectMemory(Memory, i32, i32, Option<usize>),
+    ShiftedMemory(usize),
+}
+
+struct ShiftedMemory {
+    mode: Memory,
+    block: i32,
+    base: i32,
+    index: usize,
+    stride: i32,
+    value: Option<usize>,
+}
+
+impl ShiftedMemory {
+    fn offset(&self, index: f32) -> i64 {
+        i64::from(self.base) + i64::from(index as i32) * i64::from(self.stride)
+    }
 }
 
 pub struct Program {
     nodes: Vec<Node>,
+    shifted_memory: Vec<ShiftedMemory>,
 }
 
 // Keep the value and control-flow tag in one WebAssembly return register.
@@ -198,8 +215,9 @@ impl Program {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut shifted_memory = Vec::new();
         for index in 0..nodes.len() {
-            let Node::Call(Op::Memory(mode, Address::Direct), args) = &nodes[index] else {
+            let Node::Call(Op::Memory(mode, address), args) = &nodes[index] else {
                 continue;
             };
             let Node::Value(block) = nodes[args[0]] else {
@@ -208,6 +226,28 @@ impl Program {
             let id = block as i32;
             if id as f32 != block {
                 continue;
+            }
+            match address {
+                Address::Pointed => continue,
+                Address::Shifted => {
+                    let (Node::Value(base), Node::Value(stride)) =
+                        (&nodes[args[1]], &nodes[args[3]])
+                    else {
+                        continue;
+                    };
+                    let memory = ShiftedMemory {
+                        mode: *mode,
+                        block: id,
+                        base: *base as i32,
+                        index: args[2],
+                        stride: *stride as i32,
+                        value: args.get(4).copied(),
+                    };
+                    nodes[index] = Node::ShiftedMemory(shifted_memory.len());
+                    shifted_memory.push(memory);
+                    continue;
+                }
+                Address::Direct => (),
             }
             let offset = match nodes[args[1]] {
                 Node::Value(offset) => Offset::Fixed(offset as i32),
@@ -233,7 +273,10 @@ impl Program {
                 }
             }
         }
-        Ok(Self { nodes })
+        Ok(Self {
+            nodes,
+            shifted_memory,
+        })
     }
 
     pub fn option_usage(&self, option_count: usize) -> Vec<bool> {
@@ -244,9 +287,19 @@ impl Program {
         };
         for node in &self.nodes {
             let static_read = match node {
-                Node::Read(OPTION_BLOCK, Offset::Fixed(offset)) => Some(*offset),
+                Node::Read(OPTION_BLOCK, Offset::Fixed(offset)) => Some(i64::from(*offset)),
                 Node::Read(OPTION_BLOCK, Offset::Node(_)) => return vec![true; option_count],
-                Node::DirectMemory(_, OPTION_BLOCK, offset, _) => Some(*offset),
+                Node::DirectMemory(_, OPTION_BLOCK, offset, _) => Some(i64::from(*offset)),
+                Node::ShiftedMemory(index) => {
+                    let memory = &self.shifted_memory[*index];
+                    if memory.block != OPTION_BLOCK || matches!(memory.mode, Memory::Set) {
+                        continue;
+                    }
+                    let Some(index) = value(memory.index) else {
+                        return vec![true; option_count];
+                    };
+                    Some(memory.offset(index))
+                }
                 _ => None,
             };
             if let Some(index) = static_read.and_then(|offset| usize::try_from(offset).ok())
@@ -385,6 +438,30 @@ impl Program {
                     None => 0.0,
                 };
                 return Eval::number(access_memory(state, *op, *block, i64::from(*offset), value));
+            }
+            Some(Node::ShiftedMemory(index)) => {
+                let memory = &self.shifted_memory[*index];
+                if depth == MAX_DEPTH {
+                    return Eval::fault(state, "Watch call depth limit exceeded");
+                }
+                checked!(Self::steps(state, 2));
+                let index = checked!(self.eval(memory.index, state, depth + 1)).value();
+                checked!(Self::steps(state, 1));
+                let offset = memory.offset(index);
+                if matches!(memory.mode, self::Memory::Get) {
+                    return Eval::number(state.read(memory.block, offset));
+                }
+                let value = match memory.value {
+                    Some(node) => checked!(self.eval(node, state, depth + 1)).value(),
+                    None => 0.0,
+                };
+                return Eval::number(access_memory(
+                    state,
+                    memory.mode,
+                    memory.block,
+                    offset,
+                    value,
+                ));
             }
             None => return Eval::fault(state, format!("Missing callback node {node}")),
         };

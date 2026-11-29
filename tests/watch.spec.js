@@ -550,9 +550,11 @@ test("renders with Canvas 2D and keeps settings available when an engine reads d
     const program = { ...watch, nodes: [...watch.nodes] }
     const levelOptionBlock = 2002
     const optionBlock = program.nodes.findIndex(node => node.value === levelOptionBlock)
-    const literal = program.nodes.findIndex(node => node.value === 0)
-    const dynamic = program.nodes.push({ func: "Add", args: [literal, literal] }) - 1
-    program.nodes.push({ func: "Get", args: [optionBlock, dynamic] })
+    const zero = program.nodes.findIndex(node => node.value === 0)
+    const stride = program.nodes.findIndex(node => node.value === 1)
+    const dynamic = program.nodes.push({ func: "Add", args: [zero, zero] }) - 1
+    const readOption = program.nodes.push({ func: "GetShifted", args: [optionBlock, zero, dynamic, stride] }) - 1
+    program.updateSpawn = program.nodes.push({ func: "Execute", args: [readOption, program.updateSpawn] }) - 1
     const result = await page.evaluate(async watchData => {
         const { mountWatchPreview } = await import("/index.js")
         const container = document.createElement("div")
