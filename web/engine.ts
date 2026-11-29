@@ -1,11 +1,11 @@
 import { vm } from "./assets.js"
 import type { Bridge } from "./assets.js"
-import type { AtlasData, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, WatchFrame } from "./types.js"
+import type { AtlasData, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, WatchFrame } from "./types.js"
 
 export interface EngineFiles {
     wasm: WebAssembly.Module
     watch: Uint8Array
-    level: Uint8Array
+    level: Uint8Array<ArrayBuffer>
     configuration: Uint8Array
     rom: Uint8Array
     skin: Uint8Array | null
@@ -22,6 +22,7 @@ export interface EngineClip {
 
 export interface EngineLoad {
     metadata: EngineMetadata
+    configuration: EngineConfiguration
     skin: AtlasData | null
     particle: ParticleAtlasData | null
     clips: EngineClip[]
@@ -29,12 +30,15 @@ export interface EngineLoad {
 
 export interface Engine {
     load(files: EngineFiles, progress: (value: number) => void): Promise<EngineLoad>
+    setOptions(options: Record<string, number>): Promise<EngineMetadata>
     frame(time: number, seek: boolean): Promise<WatchFrame>
     dispose(): void
 }
 
 type Request =
-    | { id: number; type: "load"; files: EngineFiles }
+    | { id: number; type: "probe"; wasm: WebAssembly.Module }
+    | { id: number; type: "load"; files: Omit<EngineFiles, "wasm"> }
+    | { id: number; type: "setOptions"; options: Record<string, number> }
     | { id: number; type: "frame"; time: number; seek: boolean }
 
 export type WorkerRequest = Request
@@ -70,7 +74,8 @@ export async function startEngine(files: EngineFiles, progress: (value: number) 
         aspect: files.aspect,
     }
     const metadata = bridge.load(files.watch, files.level, files.configuration, files.rom, options, files.particle ?? undefined)
-    const result: EngineLoad = { metadata, skin, particle, clips }
+    const configuration = files.configuration.length ? bridge.json<EngineConfiguration>(files.configuration) : {}
+    const result: EngineLoad = { metadata, configuration, skin, particle, clips }
     return { bridge, result }
 }
 
@@ -86,6 +91,9 @@ export function inlineEngine(): Engine {
             bridge = started.bridge
             return started.result
         },
+        async setOptions(options) {
+            return loaded().setOptions(options)
+        },
         async frame(time, seek) {
             return loaded().frame(time, seek)
         },
@@ -100,6 +108,8 @@ export function workerEngine(worker: Worker): Engine {
     let next = 0
     let progress: (value: number) => void = () => {}
     let failure: Error | null = null
+    let fallback: Engine | undefined
+    let disposed = false
     const fail = (error: Error) => {
         failure = error
         for (const waiter of pending.values()) waiter.reject(error)
@@ -122,7 +132,10 @@ export function workerEngine(worker: Worker): Engine {
         fail(new Error(event.message || "The preview worker failed"))
     })
     worker.addEventListener("messageerror", () => fail(new Error("The preview worker sent an unreadable message")))
-    const call = <T>(request: Request extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never) =>
+    const call = <T>(
+        request: Request extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never,
+        transfer: Transferable[] = [],
+    ) =>
         new Promise<T>((resolve, reject) => {
             if (failure) {
                 reject(failure)
@@ -130,17 +143,47 @@ export function workerEngine(worker: Worker): Engine {
             }
             const id = ++next
             pending.set(id, { resolve: value => resolve(value as T), reject })
-            worker.postMessage({ ...request, id })
+            try {
+                worker.postMessage({ ...request, id }, transfer)
+            } catch (error) {
+                pending.delete(id)
+                reject(error)
+            }
         })
     return {
-        load(files, report) {
+        async load(files, report) {
             progress = report
-            return call<EngineLoad>({ type: "load", files })
+            try {
+                const { wasm, ...resources } = files
+                let timer: ReturnType<typeof setTimeout> | undefined
+                try {
+                    await Promise.race([
+                        call({ type: "probe", wasm }),
+                        new Promise<never>((_, reject) => {
+                            timer = setTimeout(() => reject(new Error("The preview worker did not start")), 5000)
+                        }),
+                    ])
+                } finally {
+                    clearTimeout(timer)
+                }
+                return await call<EngineLoad>({ type: "load", files: resources }, [files.level.buffer])
+            } catch (error) {
+                if (disposed || files.level.buffer.byteLength === 0) throw error
+                worker.terminate()
+                fail(new Error("The preview worker is unavailable"))
+                fallback = inlineEngine()
+                return fallback.load(files, report)
+            }
+        },
+        setOptions(options) {
+            return fallback?.setOptions(options) ?? call<EngineMetadata>({ type: "setOptions", options })
         },
         frame(time, seek) {
-            return call<WatchFrame>({ type: "frame", time, seek })
+            return fallback?.frame(time, seek) ?? call<WatchFrame>({ type: "frame", time, seek })
         },
         dispose() {
+            disposed = true
+            fallback?.dispose()
             worker.terminate()
             fail(new Error("The preview was disposed"))
         },

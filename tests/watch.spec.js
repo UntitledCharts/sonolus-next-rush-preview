@@ -236,9 +236,17 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
     await page.goto(base)
     await page.evaluate(async () => {
         const starts = []
+        const outputs = new WeakMap()
+        const connect = AudioBufferSourceNode.prototype.connect
+        AudioBufferSourceNode.prototype.connect = function (output, ...args) {
+            outputs.set(this, output)
+            return connect.call(this, output, ...args)
+        }
+        window.outputsByStart = []
         const start = AudioBufferSourceNode.prototype.start
         AudioBufferSourceNode.prototype.start = function (...args) {
             starts.push(args)
+            window.outputsByStart.push(outputs.get(this))
             return start.apply(this, args)
         }
         const { mountWatchPreview } = await import("/index.js")
@@ -262,6 +270,22 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
     expect(await page.evaluate(() => window.starts[0][1])).toBeCloseTo(2.25)
     expect(await page.evaluate(() => player.duration)).toBeCloseTo(7.5)
     await expect.poll(() => page.evaluate(() => window.maxParticles)).toBeGreaterThan(0)
+    await page.getByText("Settings", { exact: true }).click()
+    const music = page.getByRole("slider", { name: "Music volume", exact: true })
+    const effects = page.getByRole("slider", { name: "Sound effect volume", exact: true })
+    await page.addStyleTag({ content: ".sonolus-next-rush-preview::part(bgm-volume) { accent-color: rgb(255, 96, 128) }" })
+    await expect(music).toHaveCSS("accent-color", "rgb(255, 96, 128)")
+    await music.fill("25")
+    await effects.fill("60")
+    const mix = await page.evaluate(() => ({
+        bgm: window.outputsByStart[0].gain.value,
+        sfx: window.outputsByStart[1].gain.value,
+        paused: player.paused,
+    }))
+    expect(mix.bgm).toBeCloseTo(0.25)
+    expect(mix.sfx).toBeCloseTo(0.6)
+    expect(mix.paused).toBe(false)
+    await page.getByText("Settings", { exact: true }).click()
     await page.getByRole("button", { name: "Pause", exact: true }).click()
     const slider = page.getByRole("slider", { name: "Playback position" })
     await page.addStyleTag({ content: ".sonolus-next-rush-preview::part(timeline) { accent-color: rgb(255, 96, 128) }" })
@@ -346,4 +370,322 @@ test("reports load progress and renders without a worker", async ({ page }) => {
     expect(result.progress.every((value, i) => i === 0 || value >= result.progress[i - 1])).toBeTruthy()
     expect(result.seeked).toBeTruthy()
     expect(result.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
+})
+
+test("loads chart and textures concurrently and applies settings from the Next RUSH configuration", async ({ page }) => {
+    await page.addInitScript(() => { Object.defineProperty(navigator, "vibrate", { value: undefined }) })
+    await page.goto(base)
+    const initial = await page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        const bytes = new Uint8Array(await (await fetch("/level")).arrayBuffer())
+        let requestTexture
+        const textureRequested = new Promise(resolve => { requestTexture = resolve })
+        const host = document.createElement("div")
+        host.style.cssText = "width:480px;height:270px"
+        document.body.append(host)
+        const player = await mountWatchPreview(host, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: async () => { await textureRequested; return bytes },
+            skin: { data: "/skin", texture: () => { requestTexture(); return "/atlas" } },
+        })
+        window.settingsPlayer = player
+        player.addEventListener("frame", ({ detail }) => { window.settingsDraws = detail.draws })
+        await player.seek(1.75)
+        return { bytes: bytes.byteLength, draws: window.settingsDraws, speed: player.getOptions()["#NOTE_SPEED"] }
+    })
+    expect(initial.bytes).toBeGreaterThan(0)
+    expect(initial.speed).toBe(6)
+    await page.getByText("Settings", { exact: true }).click()
+    const settings = page.getByRole("form", { name: "Engine settings" })
+    const speed = settings.getByRole("slider", { name: "Note speed", exact: true })
+    await expect(speed).toHaveValue("6")
+    await expect(speed).toBeEnabled()
+    await expect(settings.getByRole("slider", { name: "Speed", exact: true })).toBeEnabled()
+    expect(await settings.getByRole("checkbox").count()).toBeGreaterThan(0)
+    expect(await settings.getByRole("combobox").count()).toBeGreaterThan(0)
+    await expect(settings.getByRole("checkbox", { name: "Haptic", exact: true })).toBeDisabled()
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeDisabled()
+    await expect(settings.getByRole("combobox", { name: "Preview Display Mode", exact: true })).toBeDisabled()
+    await page.evaluate(() => { document.documentElement.lang = "ko-KR" })
+    const korean = page.getByRole("form", { name: "엔진 설정" })
+    await expect(korean.getByRole("slider", { name: "노트 속도", exact: true })).toHaveValue("6")
+    await expect(korean.getByRole("slider", { name: "롱 노트 불투명도", exact: true })).toBeVisible()
+    await expect(korean.getByRole("combobox", { name: "진동 모드", exact: true }).locator("option[value='0']")).toHaveText("사용 안 함")
+    await expect(page.getByRole("button", { name: "재생", exact: true })).toBeVisible()
+    await page.evaluate(() => { document.documentElement.lang = "es-MX" })
+    await expect(settings.getByRole("slider", { name: "Long Note Transparency", exact: true })).toBeVisible()
+    await speed.fill("10")
+    await settings.getByRole("button", { name: "Apply" }).click()
+    await expect(settings).not.toBeVisible()
+    const applied = await page.evaluate(() => ({
+        speed: window.settingsPlayer.getOptions()["#NOTE_SPEED"],
+        time: window.settingsPlayer.currentTime,
+        draws: window.settingsDraws,
+    }))
+    expect(applied.speed).toBe(10)
+    expect(applied.time).toBe(1.75)
+    expect(applied.draws).not.toEqual(initial.draws)
+    await page.evaluate(() => window.settingsPlayer.dispose())
+})
+
+test("applies playback speed and note haptics without pausing or reloading resources", async ({ page }) => {
+    await page.addInitScript(() => {
+        window.pulses = []
+        Object.defineProperty(navigator, "vibrate", {
+            value: duration => { window.pulses.push(duration); return true },
+        })
+        window.musicStarts = []
+        const start = AudioBufferSourceNode.prototype.start
+        AudioBufferSourceNode.prototype.start = function (...args) {
+            window.musicStarts.push({ rate: this.playbackRate.value, offset: args[1] })
+            return start.apply(this, args)
+        }
+    })
+    await page.goto(base)
+    await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const player = await WatchPreview.create(document.querySelector("canvas"), {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" }, bgm: "/bgm.wav",
+        })
+        window.speedPlayer = player
+        await player.seek(1.3)
+        const button = document.createElement("button")
+        button.textContent = "Start preview"
+        button.onclick = () => player.play()
+        document.body.append(button)
+    })
+    const requests = []
+    page.on("request", request => { if (request.resourceType() === "fetch") requests.push(request.url()) })
+    await page.getByRole("button", { name: "Start preview" }).click()
+    await expect.poll(() => page.evaluate(() => window.speedPlayer.paused)).toBe(false)
+    const state = await page.evaluate(async () => {
+        const player = window.speedPlayer
+        let pauses = 0
+        player.addEventListener("pause", () => pauses++)
+        const position = player.currentTime
+        await player.setOptions({ "#SPEED": 2, "#HAPTIC": 1 })
+        return {
+            available: player.isOptionAvailable("#HAPTIC"),
+            pauses,
+            paused: player.paused,
+            position,
+            musicStarts: window.musicStarts,
+        }
+    })
+    expect(state.available).toBe(true)
+    expect(state.pauses).toBe(0)
+    expect(state.paused).toBe(false)
+    expect(state.musicStarts.map(start => start.rate)).toEqual([1, 2])
+    expect(state.musicStarts[1].offset).toBeCloseTo(state.position + 0.5, 3)
+    await expect.poll(() => page.evaluate(() => window.pulses.length)).toBeGreaterThan(0)
+    const rebuild = await page.evaluate(async () => {
+        const player = window.speedPlayer
+        let pausedAt
+        player.addEventListener("pause", () => { pausedAt = player.currentTime }, { once: true })
+        const resumedAt = new Promise(resolve => {
+            player.addEventListener("play", () => resolve(player.currentTime), { once: true })
+        })
+        await player.setOptions({ "#NOTE_SPEED": 7 })
+        return { pausedAt, resumedAt: await resumedAt, speed: player.getOptions()["#NOTE_SPEED"] }
+    })
+    expect(rebuild.speed).toBe(7)
+    expect(rebuild.resumedAt).toBe(rebuild.pausedAt)
+    const seek = await page.evaluate(async () => {
+        const player = window.speedPlayer
+        player.pause()
+        const pulses = window.pulses.length
+        await player.seek(4.8)
+        player.dispose()
+        return { before: pulses, after: window.pulses.length }
+    })
+    expect(seek.after).toBe(seek.before)
+    expect(requests).toEqual([])
+})
+
+test("falls back to inline WASM, regular images, and WebGL 1 on a limited browser", async ({ page }) => {
+    await page.addInitScript(() => {
+        const send = Worker.prototype.postMessage
+        Worker.prototype.postMessage = function (message, ...args) {
+            if (message.type === "probe") throw new DOMException("WebAssembly.Module cannot be cloned", "DataCloneError")
+            return send.call(this, message, ...args)
+        }
+        window.createImageBitmap = undefined
+        const getContext = HTMLCanvasElement.prototype.getContext
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+            return type === "webgl2" ? null : getContext.call(this, type, ...args)
+        }
+    })
+    await page.goto(base)
+    const requests = []
+    page.on("request", request => { if (new URL(request.url()).pathname === "/level") requests.push(request.url()) })
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const player = await WatchPreview.create(document.querySelector("canvas"), {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        })
+        let frame
+        player.addEventListener("frame", event => { frame = event.detail })
+        await player.seek(1.8)
+        const gl = player.canvas.getContext("webgl")
+        const pixels = new Uint8Array(player.canvas.width * player.canvas.height * 4)
+        gl.readPixels(0, 0, player.canvas.width, player.canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+        player.dispose()
+        return { frame, lit: pixels.some((value, index) => index % 4 !== 3 && value !== 0) }
+    })
+    expect(requests).toHaveLength(1)
+    expect(result.lit).toBeTruthy()
+    expect(result.frame.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
+})
+
+test("renders with Canvas 2D and keeps settings available when an engine reads dynamic option indices", async ({ page }) => {
+    await page.addInitScript(() => {
+        const getContext = HTMLCanvasElement.prototype.getContext
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+            return type === "webgl2" || type === "webgl" ? null : getContext.call(this, type, ...args)
+        }
+    })
+    await page.goto(base)
+    const program = { ...watch, nodes: [...watch.nodes] }
+    const levelOptionBlock = 2002
+    const optionBlock = program.nodes.findIndex(node => node.value === levelOptionBlock)
+    const zero = program.nodes.findIndex(node => node.value === 0)
+    const stride = program.nodes.findIndex(node => node.value === 1)
+    const dynamic = program.nodes.push({ func: "Add", args: [zero, zero] }) - 1
+    const readOption = program.nodes.push({ func: "GetShifted", args: [optionBlock, zero, dynamic, stride] }) - 1
+    program.updateSpawn = program.nodes.push({ func: "Execute", args: [readOption, program.updateSpawn] }) - 1
+    const result = await page.evaluate(async watchData => {
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        const player = await mountWatchPreview(container, {
+            watch: new Blob([watchData]), configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        })
+        window.canvasPlayer = player
+        let draws
+        player.addEventListener("frame", ({ detail }) => { draws = detail.draws })
+        const ctx = player.canvas.getContext("2d")
+        const read = () => ctx.getImageData(0, 0, player.canvas.width, player.canvas.height).data
+        await player.seek(1.8)
+        const before = read()
+        await player.seek(4.6)
+        const pixels = read()
+        return {
+            draws,
+            lit: pixels.some((value, index) => index % 4 !== 3 && value !== 0),
+            moved: pixels.some((value, index) => value !== before[index]),
+        }
+    }, JSON.stringify(program))
+    expect(result.lit).toBeTruthy()
+    expect(result.moved).toBeTruthy()
+    expect(result.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
+    await page.getByText("Settings", { exact: true }).click()
+    const settings = page.getByRole("form", { name: "Engine settings" })
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeEnabled()
+    await page.evaluate(() => window.canvasPlayer.dispose())
+})
+
+test("preserves Watch expression evaluation, nested breaks, and callback failures", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        async function run(nodes, updateSpawn) {
+            const canvas = document.createElement("canvas")
+            document.body.append(canvas)
+            const watch = {
+                nodes, updateSpawn, archetypes: [],
+                skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+            }
+            try {
+                const player = await WatchPreview.create(canvas, {
+                    watch: new Blob([JSON.stringify(watch)]),
+                    level: new Blob([JSON.stringify({ entities: [] })]),
+                    configuration: new Uint8Array(),
+                })
+                player.dispose()
+                return null
+            } catch (error) {
+                return error.message
+            } finally {
+                canvas.remove()
+            }
+        }
+        const nestedBreak = count => [
+            { value: count }, { value: 9 }, { func: "Break", args: [0, 1] },
+            { func: "Execute", args: [2, 1] }, { func: "Block", args: [3] },
+            { func: "Block", args: [4] },
+        ]
+        const compareTemporary = value => [
+            { value: 10000 }, { value: 0 }, { value: 7 }, { value: 1 }, { value },
+            { func: "Add", args: [4, 1] },
+            { func: "Set", args: [0, 1, 5] },
+            { func: "Execute", args: [6, 3] },
+            { func: "Get", args: [0, 1] },
+            { func: "Equal", args: [8, 2] },
+            { func: "And", args: [7, 9] },
+            { func: "Spawn", args: [3] },
+            { func: "If", args: [10, 1, 11] },
+        ]
+        return {
+            equal: await run(compareTemporary(7), 12),
+            different: await run(compareTemporary(8), 12),
+            nested: await run(nestedBreak(2), 5),
+            escaping: await run(nestedBreak(3), 5),
+            depth: await run([{ func: "Block", args: [0] }], 0),
+            spawn: await run([{ value: 1 }, { func: "Spawn", args: [0] }], 1),
+        }
+    })
+    expect(result.equal).toBeNull()
+    expect(result.different).toContain("Spawn references unknown archetype 1")
+    expect(result.nested).toBeNull()
+    expect(result.escaping).toContain("Break escaped the Watch callback")
+    expect(result.depth).toContain("Watch call depth limit exceeded")
+    expect(result.spawn).toContain("Spawn references unknown archetype 1")
+})
+
+test("preserves spawn callbacks when moving across time ranges in either direction", async ({ page }) => {
+    await page.goto(base)
+    const draws = await page.evaluate(async () => {
+        const { compile, vm } = await import("/assets.js")
+        const bridge = await vm(await compile("/sonolus_next_rush_preview.wasm"))
+        const nodes = []
+        const value = value => nodes.push({ value }) - 1
+        const call = (func, ...args) => nodes.push({ func, args }) - 1
+        const zero = value(0)
+        const one = value(1)
+        const two = value(2)
+        const three = value(3)
+        const time = call("Get", value(1001), zero)
+        const updateSpawn = call("Execute",
+            call("If", call("Equal", time, two), call("Spawn", two), zero), time)
+        const draw = z => ({ index: call("Draw",
+            zero, zero, zero, zero, one, one, one, one, zero, value(z), one) })
+        const watch = {
+            nodes,
+            updateSpawn,
+            archetypes: [
+                { name: "Inactive" },
+                {
+                    name: "Note", spawnTime: { index: one }, despawnTime: { index: three },
+                    initialize: draw(10), updateParallel: draw(11), terminate: draw(12),
+                },
+                {
+                    name: "Spawned", spawnTime: { index: three }, despawnTime: { index: value(5) },
+                    initialize: draw(20), updateParallel: draw(21), terminate: draw(22),
+                },
+            ],
+            skin: { sprites: [{ id: 0, name: "marker" }] },
+            effect: { clips: [] }, particle: { effects: [] },
+        }
+        const entities = Array.from({ length: 129 }, () => ({ archetype: "Inactive" }))
+        entities.push({ archetype: "Note" })
+        const encode = data => new TextEncoder().encode(JSON.stringify(data))
+        const empty = new Uint8Array()
+        bridge.load(encode(watch), encode({ entities }), empty, empty, { aspect: 1, skin: ["marker"] })
+        return [0, 1, 2, 3, 4, 5, 1].map(time => bridge.frame(time, true).draws.map(draw => draw.z[0]))
+    })
+    expect(draws).toEqual([[], [10, 11], [11], [12, 20, 21], [21], [22], [10, 11]])
 })

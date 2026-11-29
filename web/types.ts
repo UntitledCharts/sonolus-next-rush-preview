@@ -7,10 +7,15 @@ export type ResourceSource = ResourceValue | (() => ResourceValue | Promise<Reso
 export interface CreateOptions {
     worker?: Worker | false
     onProgress?: (value: number) => void
+    renderer?: "auto" | "canvas2d"
+    bgmVolume?: number
+    sfxVolume?: number
 }
 
 export interface MountOptions extends CreateOptions {
     controls?: boolean
+    settings?: boolean
+    locale?: string
 }
 
 export interface AtlasSource {
@@ -75,10 +80,31 @@ export interface EngineOptions extends NonNullable<PreviewSource["runtime"]> {
     effect: string[]
 }
 
+interface EngineOptionBase {
+    name: string
+    title?: string
+    description?: string
+    category?: string
+    def: number
+}
+
+export type EngineOption = EngineOptionBase & (
+    | { type: "slider"; min: number; max: number; step: number }
+    | { type: "toggle" }
+    | { type: "select"; values: string[] }
+)
+
+export interface EngineConfiguration {
+    options?: EngineOption[]
+    optionCategories?: { name: string; title: string }[]
+}
+
 export interface EngineMetadata {
     duration: number
     bgmOffset: number
     audio: AudioEvent[]
+    hapticTimes?: number[]
+    optionUsage?: boolean[]
 }
 
 type Corner = `${"x" | "y"}${1 | 2 | 3 | 4}`
@@ -105,7 +131,9 @@ export interface ParticleAtlasData extends AtlasData {
     effects: { name: string }[]
 }
 
+export type TextureImage = ImageBitmap | HTMLImageElement
+
 export interface Atlas<T extends AtlasData = AtlasData> {
     data: T
-    image: ImageBitmap
+    image: TextureImage
 }

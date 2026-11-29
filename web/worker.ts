@@ -9,6 +9,7 @@ interface WorkerScope {
 
 const scope = globalThis as unknown as WorkerScope
 let bridge: Bridge | null = null
+let wasm: WebAssembly.Module | null = null
 
 function answer(id: number, run: () => unknown) {
     try {
@@ -25,8 +26,15 @@ function loaded() {
 
 scope.addEventListener("message", event => {
     const request = event.data
-    if (request.type === "load") {
-        startEngine(request.files, value => scope.postMessage({ type: "progress", value })).then(
+    if (request.type === "probe") {
+        wasm = request.wasm
+        answer(request.id, () => null)
+    } else if (request.type === "load") {
+        if (!wasm) {
+            answer(request.id, () => { throw new Error("The worker has no WebAssembly module") })
+            return
+        }
+        startEngine({ ...request.files, wasm }, value => scope.postMessage({ type: "progress", value })).then(
             started => {
                 bridge = started.bridge
                 scope.postMessage({ type: "result", id: request.id, ok: true, value: started.result })
@@ -38,6 +46,8 @@ scope.addEventListener("message", event => {
                 error: error instanceof Error ? error.message : String(error),
             }),
         )
+    } else if (request.type === "setOptions") {
+        answer(request.id, () => loaded().setOptions(request.options))
     } else {
         answer(request.id, () => loaded().frame(request.time, request.seek))
     }

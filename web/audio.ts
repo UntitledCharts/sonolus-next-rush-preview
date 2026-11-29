@@ -8,7 +8,11 @@ interface SoundClip {
 
 let context: AudioContext | undefined
 function audioContext() {
-    context ??= new AudioContext()
+    const Audio = globalThis.AudioContext ?? (globalThis as typeof globalThis & {
+        webkitAudioContext?: typeof AudioContext
+    }).webkitAudioContext
+    if (!Audio) throw new Error("This browser does not support Web Audio")
+    context ??= new Audio()
     return context
 }
 
@@ -19,19 +23,20 @@ function setAudioSession(type: "auto" | "playback") {
     if (session) session.type = type
 }
 
-export async function loadAudio(bgm: Uint8Array | null, clips: EngineClip[]) {
-    if (!bgm && !clips.length) return null
-    const ctx = audioContext()
-    const decode = (bytes: Uint8Array) => ctx.decodeAudioData(bytes.slice().buffer)
-    const [music, sounds] = await Promise.all([
-        bgm ? decode(bgm) : null,
-        Promise.all(clips.map(async ({ name, bytes }) => ({ name, buffer: await decode(bytes) }))),
-    ])
-    return new Sound(ctx, music, sounds)
+export function decodeAudio(bytes: Uint8Array) {
+    return audioContext().decodeAudioData(bytes.slice().buffer)
+}
+
+export async function loadAudio(music: AudioBuffer | null, clips: EngineClip[]) {
+    if (!music && !clips.length) return null
+    const sounds = await Promise.all(clips.map(async ({ name, bytes }) => ({ name, buffer: await decodeAudio(bytes) })))
+    return new Sound(audioContext(), music, sounds)
 }
 
 export class Sound {
     readonly gain: GainNode
+    readonly bgmGain: GainNode
+    readonly sfxGain: GainNode
     private readonly playing = new Set<AudioBufferSourceNode>()
     private readonly loops = new Map<number, AudioBufferSourceNode>()
     private readonly counter = new Map<number, number>()
@@ -40,6 +45,7 @@ export class Sound {
     private active = false
     private startTime = 0
     private anchor = 0
+    private rate = 1
     private holdsSession = false
 
     constructor(
@@ -48,13 +54,17 @@ export class Sound {
         readonly clips: SoundClip[],
     ) {
         this.gain = context.createGain()
+        this.bgmGain = context.createGain()
+        this.sfxGain = context.createGain()
+        this.bgmGain.connect(this.gain)
+        this.sfxGain.connect(this.gain)
         this.gain.connect(context.destination)
     }
     get end() {
         return this.music?.duration
     }
     get time() {
-        return this.startTime + this.context.currentTime - this.anchor
+        return this.startTime + (this.context.currentTime - this.anchor) * this.rate
     }
     async ready() {
         if (!this.holdsSession) {
@@ -68,12 +78,13 @@ export class Sound {
         this.holdsSession = false
         if (--sessionHolders === 0) setAudioSession("auto")
     }
-    private source(buffer: AudioBuffer | undefined, when: number, at: number, loop = false) {
+    private source(buffer: AudioBuffer | undefined, when: number, at: number, loop = false, rate = 1, output = this.sfxGain) {
         if (!buffer || at >= buffer.duration) return null
         const source = this.context.createBufferSource()
         source.buffer = buffer
         source.loop = loop
-        source.connect(this.gain)
+        source.playbackRate.value = rate
+        source.connect(output)
         this.playing.add(source)
         source.onended = () => {
             this.playing.delete(source)
@@ -82,14 +93,17 @@ export class Sound {
         source.start(when, at)
         return source
     }
-    start(time: number, bgmOffset: number) {
+    start(time: number, bgmOffset: number, rate: number) {
         this.stop()
         this.startTime = time
+        this.rate = rate
         this.anchor = this.context.currentTime
         this.active = true
         this.counter.clear()
         const offset = time + bgmOffset
-        if (this.music) this.source(this.music, this.anchor + Math.max(0, -offset), Math.max(0, offset))
+        if (this.music) {
+            this.source(this.music, this.anchor + Math.max(0, -offset) / rate, Math.max(0, offset), false, rate, this.bgmGain)
+        }
         const currentLoops = new Map<number, AudioEvent>()
         this.index = 0
         while (this.index < this.events.length && this.events[this.index].time < time) {
@@ -105,7 +119,7 @@ export class Sound {
     }
     private schedule(event: AudioEvent) {
         const { handle, time, clip, op, distance } = event
-        const when = this.anchor + time - this.startTime
+        const when = this.anchor + (time - this.startTime) / this.rate
         const now = this.context.currentTime
         switch (op) {
             case "stop": {
@@ -134,7 +148,7 @@ export class Sound {
     }
     update(events: AudioEvent[] = []) {
         if (!this.active) return
-        const until = this.time + 0.15
+        const until = this.time + 0.15 * this.rate
         while (this.index < this.events.length && this.events[this.index].time <= until) {
             this.schedule(this.events[this.index++])
         }
@@ -149,6 +163,8 @@ export class Sound {
     dispose() {
         this.stop()
         this.release()
+        this.bgmGain.disconnect()
+        this.sfxGain.disconnect()
         this.gain.disconnect()
     }
 }

@@ -1,7 +1,7 @@
 use crate::{
     data::{RawNode, Result},
     math::{Ease, clamp, lerp},
-    runtime::State,
+    runtime::{OPTION_BLOCK, State, TEMPORARY_BLOCK},
 };
 
 const MAX_DEPTH: usize = 256;
@@ -96,21 +96,138 @@ fn memory_opcode(name: &str) -> Option<(Op, usize, usize)> {
     Some((Op::Memory(mode, address), argc, argc))
 }
 
+#[derive(Clone, Copy)]
+enum Offset {
+    Fixed(i32),
+    Node(usize),
+}
+
+#[derive(Clone, Copy)]
+enum Scalar {
+    Number(f32),
+    Temporary(i32),
+}
+
 enum Node {
     Value(f32),
     Call(Op, Box<[usize]>),
+    ScalarBinary(Op, Scalar, Scalar),
+    Select(usize, f32, f32),
+    Sequence(Box<[usize]>, f32),
+    Read(i32, Offset),
+    Write(i32, Offset, usize),
+    ReadTemporary(Offset),
+    WriteTemporary(Offset, usize),
+    WriteTemporaryAndReturn(i32, usize, f32),
+    WriteValue(i32, i32, f32),
+    DirectMemory(Memory, i32, i32, Option<usize>),
+    ShiftedMemory(usize),
+}
+
+struct ShiftedMemory {
+    mode: Memory,
+    block: i32,
+    base: i32,
+    index: usize,
+    stride: i32,
+    value: Option<usize>,
+}
+
+impl ShiftedMemory {
+    fn offset(&self, index: f32) -> i64 {
+        i64::from(self.base) + i64::from(index as i32) * i64::from(self.stride)
+    }
 }
 
 pub struct Program {
     nodes: Vec<Node>,
+    shifted_memory: Vec<ShiftedMemory>,
 }
 
-enum Flow {
-    Break(usize, f32),
-    Fault(String),
+// Keep the value and control-flow tag in one WebAssembly return register.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Eval(u64);
+
+impl Eval {
+    const FAULT: u32 = 1;
+    const BREAK_BASE: u32 = 2;
+
+    fn number(value: f32) -> Self {
+        Self(u64::from(value.to_bits()))
+    }
+
+    fn offset(value: i32) -> Self {
+        Self(u64::from(value as u32))
+    }
+
+    fn branch(count: usize, value: f32) -> Self {
+        // A break deeper than the call limit can only escape the callback.
+        let count = count.min((u32::MAX - Self::BREAK_BASE) as usize) as u32;
+        Self((u64::from(count + Self::BREAK_BASE) << 32) | u64::from(value.to_bits()))
+    }
+
+    #[cold]
+    fn fault(state: &mut State, message: impl Into<String>) -> Self {
+        state.execution_error = Some(message.into());
+        Self(u64::from(Self::FAULT) << 32)
+    }
+
+    fn tag(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    fn value(self) -> f32 {
+        f32::from_bits(self.0 as u32)
+    }
+
+    fn as_offset(self) -> i64 {
+        i64::from(self.0 as i32)
+    }
 }
 
-type Eval = std::result::Result<f32, Flow>;
+macro_rules! checked {
+    ($expression:expr) => {{
+        let result = $expression;
+        if result.tag() != 0 {
+            return result;
+        }
+        result
+    }};
+}
+
+impl Scalar {
+    fn from_node(node: &Node) -> Option<Self> {
+        match node {
+            Node::Value(value) => Some(Self::Number(*value)),
+            Node::ReadTemporary(Offset::Fixed(offset)) => Some(Self::Temporary(*offset)),
+            _ => None,
+        }
+    }
+
+    fn steps(self) -> usize {
+        match self {
+            Self::Number(_) => 1,
+            Self::Temporary(_) => 3,
+        }
+    }
+
+    fn read(self, state: &State) -> f32 {
+        match self {
+            Self::Number(value) => value,
+            Self::Temporary(offset) => state.read_temporary(i64::from(offset)),
+        }
+    }
+
+    fn eval(self, state: &mut State, depth: usize) -> Eval {
+        if depth > MAX_DEPTH || (depth == MAX_DEPTH && matches!(self, Self::Temporary(_))) {
+            checked!(Program::steps(state, 1));
+            return Eval::fault(state, "Watch call depth limit exceeded");
+        }
+        checked!(Program::steps(state, self.steps()));
+        Eval::number(self.read(state))
+    }
+}
 
 fn flag(value: bool) -> f32 {
     if value { 1.0 } else { 0.0 }
@@ -123,7 +240,7 @@ fn modulo(a: f32, b: f32) -> f32 {
 impl Program {
     pub fn new(nodes: Vec<RawNode>) -> Result<Self> {
         let count = nodes.len();
-        let nodes = nodes
+        let mut nodes = nodes
             .into_iter()
             .enumerate()
             .map(|(i, node)| {
@@ -141,50 +258,362 @@ impl Program {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { nodes })
+        let mut shifted_memory = Vec::new();
+        for index in 0..nodes.len() {
+            let Node::Call(Op::Memory(mode, address), args) = &nodes[index] else {
+                continue;
+            };
+            let Node::Value(block) = nodes[args[0]] else {
+                continue;
+            };
+            let id = block as i32;
+            if id as f32 != block {
+                continue;
+            }
+            match address {
+                Address::Pointed => continue,
+                Address::Shifted => {
+                    let (Node::Value(base), Node::Value(stride)) =
+                        (&nodes[args[1]], &nodes[args[3]])
+                    else {
+                        continue;
+                    };
+                    let memory = ShiftedMemory {
+                        mode: *mode,
+                        block: id,
+                        base: *base as i32,
+                        index: args[2],
+                        stride: *stride as i32,
+                        value: args.get(4).copied(),
+                    };
+                    nodes[index] = Node::ShiftedMemory(shifted_memory.len());
+                    shifted_memory.push(memory);
+                    continue;
+                }
+                Address::Direct => (),
+            }
+            let offset = match nodes[args[1]] {
+                Node::Value(offset) => Offset::Fixed(offset as i32),
+                _ => Offset::Node(args[1]),
+            };
+            match mode {
+                Memory::Get if id == TEMPORARY_BLOCK => nodes[index] = Node::ReadTemporary(offset),
+                Memory::Get => nodes[index] = Node::Read(id, offset),
+                Memory::Set => {
+                    let value = args[2];
+                    nodes[index] = match (offset, &nodes[value]) {
+                        (Offset::Fixed(offset), Node::Value(value)) => {
+                            Node::WriteValue(id, offset, *value)
+                        }
+                        _ if id == TEMPORARY_BLOCK => Node::WriteTemporary(offset, value),
+                        _ => Node::Write(id, offset, value),
+                    };
+                }
+                _ => {
+                    if let Offset::Fixed(offset) = offset {
+                        nodes[index] = Node::DirectMemory(*mode, id, offset, args.get(2).copied());
+                    }
+                }
+            }
+        }
+        for index in 0..nodes.len() {
+            let Node::Call(op, args) = &nodes[index] else {
+                continue;
+            };
+            match op {
+                Op::If => {
+                    if let (Node::Value(yes), Node::Value(no)) = (&nodes[args[1]], &nodes[args[2]])
+                    {
+                        nodes[index] = Node::Select(args[0], *yes, *no);
+                    }
+                    continue;
+                }
+                Op::Execute => {
+                    if let Some((&last, body)) = args.split_last()
+                        && let Node::Value(value) = nodes[last]
+                    {
+                        nodes[index] = if let &[statement] = body
+                            && let Node::WriteTemporary(Offset::Fixed(offset), input) =
+                                nodes[statement]
+                        {
+                            Node::WriteTemporaryAndReturn(offset, input, value)
+                        } else {
+                            Node::Sequence(body.into(), value)
+                        };
+                    }
+                    continue;
+                }
+                _ => (),
+            }
+            let &[left, right] = args.as_ref() else {
+                continue;
+            };
+            if matches!(
+                op,
+                Op::Add
+                    | Op::Subtract
+                    | Op::Multiply
+                    | Op::Divide
+                    | Op::Mod
+                    | Op::Rem
+                    | Op::Power
+                    | Op::Equal
+                    | Op::NotEqual
+                    | Op::Greater
+                    | Op::GreaterOr
+                    | Op::Less
+                    | Op::LessOr
+                    | Op::Min
+                    | Op::Max
+            ) && let (Some(left), Some(right)) = (
+                Scalar::from_node(&nodes[left]),
+                Scalar::from_node(&nodes[right]),
+            ) {
+                nodes[index] = Node::ScalarBinary(*op, left, right);
+            }
+        }
+        Ok(Self {
+            nodes,
+            shifted_memory,
+        })
+    }
+
+    pub fn option_usage(&self, option_count: usize) -> Vec<bool> {
+        let mut used = vec![false; option_count];
+        let value = |index| match self.nodes.get(index) {
+            Some(Node::Value(value)) => Some(*value),
+            _ => None,
+        };
+        for node in &self.nodes {
+            let static_read = match node {
+                Node::Read(OPTION_BLOCK, Offset::Fixed(offset)) => Some(i64::from(*offset)),
+                Node::Read(OPTION_BLOCK, Offset::Node(_)) => return vec![true; option_count],
+                Node::DirectMemory(_, OPTION_BLOCK, offset, _) => Some(i64::from(*offset)),
+                Node::ShiftedMemory(index) => {
+                    let memory = &self.shifted_memory[*index];
+                    if memory.block != OPTION_BLOCK || matches!(memory.mode, Memory::Set) {
+                        continue;
+                    }
+                    let Some(index) = value(memory.index) else {
+                        return vec![true; option_count];
+                    };
+                    Some(memory.offset(index))
+                }
+                _ => None,
+            };
+            if let Some(index) = static_read.and_then(|offset| usize::try_from(offset).ok())
+                && let Some(usage) = used.get_mut(index)
+            {
+                *usage = true;
+            }
+            let Node::Call(op, args) = node else { continue };
+            match op {
+                Op::Memory(_, Address::Pointed) => return vec![true; option_count],
+                Op::Memory(Memory::Set, _) => (),
+                Op::Memory(_, address) => match value(args[0]).map(|block| block as i32) {
+                    Some(OPTION_BLOCK) => {
+                        let Some(offset) = value(args[1]) else {
+                            return vec![true; option_count];
+                        };
+                        let offset = i64::from(offset as i32);
+                        let offset = if matches!(address, Address::Shifted) {
+                            let (Some(index), Some(stride)) = (value(args[2]), value(args[3]))
+                            else {
+                                return vec![true; option_count];
+                            };
+                            offset + i64::from(index as i32) * i64::from(stride as i32)
+                        } else {
+                            offset
+                        };
+                        if let Ok(index) = usize::try_from(offset)
+                            && let Some(usage) = used.get_mut(index)
+                        {
+                            *usage = true;
+                        }
+                    }
+                    None => return vec![true; option_count],
+                    _ => (),
+                },
+                Op::Copy if value(args[0]).is_none_or(|block| block as i32 == OPTION_BLOCK) => {
+                    return vec![true; option_count];
+                }
+                _ => (),
+            }
+        }
+        used
     }
 
     pub fn run(&self, index: usize, state: &mut State) -> Result<f32> {
-        match self.eval(index, state, 0) {
-            Ok(value) => Ok(value),
-            Err(Flow::Fault(message)) => Err(message),
-            Err(Flow::Break(_, _)) => Err("Break escaped the Watch callback".into()),
+        let result = self.eval(index, state, 0);
+        match result.tag() {
+            0 => Ok(result.value()),
+            Eval::FAULT => Err(state
+                .execution_error
+                .take()
+                .expect("Watch fault has an error")),
+            _ => Err("Break escaped the Watch callback".into()),
+        }
+    }
+
+    #[inline]
+    fn steps(state: &mut State, count: usize) -> Eval {
+        state.instructions += count;
+        if state.instructions % PROGRESS_STEP < count && state.load_estimate > 0 {
+            let completed = state.instructions / PROGRESS_STEP * PROGRESS_STEP;
+            crate::report_progress(
+                (state.loaded + completed as u64) as f64 / state.load_estimate as f64,
+            );
+        }
+        if state.instructions > state.instruction_limit {
+            return Eval::fault(state, "Watch execution limit exceeded");
+        }
+        Eval::number(0.0)
+    }
+
+    #[inline(always)]
+    fn memory_offset(&self, state: &mut State, offset: Offset, depth: usize) -> Eval {
+        if depth == MAX_DEPTH {
+            return Eval::fault(state, "Watch call depth limit exceeded");
+        }
+        match offset {
+            Offset::Fixed(offset) => {
+                checked!(Self::steps(state, 2));
+                Eval::offset(offset)
+            }
+            Offset::Node(node) => {
+                checked!(Self::steps(state, 1));
+                Eval::offset(checked!(self.eval(node, state, depth + 1)).value() as i32)
+            }
         }
     }
 
     fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
-        state.instructions += 1;
-        if state.instructions.is_multiple_of(PROGRESS_STEP) && state.load_estimate > 0 {
-            crate::report_progress(
-                (state.loaded + state.instructions as u64) as f64 / state.load_estimate as f64,
-            );
-        }
-        if state.instructions > state.instruction_limit {
-            return Err(Flow::Fault("Watch execution limit exceeded".into()));
-        }
+        checked!(Self::steps(state, 1));
         if depth > MAX_DEPTH {
-            return Err(Flow::Fault("Watch call depth limit exceeded".into()));
+            return Eval::fault(state, "Watch call depth limit exceeded");
         }
         let (op, args) = match self.nodes.get(node) {
-            Some(Node::Value(value)) => return Ok(*value),
+            Some(Node::Value(value)) => return Eval::number(*value),
             Some(Node::Call(op, args)) => (*op, args.as_ref()),
-            None => return Err(Flow::Fault(format!("Missing callback node {node}"))),
+            Some(Node::Select(test, yes, no)) => {
+                let condition = checked!(self.eval(*test, state, depth + 1)).value();
+                checked!(Self::steps(state, 1));
+                return Eval::number(if condition != 0.0 { *yes } else { *no });
+            }
+            Some(Node::Sequence(body, value)) => {
+                for &instruction in body {
+                    checked!(self.eval(instruction, state, depth + 1));
+                }
+                checked!(Self::steps(state, 1));
+                if depth == MAX_DEPTH {
+                    return Eval::fault(state, "Watch call depth limit exceeded");
+                }
+                return Eval::number(*value);
+            }
+            Some(Node::ScalarBinary(op, left, right)) => {
+                if depth < MAX_DEPTH - 1 {
+                    checked!(Self::steps(state, left.steps() + right.steps()));
+                    return Eval::number(binary(*op, left.read(state), right.read(state)));
+                }
+                let left = checked!(left.eval(state, depth + 1)).value();
+                let right = checked!(right.eval(state, depth + 1)).value();
+                return Eval::number(binary(*op, left, right));
+            }
+            Some(Node::Read(block, offset)) => {
+                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                return Eval::number(state.read(*block, offset));
+            }
+            Some(Node::Write(block, offset, value)) => {
+                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                let value = checked!(self.eval(*value, state, depth + 1)).value();
+                state.write(*block, offset, value);
+                return Eval::number(value);
+            }
+            Some(Node::ReadTemporary(offset)) => {
+                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                return Eval::number(state.read_temporary(offset));
+            }
+            Some(Node::WriteTemporaryAndReturn(offset, input, result)) => {
+                if depth >= MAX_DEPTH - 1 {
+                    checked!(Self::steps(state, 1));
+                    return Eval::fault(state, "Watch call depth limit exceeded");
+                }
+                checked!(Self::steps(state, 3));
+                let input = checked!(self.eval(*input, state, depth + 2)).value();
+                state.write_temporary(i64::from(*offset), input);
+                checked!(Self::steps(state, 1));
+                return Eval::number(*result);
+            }
+            Some(Node::WriteTemporary(offset, value)) => {
+                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                let value = checked!(self.eval(*value, state, depth + 1)).value();
+                state.write_temporary(offset, value);
+                return Eval::number(value);
+            }
+            Some(Node::WriteValue(block, offset, value)) => {
+                if depth == MAX_DEPTH {
+                    return Eval::fault(state, "Watch call depth limit exceeded");
+                }
+                checked!(Self::steps(state, 3));
+                if *block == TEMPORARY_BLOCK {
+                    state.write_temporary(i64::from(*offset), *value);
+                } else {
+                    state.write(*block, i64::from(*offset), *value);
+                }
+                return Eval::number(*value);
+            }
+            Some(Node::DirectMemory(op, block, offset, value)) => {
+                checked!(Self::steps(state, 2));
+                if depth == MAX_DEPTH {
+                    return Eval::fault(state, "Watch call depth limit exceeded");
+                }
+                let value = match value {
+                    Some(node) => checked!(self.eval(*node, state, depth + 1)).value(),
+                    None => 0.0,
+                };
+                return Eval::number(access_memory(state, *op, *block, i64::from(*offset), value));
+            }
+            Some(Node::ShiftedMemory(index)) => {
+                let memory = &self.shifted_memory[*index];
+                if depth == MAX_DEPTH {
+                    return Eval::fault(state, "Watch call depth limit exceeded");
+                }
+                checked!(Self::steps(state, 2));
+                let index = checked!(self.eval(memory.index, state, depth + 1)).value();
+                checked!(Self::steps(state, 1));
+                let offset = memory.offset(index);
+                if matches!(memory.mode, self::Memory::Get) {
+                    return Eval::number(state.read(memory.block, offset));
+                }
+                let value = match memory.value {
+                    Some(node) => checked!(self.eval(node, state, depth + 1)).value(),
+                    None => 0.0,
+                };
+                return Eval::number(access_memory(
+                    state,
+                    memory.mode,
+                    memory.block,
+                    offset,
+                    value,
+                ));
+            }
+            None => return Eval::fault(state, format!("Missing callback node {node}")),
         };
         let eval = |state: &mut State, id| self.eval(id, state, depth + 1);
         use Op::*;
-        Ok(match op {
+        Eval::number(match op {
             If => {
-                let condition = eval(state, args[0])?;
-                eval(state, args[if condition != 0.0 { 1 } else { 2 }])?
+                let condition = checked!(eval(state, args[0])).value();
+                return eval(state, args[if condition != 0.0 { 1 } else { 2 }]);
             }
             And | Or => {
                 let find = matches!(op, Or);
                 let mut last = flag(!find);
                 for &arg in args {
-                    let value = eval(state, arg)?;
+                    let value = checked!(eval(state, arg)).value();
                     last = value;
                     if (value != 0.0) == find {
-                        return Ok(value);
+                        return Eval::number(value);
                     }
                 }
                 last
@@ -192,32 +621,37 @@ impl Program {
             Execute | Execute0 => {
                 let mut value = 0.0;
                 for &arg in args {
-                    value = eval(state, arg)?;
+                    value = checked!(eval(state, arg)).value();
                 }
                 if matches!(op, Execute) { value } else { 0.0 }
             }
-            Block => match eval(state, args[0]) {
-                Ok(result) => result,
-                Err(Flow::Break(1, value)) => value,
-                Err(Flow::Break(count, value)) => {
-                    return Err(Flow::Break(count.saturating_sub(1), value));
+            Block => {
+                let result = eval(state, args[0]);
+                match result.tag() {
+                    0 | Eval::FAULT => return result,
+                    tag => {
+                        let count = (tag - Eval::BREAK_BASE) as usize;
+                        if count == 1 {
+                            return Eval::number(result.value());
+                        }
+                        return Eval::branch(count.saturating_sub(1), result.value());
+                    }
                 }
-                Err(error) => return Err(error),
-            },
+            }
             Break => {
-                let count = eval(state, args[0])? as usize;
-                let value = eval(state, args[1])?;
-                return Err(Flow::Break(count, value));
+                let count = checked!(eval(state, args[0])).value() as usize;
+                let value = checked!(eval(state, args[1])).value();
+                return Eval::branch(count, value);
             }
             While | DoWhile => {
                 let (test, body) = if matches!(op, DoWhile) {
-                    eval(state, args[0])?;
+                    checked!(eval(state, args[0]));
                     (args[1], args[0])
                 } else {
                     (args[0], args[1])
                 };
-                while eval(state, test)? != 0.0 {
-                    eval(state, body)?;
+                while checked!(eval(state, test)).value() != 0.0 {
+                    checked!(eval(state, body));
                 }
                 0.0
             }
@@ -227,7 +661,7 @@ impl Program {
                     let Some(&branch) = args.get(next) else {
                         break 0.0;
                     };
-                    let value = eval(state, branch)?;
+                    let value = checked!(eval(state, branch)).value();
                     if next == args.len() - 1 {
                         break value;
                     }
@@ -239,7 +673,7 @@ impl Program {
                 }
             }
             Switch | SwitchWithDefault | SwitchInteger | SwitchIntegerWithDefault => {
-                let key = eval(state, args[0])?;
+                let key = checked!(eval(state, args[0])).value();
                 let branches = &args[1..];
                 let (branches, default) =
                     if matches!(op, SwitchWithDefault | SwitchIntegerWithDefault) {
@@ -254,7 +688,7 @@ impl Program {
                 } else {
                     let mut found = None;
                     for pair in branches.as_chunks::<2>().0 {
-                        if eval(state, pair[0])? == key {
+                        if checked!(eval(state, pair[0])).value() == key {
                             found = Some(pair[1]);
                             break;
                         }
@@ -262,46 +696,47 @@ impl Program {
                     found
                 };
                 match branch.or(default) {
-                    Some(branch) => eval(state, branch)?,
+                    Some(branch) => return eval(state, branch),
                     None => 0.0,
                 }
             }
             Add | Subtract | Multiply | Divide | Mod | Rem | Power => {
                 let (&first, rest) = match args.split_first() {
                     Some(parts) => parts,
-                    None => return Ok(flag(matches!(op, Multiply | Divide | Power))),
+                    None => return Eval::number(flag(matches!(op, Multiply | Divide | Power))),
                 };
-                let mut value = eval(state, first)?;
+                let mut value = checked!(eval(state, first)).value();
                 for &arg in rest {
-                    let b = eval(state, arg)?;
-                    value = match op {
-                        Add => value + b,
-                        Subtract => value - b,
-                        Multiply => value * b,
-                        Divide => value / b,
-                        Mod => modulo(value, b),
-                        Rem => value % b,
-                        _ => value.powf(b),
-                    };
+                    let b = checked!(eval(state, arg)).value();
+                    value = binary(op, value, b);
                 }
                 value
             }
             Spawn => {
-                let archetype = eval(state, args[0])? as usize;
+                let archetype = checked!(eval(state, args[0])).value() as usize;
                 if args.len() > 4097 {
-                    return Err(Flow::Fault("Spawn has too many arguments".into()));
+                    return Eval::fault(state, "Spawn has too many arguments");
                 }
-                let values = args[1..]
-                    .iter()
-                    .map(|&id| eval(state, id))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                state.enqueue(archetype, values).map_err(Flow::Fault)?;
+                let mut values = Vec::with_capacity(args.len() - 1);
+                for &arg in &args[1..] {
+                    values.push(checked!(eval(state, arg)).value());
+                }
+                if let Err(error) = state.enqueue(archetype, values) {
+                    return Eval::fault(state, error);
+                }
                 0.0
+            }
+            Memory(mode, address) => {
+                let mut values = [0.0; 5];
+                for (&id, value) in args.iter().zip(&mut values) {
+                    *value = checked!(eval(state, id)).value();
+                }
+                memory(state, mode, address, &values)
             }
             _ => {
                 let mut values = [0.0; 19];
                 for (&id, value) in args.iter().zip(&mut values) {
-                    *value = eval(state, id)?;
+                    *value = checked!(eval(state, id)).value();
                 }
                 self.eager(op, &values, args.len(), state)
             }
@@ -332,21 +767,14 @@ impl Program {
             }
             Degree => x.to_degrees(),
             Ease(ease) => ease.at(x),
-            Equal => flag(x == y),
+            Equal | NotEqual | Greater | GreaterOr | Less | LessOr | Min | Max => binary(op, x, y),
             Floor => x.floor(),
             Frac => x - x.floor(),
-            Greater => flag(x > y),
-            GreaterOr => flag(x >= y),
-            Less => flag(x < y),
-            LessOr => flag(x <= y),
             Lerp => lerp(x, y, z),
             LerpClamped => lerp(x, y, clamp(z, 0.0, 1.0)),
             Log => x.ln(),
-            Min => x.min(y),
-            Max => x.max(y),
             Negate => -x,
             Not => flag(x == 0.0),
-            NotEqual => flag(x != y),
             Radian => x.to_radians(),
             Random => lerp(x, y, state.random()),
             RandomInteger => x.trunc() + ((y.trunc() - x.trunc()) * state.random()).floor(),
@@ -365,7 +793,6 @@ impl Program {
             Trunc => x.trunc(),
             Unlerp => unlerp(),
             UnlerpClamped => clamp(unlerp(), 0.0, 1.0),
-            Memory(mode, address) => memory(state, mode, address, a),
             StreamGetNextKey | StreamGetPreviousKey => y,
             StreamGetValue | StreamHas | AddLifeScheduled | DebugLog | DebugPause => 0.0,
             Judge | JudgeSimple => {
@@ -424,7 +851,29 @@ impl Program {
     }
 }
 
-fn memory(state: &mut State, op: Memory, address: Address, a: &[f32]) -> f32 {
+fn binary(op: Op, x: f32, y: f32) -> f32 {
+    use Op::*;
+    match op {
+        Add => x + y,
+        Subtract => x - y,
+        Multiply => x * y,
+        Divide => x / y,
+        Mod => modulo(x, y),
+        Rem => x % y,
+        Power => x.powf(y),
+        Equal => flag(x == y),
+        NotEqual => flag(x != y),
+        Greater => flag(x > y),
+        GreaterOr => flag(x >= y),
+        Less => flag(x < y),
+        LessOr => flag(x <= y),
+        Min => x.min(y),
+        Max => x.max(y),
+        _ => unreachable!(),
+    }
+}
+
+fn memory(state: &mut State, op: Memory, address: Address, a: &[f32; 5]) -> f32 {
     let id = a[0] as i32;
     if a[0] != id as f32 {
         return 0.0;
@@ -443,10 +892,18 @@ fn memory(state: &mut State, op: Memory, address: Address, a: &[f32]) -> f32 {
             a[3],
         ),
     };
+    access_memory(state, op, id, i, value)
+}
+
+fn access_memory(state: &mut State, op: Memory, id: i32, i: i64, value: f32) -> f32 {
+    if matches!(op, Memory::Set) {
+        state.write(id, i, value);
+        return value;
+    }
     let old = state.read(id, i);
     let next = match op {
         Memory::Get => return old,
-        Memory::Set => value,
+        Memory::Set => unreachable!(),
         Memory::Add => old + value,
         Memory::Subtract => old - value,
         Memory::Multiply => old * value,

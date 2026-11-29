@@ -1,0 +1,198 @@
+import type { TextureImage } from "./types.js"
+
+export interface Viewport {
+    left: number
+    top: number
+    width: number
+    height: number
+}
+
+export interface TextureLayer {
+    draw(vertices: number[], viewport: Viewport): void
+    dispose(): void
+}
+
+export interface Surface {
+    readonly maxSize: number
+    begin(width: number, height: number, viewport: Viewport): void
+    texture(image: TextureImage, smooth?: boolean): TextureLayer
+    finish?(): void
+    dispose?(): void
+}
+
+export const VERTEX_COMPONENTS = 23
+const quadCorners = [0, 1, 2, 5]
+const tintLimit = 48
+
+interface Vertex {
+    x: number
+    y: number
+    w: number
+    u: number
+    v: number
+}
+
+interface Point {
+    x: number
+    y: number
+    u: number
+    v: number
+}
+
+interface ImageTile {
+    image: HTMLCanvasElement
+    left: number
+    top: number
+}
+
+function backingCanvas(width: number, height: number) {
+    const canvas = document.createElement("canvas")
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext("2d")
+    if (!context) throw new Error("Could not create a Canvas 2D texture")
+    return { canvas, context }
+}
+
+function point(vertex: Vertex, viewport: Viewport, width: number, height: number, tile: ImageTile): Point {
+    return {
+        x: viewport.left + (vertex.x / vertex.w + 1) * viewport.width / 2,
+        y: viewport.top + (1 - vertex.y / vertex.w) * viewport.height / 2,
+        u: vertex.u * width - tile.left,
+        v: vertex.v * height - tile.top,
+    }
+}
+
+function vertexAt(quad: Vertex[], u: number, v: number): Vertex {
+    const at = (key: keyof Vertex) => {
+        const left = quad[0][key] * (1 - v) + quad[1][key] * v
+        const right = quad[3][key] * (1 - v) + quad[2][key] * v
+        return left * (1 - u) + right * u
+    }
+    return { x: at("x"), y: at("y"), w: at("w"), u: at("u"), v: at("v") }
+}
+
+function drawPolygon(ctx: CanvasRenderingContext2D, image: HTMLCanvasElement, polygon: Point[]) {
+    const [a, b, c] = polygon
+    const u1 = b.u - a.u, v1 = b.v - a.v, u2 = c.u - a.u, v2 = c.v - a.v
+    const determinant = u1 * v2 - u2 * v1
+    if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-12) return
+    const x1 = b.x - a.x, y1 = b.y - a.y, x2 = c.x - a.x, y2 = c.y - a.y
+    const xx = (x1 * v2 - x2 * v1) / determinant, xy = (x2 * u1 - x1 * u2) / determinant
+    const yx = (y1 * v2 - y2 * v1) / determinant, yy = (y2 * u1 - y1 * u2) / determinant
+    const dx = a.x - xx * a.u - xy * a.v, dy = a.y - yx * a.u - yy * a.v
+    ctx.save()
+    try {
+        ctx.beginPath()
+        ctx.moveTo(a.x, a.y)
+        for (let i = 1; i < polygon.length; i++) ctx.lineTo(polygon[i].x, polygon[i].y)
+        ctx.closePath()
+        ctx.clip()
+        ctx.setTransform(xx, yx, xy, yy, dx, dy)
+        ctx.drawImage(image, 0, 0)
+    } finally {
+        ctx.restore()
+    }
+}
+
+function paintQuad(ctx: CanvasRenderingContext2D, tile: ImageTile, quad: Vertex[], viewport: Viewport,
+    width: number, height: number, bilinear: boolean) {
+    const place = (vertex: Vertex) => point(vertex, viewport, width, height, tile)
+    const corners = quad.map(place)
+    const [a, b, c, d] = corners
+    const warp = Math.hypot(a.x + c.x - b.x - d.x, a.y + c.y - b.y - d.y)
+    const perspective = quad.some(vertex => Math.abs(vertex.w - quad[0].w) > 1e-6)
+    if (warp < 0.25 && !perspective) {
+        drawPolygon(ctx, tile.image, corners)
+        return
+    }
+    const divisions = bilinear || perspective ? Math.max(2, Math.min(4, Math.ceil(Math.sqrt(warp) / 2))) : 1
+    const at = (u: number, v: number) => place(vertexAt(quad, u / divisions, v / divisions))
+    for (let y = 0; y < divisions; y++) {
+        for (let x = 0; x < divisions; x++) {
+            const a = at(x, y), b = at(x, y + 1), c = at(x + 1, y + 1), d = at(x + 1, y)
+            drawPolygon(ctx, tile.image, [a, b, c])
+            drawPolygon(ctx, tile.image, [a, c, d])
+        }
+    }
+}
+
+export class CanvasSurface implements Surface {
+    readonly maxSize = 4096
+
+    constructor(private readonly ctx: CanvasRenderingContext2D) {}
+
+    begin(width: number, height: number, viewport: Viewport) {
+        this.ctx.setTransform(1, 0, 0, 1, 0, 0)
+        this.ctx.globalAlpha = 1
+        this.ctx.fillStyle = "#000"
+        this.ctx.fillRect(0, 0, width, height)
+        this.ctx.save()
+        this.ctx.beginPath()
+        this.ctx.rect(viewport.left, viewport.top, viewport.width, viewport.height)
+        this.ctx.clip()
+    }
+
+    finish() {
+        this.ctx.restore()
+    }
+
+    texture(image: TextureImage, smooth = false): TextureLayer {
+        const { width, height } = image
+        const { canvas: atlas, context } = backingCanvas(width, height)
+        context.drawImage(image, 0, 0)
+        const original = { image: atlas, left: 0, top: 0 }
+        const tinted = new Map<string, ImageTile>()
+        const ctx = this.ctx
+
+        function tile(quad: Vertex[], red: number, green: number, blue: number): ImageTile {
+            if (red === 1 && green === 1 && blue === 1) return original
+            const left = Math.max(0, Math.floor(Math.min(...quad.map(vertex => vertex.u)) * width))
+            const top = Math.max(0, Math.floor(Math.min(...quad.map(vertex => vertex.v)) * height))
+            const right = Math.min(width, Math.ceil(Math.max(...quad.map(vertex => vertex.u)) * width))
+            const bottom = Math.min(height, Math.ceil(Math.max(...quad.map(vertex => vertex.v)) * height))
+            if (!(right > left && bottom > top)) return original
+            const key = [left, top, right, bottom, red, green, blue].join(":")
+            const existing = tinted.get(key)
+            if (existing) return existing
+            const w = right - left, h = bottom - top
+            const { canvas, context } = backingCanvas(w, h)
+            context.drawImage(atlas, left, top, w, h, 0, 0, w, h)
+            const pixels = context.getImageData(0, 0, w, h)
+            for (let i = 0; i < pixels.data.length; i += 4) {
+                pixels.data[i] *= red
+                pixels.data[i + 1] *= green
+                pixels.data[i + 2] *= blue
+            }
+            context.putImageData(pixels, 0, 0)
+            const result = { image: canvas, left, top }
+            if (tinted.size === tintLimit) {
+                const oldest = tinted.keys().next().value
+                if (oldest !== undefined) tinted.delete(oldest)
+            }
+            tinted.set(key, result)
+            return result
+        }
+
+        return {
+            draw(vertices, viewport) {
+                ctx.imageSmoothingEnabled = smooth
+                for (let start = 0; start < vertices.length; start += 6 * VERTEX_COMPONENTS) {
+                    const alpha = vertices[start + 9]
+                    if (!(alpha > 0)) continue
+                    const quad = quadCorners.map(corner => {
+                        const i = start + corner * VERTEX_COMPONENTS
+                        return { x: vertices[i], y: vertices[i + 1], w: vertices[i + 3], u: vertices[i + 4], v: vertices[i + 5] }
+                    })
+                    const image = tile(quad, vertices[start + 6], vertices[start + 7], vertices[start + 8])
+                    ctx.globalAlpha = Math.min(1, alpha)
+                    paintQuad(ctx, image, quad, viewport, width, height, vertices[start + 22] !== 0)
+                }
+            },
+            dispose() {
+                atlas.width = 0
+                tinted.clear()
+            },
+        }
+    }
+}

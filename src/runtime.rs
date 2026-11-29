@@ -8,7 +8,10 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) const OPTION_BLOCK: i32 = 2002;
+pub(crate) const TEMPORARY_BLOCK: i32 = 10000;
 const MAX_ENTITIES: usize = 1_000_000;
+const ENTITIES_PER_SPAWN_RANGE: usize = 128;
 const MAX_ENTITY_MEMORY: usize = 128_000_000;
 const MAX_JSON: usize = 160 * 1024 * 1024;
 const BASE_INSTRUCTIONS: usize = 25_000_000;
@@ -108,6 +111,35 @@ impl Entity {
             level,
         }
     }
+
+    fn active_at(&self, time: f32) -> bool {
+        time >= self.first && time < self.last
+    }
+}
+
+struct SpawnRange {
+    first: f32,
+    last: f32,
+}
+
+impl SpawnRange {
+    fn from_entities(entities: &[Entity]) -> Self {
+        let mut range = Self {
+            first: f32::INFINITY,
+            last: f32::NEG_INFINITY,
+        };
+        for entity in entities {
+            if entity.first < entity.last {
+                range.first = range.first.min(entity.first);
+                range.last = range.last.max(entity.last);
+            }
+        }
+        range
+    }
+
+    fn contains(&self, time: f32) -> bool {
+        time >= self.first && time < self.last
+    }
 }
 
 struct Block {
@@ -151,6 +183,7 @@ pub(crate) struct State {
     temp_end: usize,
     pub instructions: usize,
     pub instruction_limit: usize,
+    pub execution_error: Option<String>,
     pub loaded: u64,
     pub load_estimate: u64,
     sprites: IdMap<usize>,
@@ -166,7 +199,7 @@ pub(crate) struct State {
 
 impl State {
     fn block(&self, id: i32) -> &[f32] {
-        if id == 10000 {
+        if id == TEMPORARY_BLOCK {
             return &self.temporary;
         }
         if id == 4000 {
@@ -198,9 +231,28 @@ impl State {
             .unwrap_or(0.0)
     }
 
+    #[inline(always)]
+    pub(crate) fn read_temporary(&self, offset: i64) -> f32 {
+        usize::try_from(offset)
+            .ok()
+            .and_then(|offset| self.temporary.get(offset))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_temporary(&mut self, offset: i64, value: f32) {
+        if let Ok(offset) = usize::try_from(offset)
+            && let Some(cell) = self.temporary.get_mut(offset)
+        {
+            *cell = value;
+            self.temp_end = self.temp_end.max(offset + 1);
+        }
+    }
+
     fn writable(&mut self, id: i32) -> &mut [f32] {
         use Phase::*;
-        if id == 10000 {
+        if id == TEMPORARY_BLOCK {
             return &mut self.temporary;
         }
         if id == 4000 && self.phase != UpdateSpawn {
@@ -246,7 +298,7 @@ impl State {
             && let Some(cell) = self.writable(id).get_mut(offset)
         {
             *cell = value;
-            if id == 10000 {
+            if id == TEMPORARY_BLOCK {
                 self.temp_end = self.temp_end.max(offset + 1);
             }
         }
@@ -264,7 +316,7 @@ impl State {
             .map(|i| self.read(src, si.saturating_add(i.saturating_sub(di))))
             .collect();
         self.writable(dst)[start as usize..end as usize].copy_from_slice(&values);
-        if dst == 10000 {
+        if dst == TEMPORARY_BLOCK {
             self.temp_end = self.temp_end.max(end as usize);
         }
     }
@@ -431,6 +483,10 @@ pub struct Runtime {
     duration: f32,
     last_time: Option<f32>,
     prep_audio: Vec<Audio>,
+    haptic_times: Vec<f32>,
+    option_usage: Vec<bool>,
+    spawn_ranges: Vec<SpawnRange>,
+    active_entities: Vec<usize>,
     particle_system: Option<ParticleSystem>,
 }
 
@@ -440,6 +496,8 @@ pub struct Metadata<'a> {
     pub duration: f32,
     pub bgm_offset: f32,
     pub audio: &'a [Audio],
+    pub haptic_times: &'a [f32],
+    pub option_usage: &'a [bool],
 }
 
 fn resource_ids(resources: &[Resource], provided: &[String]) -> IdMap<usize> {
@@ -527,6 +585,7 @@ impl Runtime {
             temp_end: 0,
             instructions: 0,
             instruction_limit: BASE_INSTRUCTIONS + INSTRUCTIONS_PER_ENTITY * count,
+            execution_error: None,
             loaded: 0,
             load_estimate: 0,
             sprites: resource_ids(&watch.skin.sprites, &options.skin),
@@ -560,8 +619,10 @@ impl Runtime {
             watch.archetypes.push(Archetype::default());
         }
         state.timing = Timing::new(&level, &watch.archetypes, &ids)?;
+        let program = Program::new(watch.nodes)?;
+        let option_usage = program.option_usage(configuration.options.len());
         let mut runtime = Self {
-            program: Program::new(watch.nodes)?,
+            program,
             state,
             archetypes: watch.archetypes,
             update_spawn: watch.update_spawn,
@@ -573,6 +634,10 @@ impl Runtime {
             duration: 0.0,
             last_time: None,
             prep_audio: Vec::new(),
+            haptic_times: Vec::new(),
+            option_usage,
+            spawn_ranges: Vec::new(),
+            active_entities: Vec::new(),
             particle_system: None,
         };
         runtime.prepare(runtime.options.aspect.unwrap_or(16.0 / 9.0), &ids)?;
@@ -618,7 +683,7 @@ impl Runtime {
             (2000, vec![0.0; 4096]),
             (2001, vec![0.0; 4096]),
             (
-                2002,
+                OPTION_BLOCK,
                 self.configuration
                     .options
                     .iter()
@@ -638,6 +703,8 @@ impl Runtime {
         }
         state.entities.clear();
         state.pending.clear();
+        self.spawn_ranges.clear();
+        self.active_entities.clear();
         state.audio.clear();
         state.particles.clear();
         state.draws.clear();
@@ -686,10 +753,13 @@ impl Runtime {
                 block.values[i * block.stride + import.index] = value;
             }
         }
+        self.state.loaded = 0;
         self.state.load_estimate = load_estimate(self.state.level_count);
-        self.run_phase(Phase::Preprocess, (0..self.state.level_count).collect())?;
-        self.admit(0)?;
+        let prepared = self
+            .run_phase(Phase::Preprocess, 0..self.state.level_count)
+            .and_then(|()| self.admit(0));
         self.state.load_estimate = 0;
+        prepared?;
         self.last_time = None;
         self.prep_audio = std::mem::take(&mut self.state.audio);
         let from_beat = self
@@ -707,6 +777,21 @@ impl Runtime {
             .iter()
             .filter(|input| input[1] >= 0.0)
             .map(|input| input[0]);
+        self.haptic_times.clear();
+        if self
+            .configuration
+            .options
+            .iter()
+            .any(|option| option.name == "#HAPTIC")
+        {
+            self.haptic_times.extend(
+                from_input
+                    .clone()
+                    .filter(|time| time.is_finite() && *time >= 0.0),
+            );
+            self.haptic_times.sort_unstable_by(f32::total_cmp);
+            self.haptic_times.dedup();
+        }
         let last_chart_time = from_beat
             .chain(from_input)
             .filter(|t| t.is_finite())
@@ -727,7 +812,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn run_phase(&mut self, phase: Phase, entities: Vec<usize>) -> Result<()> {
+    fn run_phase(&mut self, phase: Phase, entities: impl IntoIterator<Item = usize>) -> Result<()> {
         let mut entries: Vec<_> = entities
             .into_iter()
             .filter_map(|i| {
@@ -786,9 +871,17 @@ impl Runtime {
             state.entities.push(Entity::new(archetype, values, false));
         }
         let range = first..state.entities.len();
-        self.run_phase(Phase::SpawnTime, range.clone().collect())?;
-        self.run_phase(Phase::DespawnTime, range.collect())?;
-        Ok(())
+        let result = self
+            .run_phase(Phase::SpawnTime, range.clone())
+            .and_then(|()| self.run_phase(Phase::DespawnTime, range));
+        let first_range = first / ENTITIES_PER_SPAWN_RANGE;
+        self.spawn_ranges.truncate(first_range);
+        self.spawn_ranges.extend(
+            self.state.entities[first_range * ENTITIES_PER_SPAWN_RANGE..]
+                .chunks(ENTITIES_PER_SPAWN_RANGE)
+                .map(SpawnRange::from_entities),
+        );
+        result
     }
 
     pub fn load_particles(&mut self, data: &[u8]) -> Result<()> {
@@ -800,11 +893,32 @@ impl Runtime {
         Ok(())
     }
 
+    pub fn set_options(&mut self, options: HashMap<String, f32>) -> Result<()> {
+        let previous = self.options.options.clone();
+        self.options.options.extend(options);
+        let aspect = self.options.aspect.unwrap_or(16.0 / 9.0);
+        let ids: Vec<_> = self.state.entities[..self.state.level_count]
+            .iter()
+            .map(|entity| entity.archetype)
+            .collect();
+        let result = self.prepare(aspect, &ids);
+        if result.is_err() {
+            self.options.options = previous;
+            self.prepare(aspect, &ids)?;
+        }
+        if let Some(system) = &mut self.particle_system {
+            system.clear();
+        }
+        result
+    }
+
     pub fn metadata(&self) -> Metadata<'_> {
         Metadata {
             duration: self.duration,
             bgm_offset: self.level.bgm_offset,
             audio: &self.prep_audio,
+            haptic_times: &self.haptic_times,
+            option_usage: &self.option_usage,
         }
     }
 
@@ -832,20 +946,31 @@ impl Runtime {
             self.admit(self.state.entities.len())?;
         }
         let at = self.run(Phase::UpdateSpawn, None, self.update_spawn)?;
-        let mut leaving = Vec::new();
         let mut entering = Vec::new();
         let mut active = Vec::new();
-        for (i, e) in self.state.entities.iter().enumerate() {
-            if at >= e.first && at < e.last {
-                active.push(i);
-                if !e.active {
-                    entering.push(i);
+        for (range_id, range) in self.spawn_ranges.iter().enumerate() {
+            if !range.contains(at) {
+                continue;
+            }
+            let start = range_id * ENTITIES_PER_SPAWN_RANGE;
+            let end = (start + ENTITIES_PER_SPAWN_RANGE).min(self.state.entities.len());
+            for (offset, entity) in self.state.entities[start..end].iter().enumerate() {
+                if entity.active_at(at) {
+                    let index = start + offset;
+                    active.push(index);
+                    if !entity.active {
+                        entering.push(index);
+                    }
                 }
-            } else if e.active {
-                leaving.push(i);
             }
         }
-        self.run_phase(Phase::Terminate, leaving.clone())?;
+        let leaving: Vec<_> = self
+            .active_entities
+            .iter()
+            .copied()
+            .filter(|&index| !self.state.entities[index].active_at(at))
+            .collect();
+        self.run_phase(Phase::Terminate, leaving.iter().copied())?;
         for (list, on) in [(&leaving, false), (&entering, true)] {
             for &i in list {
                 let e = &mut self.state.entities[i];
@@ -855,8 +980,9 @@ impl Runtime {
                 }
             }
         }
+        self.active_entities.clone_from(&active);
         self.run_phase(Phase::Initialize, entering)?;
-        self.run_phase(Phase::Sequential, active.clone())?;
+        self.run_phase(Phase::Sequential, active.iter().copied())?;
         self.run_phase(Phase::Parallel, active)?;
         self.state.draws.sort_by(|a, b| {
             a.z.iter()

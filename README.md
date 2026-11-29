@@ -1,10 +1,16 @@
 # sonolus-next-rush-preview
 
-A web chart player that runs compiled Sonolus Watch engines and LevelData in Rust and WebAssembly. The supplied engine defines how notes, slides, stages, and timing behave. The player supports Watch mode for chart autoplay and requires a browser with WebAssembly and WebGL 2.
+A web chart player that runs compiled Sonolus Watch engines and LevelData in Rust and WebAssembly. The supplied engine defines how notes, slides, stages, and timing behave. The player supports Watch mode for chart autoplay and requires WebAssembly and a WebGL or Canvas 2D context.
 
 ## Embed the player
 
-Download the `.tgz` from [GitHub Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases), install it with `npm install ./untitledcharts-sonolus-next-rush-preview-0.2.3.tgz`, and mount the player in the browser. In Next.js, call `mountWatchPreview()` in a Client Component effect and call `dispose()` when it unmounts.
+Download the npm tarball from the [latest release](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases/latest) and install it using the downloaded file's path.
+
+```sh
+npm install ./path/to/downloaded-package.tgz
+```
+
+Mount the player in the browser. In Next.js, call `mountWatchPreview()` in a Client Component effect and call `dispose()` when it unmounts.
 
 ```html
 <div id="chart-preview" style="width:100%;height:300px"></div>
@@ -41,7 +47,7 @@ Use `WatchPreview.create(canvas, source)` to connect your own controls. The play
 
 The engine runs in a module worker, so loading a large chart does not block the page. WebGL and audio stay on the page. Pass `onProgress` to `WatchPreview.create(canvas, source, options)` or `mountWatchPreview(container, source, options)` to receive load progress from 0 to 1. Progress reaches 1 when the first frame is drawn.
 
-The player starts the worker from `worker.js` next to `index.js`. If your bundler moves or renames that file, create the worker yourself from the `@untitledcharts/sonolus-next-rush-preview/worker` export and pass it as `worker`. The player terminates it on `dispose()`, so pass a new worker for each player. Pass `worker: false` to run the engine on the calling thread.
+The player starts the worker from `worker.js` next to `index.js`. If your bundler moves or renames that file, create the worker yourself from the `@untitledcharts/sonolus-next-rush-preview/worker` export and pass it as `worker`. The player terminates it on `dispose()`, so pass a new worker for each player. If the browser cannot start the worker or send it a WebAssembly module, the player can initialize on the calling thread with the downloaded chart. Pass `worker: false` to select this path directly. The player tries WebGL 2, WebGL 1, then Canvas 2D. Pass `{ renderer: "canvas2d" }` to use the Canvas 2D renderer directly. Canvas 2D uses the same Watch frames and approximates warped textures with triangles. It can be slower on dense charts. Very old WebGL GPUs without high-precision fragment shaders also use simpler texture interpolation. The player can decode textures with a regular image element if `createImageBitmap()` is unavailable.
 
 ### Customize playback controls
 
@@ -54,6 +60,26 @@ Style the built-in controls with CSS `::part()`. The available parts are `player
 ```
 
 To build your own controls, mount with `mountWatchPreview(container, source, { controls: false })`. Connect your controls to the returned player's `play()`, `pause()`, and `seek(seconds)` methods and read `currentTime`, `duration`, and `paused` to update their state.
+
+### Engine settings
+
+Open **Settings** in the built-in playback controls to edit the engine's sliders, toggles, and select options. The controls come from `EngineConfiguration`. The panel lists options from the supplied engine. An option is disabled when the compiled Watch program can be shown to skip it and the player has no use for it. Indirect or unknown option reads stay enabled.
+
+- **Music volume** and **Sound effect volume** change the mix immediately. Set `preview.bgmVolume` and `preview.sfxVolume` from `0` to `1`, or pass those values as initial mount options. `volumechange` fires when either volume changes.
+- **Playback speed** changes the chart clock and BGM rate together. The engine's **Note speed** controls how fast notes approach the judgment line.
+- **Haptic** sends a short vibration for notes with Watch judgment timings on browsers that provide the Vibration API. It can work without sound effects. **Vibration Mode** in Next RUSH uses Play judgments such as Miss and Good.
+- **Apply** updates playback speed and haptics immediately when they are handled entirely by the web player. Changes that affect the Watch runtime briefly pause playback while it recalculates the chart, then resume at the current position with the loaded resources.
+
+The controls follow the nearest HTML `lang` attribute, including changes while mounted. Built-in translations are available in English, Korean, Japanese, Vietnamese, French, and Russian. Localized engine text falls back to English. Pass `{ locale: "ko" }` to set the language explicitly.
+
+Use `source.runtime.options` for initial overrides. A custom settings UI can read `preview.engineOptions`, `preview.optionCategories`, `preview.getOptions()`, and `preview.isOptionAvailable(name)`. Call `await preview.setOptions({ "#NOTE_SPEED": 7 })` to apply changes by engine option name. The player emits `optionschange` after applying the settings. Pass `{ settings: false }` to `mountWatchPreview()` to hide the built-in panel.
+
+Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-unavailable)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-value)`, `::part(settings-apply)`, and `::part(settings-error)`. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`.
+
+```css
+.sonolus-next-rush-preview::part(settings-panel) { background: #262642; }
+.sonolus-next-rush-preview::part(bgm-volume) { accent-color: #f46c91; }
+```
 
 ### Resource sources
 
@@ -81,7 +107,7 @@ For an authenticated resource endpoint, pass a `Request` with the headers or cre
 
 ## UntitledCharts SvelteKit frontend
 
-In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the built package with `bun add ./untitledcharts-sonolus-next-rush-preview-0.2.3.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object. Vite builds the worker from the `?worker` import.
+In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the downloaded npm tarball with `bun add ./path/to/downloaded-package.tgz`. Add a component such as `src/lib/WatchPreview.svelte` and pass it the chart’s `source` object. Vite builds the worker from the `?worker` import.
 
 ```svelte
 <script lang="ts">
@@ -123,7 +149,7 @@ In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the
 
 ## Python hosting with FastAPI
 
-UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus-server-web-fastapi) serves its `dist/` directory at `<prefix>/dist/`. Extract `sonolus-next-rush-preview.zip` from [GitHub Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases) into the FastAPI project’s `dist/sonolus-next-rush-preview/` directory. For a local build, copy `dist/*.js` and `dist/sonolus_next_rush_preview.wasm` there instead. In that directory, save the resource URLs in `assets.json` using the same keys as `source` above, and add this `index.html`.
+UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus-server-web-fastapi) serves its `dist/` directory at `<prefix>/dist/`. Extract `sonolus-next-rush-preview.zip` from [the latest release](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases/latest) into the FastAPI project’s `dist/sonolus-next-rush-preview/` directory. For a local build, copy `dist/*.js` and `dist/sonolus_next_rush_preview.wasm` there instead. In that directory, save the resource URLs in `assets.json` using the same keys as `source` above, and add this `index.html`.
 
 ```html
 <!doctype html>
@@ -161,4 +187,4 @@ After a successful check, GitHub Actions uploads the npm tarball and the static 
 
 Publish a GitHub release with the tag you want to build. The workflow builds that tag and uploads both files to the same release, replacing any assets with the same names. To rebuild an existing release, run **Check and build renderer** from the Actions tab and enter its tag in `release_tag`.
 
-If the repository uses immutable releases, push a version tag such as `v0.1.0` first. The workflow creates a draft with both files attached. Publish the draft after the workflow completes.
+If the repository uses immutable releases, push a `v<version>` tag first. The workflow creates a draft with both files attached. Publish the draft after the workflow completes.

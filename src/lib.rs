@@ -114,6 +114,14 @@ mod web {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn set_options(ptr: *const u8, len: usize) -> i32 {
+        output(runtime(|r| {
+            r.set_options(data::json(bytes(ptr, len), 1024 * 1024)?)?;
+            json(r.metadata())
+        }))
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn frame(time: f32, seek: i32) -> i32 {
         output(runtime(|r| json(r.frame(time, seek != 0)?)))
     }
