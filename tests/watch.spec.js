@@ -588,7 +588,7 @@ test("renders with Canvas 2D and keeps settings available when an engine reads d
     await page.evaluate(() => window.canvasPlayer.dispose())
 })
 
-test("preserves nested breaks and reports callback failures", async ({ page }) => {
+test("preserves Watch expression evaluation, nested breaks, and callback failures", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {
         const { WatchPreview } = await import("/index.js")
@@ -615,15 +615,30 @@ test("preserves nested breaks and reports callback failures", async ({ page }) =
         }
         const nestedBreak = count => [
             { value: count }, { value: 9 }, { func: "Break", args: [0, 1] },
-            { func: "Block", args: [2] }, { func: "Block", args: [3] },
+            { func: "Execute", args: [2, 1] }, { func: "Block", args: [3] },
+            { func: "Block", args: [4] },
+        ]
+        const compareTemporary = value => [
+            { value: 10000 }, { value: 0 }, { value: 7 }, { value: 1 }, { value },
+            { func: "Set", args: [0, 1, 4] },
+            { func: "Get", args: [0, 1] },
+            { func: "Equal", args: [6, 2] },
+            { func: "If", args: [7, 3, 1] },
+            { func: "Spawn", args: [3] },
+            { func: "If", args: [8, 1, 9] },
+            { func: "Execute", args: [5, 10, 1] },
         ]
         return {
-            nested: await run(nestedBreak(2), 4),
-            escaping: await run(nestedBreak(3), 4),
+            equal: await run(compareTemporary(7), 11),
+            different: await run(compareTemporary(8), 11),
+            nested: await run(nestedBreak(2), 5),
+            escaping: await run(nestedBreak(3), 5),
             depth: await run([{ func: "Block", args: [0] }], 0),
             spawn: await run([{ value: 1 }, { func: "Spawn", args: [0] }], 1),
         }
     })
+    expect(result.equal).toBeNull()
+    expect(result.different).toContain("Spawn references unknown archetype 1")
     expect(result.nested).toBeNull()
     expect(result.escaping).toContain("Break escaped the Watch callback")
     expect(result.depth).toContain("Watch call depth limit exceeded")

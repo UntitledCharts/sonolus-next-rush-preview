@@ -102,9 +102,18 @@ enum Offset {
     Node(usize),
 }
 
+#[derive(Clone, Copy)]
+enum Scalar {
+    Number(f32),
+    Temporary(i32),
+}
+
 enum Node {
     Value(f32),
     Call(Op, Box<[usize]>),
+    ScalarBinary(Op, Scalar, Scalar),
+    Select(usize, f32, f32),
+    Sequence(Box<[usize]>, f32),
     Read(i32, Offset),
     Write(i32, Offset, usize),
     ReadTemporary(Offset),
@@ -184,6 +193,39 @@ macro_rules! checked {
         }
         result
     }};
+}
+
+impl Scalar {
+    fn from_node(node: &Node) -> Option<Self> {
+        match node {
+            Node::Value(value) => Some(Self::Number(*value)),
+            Node::ReadTemporary(Offset::Fixed(offset)) => Some(Self::Temporary(*offset)),
+            _ => None,
+        }
+    }
+
+    fn steps(self) -> usize {
+        match self {
+            Self::Number(_) => 1,
+            Self::Temporary(_) => 3,
+        }
+    }
+
+    fn read(self, state: &State) -> f32 {
+        match self {
+            Self::Number(value) => value,
+            Self::Temporary(offset) => state.read_temporary(i64::from(offset)),
+        }
+    }
+
+    fn eval(self, state: &mut State, depth: usize) -> Eval {
+        if depth > MAX_DEPTH || (depth == MAX_DEPTH && matches!(self, Self::Temporary(_))) {
+            checked!(Program::steps(state, 1));
+            return Eval::fault(state, "Watch call depth limit exceeded");
+        }
+        checked!(Program::steps(state, self.steps()));
+        Eval::number(self.read(state))
+    }
 }
 
 fn flag(value: bool) -> f32 {
@@ -271,6 +313,55 @@ impl Program {
                         nodes[index] = Node::DirectMemory(*mode, id, offset, args.get(2).copied());
                     }
                 }
+            }
+        }
+        for index in 0..nodes.len() {
+            let Node::Call(op, args) = &nodes[index] else {
+                continue;
+            };
+            match op {
+                Op::If => {
+                    if let (Node::Value(yes), Node::Value(no)) = (&nodes[args[1]], &nodes[args[2]])
+                    {
+                        nodes[index] = Node::Select(args[0], *yes, *no);
+                    }
+                    continue;
+                }
+                Op::Execute => {
+                    if let Some((&last, body)) = args.split_last()
+                        && let Node::Value(value) = nodes[last]
+                    {
+                        nodes[index] = Node::Sequence(body.into(), value);
+                    }
+                    continue;
+                }
+                _ => (),
+            }
+            let &[left, right] = args.as_ref() else {
+                continue;
+            };
+            if matches!(
+                op,
+                Op::Add
+                    | Op::Subtract
+                    | Op::Multiply
+                    | Op::Divide
+                    | Op::Mod
+                    | Op::Rem
+                    | Op::Power
+                    | Op::Equal
+                    | Op::NotEqual
+                    | Op::Greater
+                    | Op::GreaterOr
+                    | Op::Less
+                    | Op::LessOr
+                    | Op::Min
+                    | Op::Max
+            ) && let (Some(left), Some(right)) = (
+                Scalar::from_node(&nodes[left]),
+                Scalar::from_node(&nodes[right]),
+            ) {
+                nodes[index] = Node::ScalarBinary(*op, left, right);
             }
         }
         Ok(Self {
@@ -396,6 +487,30 @@ impl Program {
         let (op, args) = match self.nodes.get(node) {
             Some(Node::Value(value)) => return Eval::number(*value),
             Some(Node::Call(op, args)) => (*op, args.as_ref()),
+            Some(Node::Select(test, yes, no)) => {
+                let condition = checked!(self.eval(*test, state, depth + 1)).value();
+                checked!(Self::steps(state, 1));
+                return Eval::number(if condition != 0.0 { *yes } else { *no });
+            }
+            Some(Node::Sequence(body, value)) => {
+                for &instruction in body {
+                    checked!(self.eval(instruction, state, depth + 1));
+                }
+                checked!(Self::steps(state, 1));
+                if depth == MAX_DEPTH {
+                    return Eval::fault(state, "Watch call depth limit exceeded");
+                }
+                return Eval::number(*value);
+            }
+            Some(Node::ScalarBinary(op, left, right)) => {
+                if depth < MAX_DEPTH - 1 {
+                    checked!(Self::steps(state, left.steps() + right.steps()));
+                    return Eval::number(binary(*op, left.read(state), right.read(state)));
+                }
+                let left = checked!(left.eval(state, depth + 1)).value();
+                let right = checked!(right.eval(state, depth + 1)).value();
+                return Eval::number(binary(*op, left, right));
+            }
             Some(Node::Read(block, offset)) => {
                 let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
                 return Eval::number(state.read(*block, offset));
@@ -574,15 +689,7 @@ impl Program {
                 let mut value = checked!(eval(state, first)).value();
                 for &arg in rest {
                     let b = checked!(eval(state, arg)).value();
-                    value = match op {
-                        Add => value + b,
-                        Subtract => value - b,
-                        Multiply => value * b,
-                        Divide => value / b,
-                        Mod => modulo(value, b),
-                        Rem => value % b,
-                        _ => value.powf(b),
-                    };
+                    value = binary(op, value, b);
                 }
                 value
             }
@@ -641,21 +748,14 @@ impl Program {
             }
             Degree => x.to_degrees(),
             Ease(ease) => ease.at(x),
-            Equal => flag(x == y),
+            Equal | NotEqual | Greater | GreaterOr | Less | LessOr | Min | Max => binary(op, x, y),
             Floor => x.floor(),
             Frac => x - x.floor(),
-            Greater => flag(x > y),
-            GreaterOr => flag(x >= y),
-            Less => flag(x < y),
-            LessOr => flag(x <= y),
             Lerp => lerp(x, y, z),
             LerpClamped => lerp(x, y, clamp(z, 0.0, 1.0)),
             Log => x.ln(),
-            Min => x.min(y),
-            Max => x.max(y),
             Negate => -x,
             Not => flag(x == 0.0),
-            NotEqual => flag(x != y),
             Radian => x.to_radians(),
             Random => lerp(x, y, state.random()),
             RandomInteger => x.trunc() + ((y.trunc() - x.trunc()) * state.random()).floor(),
@@ -729,6 +829,28 @@ impl Program {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+fn binary(op: Op, x: f32, y: f32) -> f32 {
+    use Op::*;
+    match op {
+        Add => x + y,
+        Subtract => x - y,
+        Multiply => x * y,
+        Divide => x / y,
+        Mod => modulo(x, y),
+        Rem => x % y,
+        Power => x.powf(y),
+        Equal => flag(x == y),
+        NotEqual => flag(x != y),
+        Greater => flag(x > y),
+        GreaterOr => flag(x >= y),
+        Less => flag(x < y),
+        LessOr => flag(x <= y),
+        Min => x.min(y),
+        Max => x.max(y),
+        _ => unreachable!(),
     }
 }
 
