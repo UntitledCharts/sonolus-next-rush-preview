@@ -117,12 +117,57 @@ pub struct Program {
     nodes: Vec<Node>,
 }
 
-enum Flow {
-    Break(usize, f32),
-    Fault(String),
+// Keep the value and control-flow tag in one WebAssembly return register.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Eval(u64);
+
+impl Eval {
+    const FAULT: u32 = 1;
+    const BREAK_BASE: u32 = 2;
+
+    fn number(value: f32) -> Self {
+        Self(u64::from(value.to_bits()))
+    }
+
+    fn offset(value: i32) -> Self {
+        Self(u64::from(value as u32))
+    }
+
+    fn branch(count: usize, value: f32) -> Self {
+        // A break deeper than the call limit can only escape the callback.
+        let count = count.min((u32::MAX - Self::BREAK_BASE) as usize) as u32;
+        Self((u64::from(count + Self::BREAK_BASE) << 32) | u64::from(value.to_bits()))
+    }
+
+    #[cold]
+    fn fault(state: &mut State, message: impl Into<String>) -> Self {
+        state.execution_error = Some(message.into());
+        Self(u64::from(Self::FAULT) << 32)
+    }
+
+    fn tag(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    fn value(self) -> f32 {
+        f32::from_bits(self.0 as u32)
+    }
+
+    fn as_offset(self) -> i64 {
+        i64::from(self.0 as i32)
+    }
 }
 
-type Eval = std::result::Result<f32, Flow>;
+macro_rules! checked {
+    ($expression:expr) => {{
+        let result = $expression;
+        if result.tag() != 0 {
+            return result;
+        }
+        result
+    }};
+}
 
 fn flag(value: bool) -> f32 {
     if value { 1.0 } else { 0.0 }
@@ -247,15 +292,19 @@ impl Program {
     }
 
     pub fn run(&self, index: usize, state: &mut State) -> Result<f32> {
-        match self.eval(index, state, 0) {
-            Ok(value) => Ok(value),
-            Err(Flow::Fault(message)) => Err(message),
-            Err(Flow::Break(_, _)) => Err("Break escaped the Watch callback".into()),
+        let result = self.eval(index, state, 0);
+        match result.tag() {
+            0 => Ok(result.value()),
+            Eval::FAULT => Err(state
+                .execution_error
+                .take()
+                .expect("Watch fault has an error")),
+            _ => Err("Break escaped the Watch callback".into()),
         }
     }
 
     #[inline]
-    fn steps(state: &mut State, count: usize) -> std::result::Result<(), Flow> {
+    fn steps(state: &mut State, count: usize) -> Eval {
         state.instructions += count;
         if state.instructions % PROGRESS_STEP < count && state.load_estimate > 0 {
             let completed = state.instructions / PROGRESS_STEP * PROGRESS_STEP;
@@ -264,101 +313,96 @@ impl Program {
             );
         }
         if state.instructions > state.instruction_limit {
-            return Err(Flow::Fault("Watch execution limit exceeded".into()));
+            return Eval::fault(state, "Watch execution limit exceeded");
         }
-        Ok(())
+        Eval::number(0.0)
     }
 
     #[inline(always)]
-    fn memory_offset(
-        &self,
-        state: &mut State,
-        offset: Offset,
-        depth: usize,
-    ) -> std::result::Result<i64, Flow> {
+    fn memory_offset(&self, state: &mut State, offset: Offset, depth: usize) -> Eval {
         if depth == MAX_DEPTH {
-            return Err(Flow::Fault("Watch call depth limit exceeded".into()));
+            return Eval::fault(state, "Watch call depth limit exceeded");
         }
         match offset {
             Offset::Fixed(offset) => {
-                Self::steps(state, 2)?;
-                Ok(i64::from(offset))
+                checked!(Self::steps(state, 2));
+                Eval::offset(offset)
             }
             Offset::Node(node) => {
-                Self::steps(state, 1)?;
-                Ok(i64::from(self.eval(node, state, depth + 1)? as i32))
+                checked!(Self::steps(state, 1));
+                Eval::offset(checked!(self.eval(node, state, depth + 1)).value() as i32)
             }
         }
     }
 
     fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
-        Self::steps(state, 1)?;
+        checked!(Self::steps(state, 1));
         if depth > MAX_DEPTH {
-            return Err(Flow::Fault("Watch call depth limit exceeded".into()));
+            return Eval::fault(state, "Watch call depth limit exceeded");
         }
         let (op, args) = match self.nodes.get(node) {
-            Some(Node::Value(value)) => return Ok(*value),
+            Some(Node::Value(value)) => return Eval::number(*value),
             Some(Node::Call(op, args)) => (*op, args.as_ref()),
             Some(Node::Read(block, offset)) => {
-                let offset = self.memory_offset(state, *offset, depth)?;
-                return Ok(state.read(*block, offset));
+                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                return Eval::number(state.read(*block, offset));
             }
             Some(Node::Write(block, offset, value)) => {
-                let offset = self.memory_offset(state, *offset, depth)?;
-                let value = self.eval(*value, state, depth + 1)?;
+                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                let value = checked!(self.eval(*value, state, depth + 1)).value();
                 state.write(*block, offset, value);
-                return Ok(value);
+                return Eval::number(value);
             }
             Some(Node::ReadTemporary(offset)) => {
-                let offset = self.memory_offset(state, *offset, depth)?;
-                return Ok(state.read_temporary(offset));
+                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                return Eval::number(state.read_temporary(offset));
             }
             Some(Node::WriteTemporary(offset, value)) => {
-                let offset = self.memory_offset(state, *offset, depth)?;
-                let value = self.eval(*value, state, depth + 1)?;
+                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                let value = checked!(self.eval(*value, state, depth + 1)).value();
                 state.write_temporary(offset, value);
-                return Ok(value);
+                return Eval::number(value);
             }
             Some(Node::WriteValue(block, offset, value)) => {
                 if depth == MAX_DEPTH {
-                    return Err(Flow::Fault("Watch call depth limit exceeded".into()));
+                    return Eval::fault(state, "Watch call depth limit exceeded");
                 }
-                Self::steps(state, 3)?;
+                checked!(Self::steps(state, 3));
                 if *block == TEMPORARY_BLOCK {
                     state.write_temporary(i64::from(*offset), *value);
                 } else {
                     state.write(*block, i64::from(*offset), *value);
                 }
-                return Ok(*value);
+                return Eval::number(*value);
             }
             Some(Node::DirectMemory(op, block, offset, value)) => {
-                Self::steps(state, 2)?;
+                checked!(Self::steps(state, 2));
                 if depth == MAX_DEPTH {
-                    return Err(Flow::Fault("Watch call depth limit exceeded".into()));
+                    return Eval::fault(state, "Watch call depth limit exceeded");
                 }
                 let value = match value {
-                    Some(node) => self.eval(*node, state, depth + 1)?,
+                    Some(node) => checked!(self.eval(*node, state, depth + 1)).value(),
                     None => 0.0,
                 };
-                return Ok(access_memory(state, *op, *block, i64::from(*offset), value));
+                return Eval::number(access_memory(state, *op, *block, i64::from(*offset), value));
             }
-            None => return Err(Flow::Fault(format!("Missing callback node {node}"))),
+            None => return Eval::fault(state, format!("Missing callback node {node}")),
         };
         let eval = |state: &mut State, id| self.eval(id, state, depth + 1);
         use Op::*;
-        Ok(match op {
+        Eval::number(match op {
             If => {
-                let condition = eval(state, args[0])?;
-                eval(state, args[if condition != 0.0 { 1 } else { 2 }])?
+                let condition = checked!(eval(state, args[0])).value();
+                return eval(state, args[if condition != 0.0 { 1 } else { 2 }]);
             }
             And | Or => {
                 let find = matches!(op, Or);
                 let mut last = flag(!find);
                 for &arg in args {
-                    let value = eval(state, arg)?;
+                    let value = checked!(eval(state, arg)).value();
                     last = value;
                     if (value != 0.0) == find {
-                        return Ok(value);
+                        return Eval::number(value);
                     }
                 }
                 last
@@ -366,32 +410,37 @@ impl Program {
             Execute | Execute0 => {
                 let mut value = 0.0;
                 for &arg in args {
-                    value = eval(state, arg)?;
+                    value = checked!(eval(state, arg)).value();
                 }
                 if matches!(op, Execute) { value } else { 0.0 }
             }
-            Block => match eval(state, args[0]) {
-                Ok(result) => result,
-                Err(Flow::Break(1, value)) => value,
-                Err(Flow::Break(count, value)) => {
-                    return Err(Flow::Break(count.saturating_sub(1), value));
+            Block => {
+                let result = eval(state, args[0]);
+                match result.tag() {
+                    0 | Eval::FAULT => return result,
+                    tag => {
+                        let count = (tag - Eval::BREAK_BASE) as usize;
+                        if count == 1 {
+                            return Eval::number(result.value());
+                        }
+                        return Eval::branch(count.saturating_sub(1), result.value());
+                    }
                 }
-                Err(error) => return Err(error),
-            },
+            }
             Break => {
-                let count = eval(state, args[0])? as usize;
-                let value = eval(state, args[1])?;
-                return Err(Flow::Break(count, value));
+                let count = checked!(eval(state, args[0])).value() as usize;
+                let value = checked!(eval(state, args[1])).value();
+                return Eval::branch(count, value);
             }
             While | DoWhile => {
                 let (test, body) = if matches!(op, DoWhile) {
-                    eval(state, args[0])?;
+                    checked!(eval(state, args[0]));
                     (args[1], args[0])
                 } else {
                     (args[0], args[1])
                 };
-                while eval(state, test)? != 0.0 {
-                    eval(state, body)?;
+                while checked!(eval(state, test)).value() != 0.0 {
+                    checked!(eval(state, body));
                 }
                 0.0
             }
@@ -401,7 +450,7 @@ impl Program {
                     let Some(&branch) = args.get(next) else {
                         break 0.0;
                     };
-                    let value = eval(state, branch)?;
+                    let value = checked!(eval(state, branch)).value();
                     if next == args.len() - 1 {
                         break value;
                     }
@@ -413,7 +462,7 @@ impl Program {
                 }
             }
             Switch | SwitchWithDefault | SwitchInteger | SwitchIntegerWithDefault => {
-                let key = eval(state, args[0])?;
+                let key = checked!(eval(state, args[0])).value();
                 let branches = &args[1..];
                 let (branches, default) =
                     if matches!(op, SwitchWithDefault | SwitchIntegerWithDefault) {
@@ -428,7 +477,7 @@ impl Program {
                 } else {
                     let mut found = None;
                     for pair in branches.as_chunks::<2>().0 {
-                        if eval(state, pair[0])? == key {
+                        if checked!(eval(state, pair[0])).value() == key {
                             found = Some(pair[1]);
                             break;
                         }
@@ -436,18 +485,18 @@ impl Program {
                     found
                 };
                 match branch.or(default) {
-                    Some(branch) => eval(state, branch)?,
+                    Some(branch) => return eval(state, branch),
                     None => 0.0,
                 }
             }
             Add | Subtract | Multiply | Divide | Mod | Rem | Power => {
                 let (&first, rest) = match args.split_first() {
                     Some(parts) => parts,
-                    None => return Ok(flag(matches!(op, Multiply | Divide | Power))),
+                    None => return Eval::number(flag(matches!(op, Multiply | Divide | Power))),
                 };
-                let mut value = eval(state, first)?;
+                let mut value = checked!(eval(state, first)).value();
                 for &arg in rest {
-                    let b = eval(state, arg)?;
+                    let b = checked!(eval(state, arg)).value();
                     value = match op {
                         Add => value + b,
                         Subtract => value - b,
@@ -461,28 +510,30 @@ impl Program {
                 value
             }
             Spawn => {
-                let archetype = eval(state, args[0])? as usize;
+                let archetype = checked!(eval(state, args[0])).value() as usize;
                 if args.len() > 4097 {
-                    return Err(Flow::Fault("Spawn has too many arguments".into()));
+                    return Eval::fault(state, "Spawn has too many arguments");
                 }
-                let values = args[1..]
-                    .iter()
-                    .map(|&id| eval(state, id))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                state.enqueue(archetype, values).map_err(Flow::Fault)?;
+                let mut values = Vec::with_capacity(args.len() - 1);
+                for &arg in &args[1..] {
+                    values.push(checked!(eval(state, arg)).value());
+                }
+                if let Err(error) = state.enqueue(archetype, values) {
+                    return Eval::fault(state, error);
+                }
                 0.0
             }
             Memory(mode, address) => {
                 let mut values = [0.0; 5];
                 for (&id, value) in args.iter().zip(&mut values) {
-                    *value = eval(state, id)?;
+                    *value = checked!(eval(state, id)).value();
                 }
                 memory(state, mode, address, &values)
             }
             _ => {
                 let mut values = [0.0; 19];
                 for (&id, value) in args.iter().zip(&mut values) {
-                    *value = eval(state, id)?;
+                    *value = checked!(eval(state, id)).value();
                 }
                 self.eager(op, &values, args.len(), state)
             }

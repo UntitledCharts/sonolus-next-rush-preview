@@ -585,3 +585,45 @@ test("renders with Canvas 2D and keeps settings available when an engine reads d
     await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeEnabled()
     await page.evaluate(() => window.canvasPlayer.dispose())
 })
+
+test("preserves nested breaks and reports callback failures", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        async function run(nodes, updateSpawn) {
+            const canvas = document.createElement("canvas")
+            document.body.append(canvas)
+            const watch = {
+                nodes, updateSpawn, archetypes: [],
+                skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+            }
+            try {
+                const player = await WatchPreview.create(canvas, {
+                    watch: new Blob([JSON.stringify(watch)]),
+                    level: new Blob([JSON.stringify({ entities: [] })]),
+                    configuration: new Uint8Array(),
+                })
+                player.dispose()
+                return null
+            } catch (error) {
+                return error.message
+            } finally {
+                canvas.remove()
+            }
+        }
+        const nestedBreak = count => [
+            { value: count }, { value: 9 }, { func: "Break", args: [0, 1] },
+            { func: "Block", args: [2] }, { func: "Block", args: [3] },
+        ]
+        return {
+            nested: await run(nestedBreak(2), 4),
+            escaping: await run(nestedBreak(3), 4),
+            depth: await run([{ func: "Block", args: [0] }], 0),
+            spawn: await run([{ value: 1 }, { func: "Spawn", args: [0] }], 1),
+        }
+    })
+    expect(result.nested).toBeNull()
+    expect(result.escaping).toContain("Break escaped the Watch callback")
+    expect(result.depth).toContain("Watch call depth limit exceeded")
+    expect(result.spawn).toContain("Spawn references unknown archetype 1")
+})
