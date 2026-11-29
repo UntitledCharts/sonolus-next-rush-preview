@@ -14,7 +14,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc && cargo build --locked --release --target wasm32-unknown-unknown && node --input-type=module -e \"import { copyFileSync } from 'node:fs'; copyFileSync('target/wasm32-unknown-unknown/release/sonolus_next_rush_preview.wasm', 'dist/sonolus_next_rush_preview.wasm')\"",
+    "build": "tsc && cargo build --locked --release --target wasm32-unknown-unknown && wasm-opt -O4 target/wasm32-unknown-unknown/release/sonolus_next_rush_preview.wasm -o dist/sonolus_next_rush_preview.wasm",
     "test": "playwright test",
     "check": "cargo fmt --check && cargo clippy --locked --all-targets --target wasm32-unknown-unknown -- -D warnings && npm run build && npm test",
     "prepack": "npm run build",
@@ -23,6 +23,7 @@
   "devDependencies": {
     "@playwright/test": "1.61.1",
     "@sonolus/core": "7.15.4",
+    "binaryen": "132.0.0",
     "sonolus-next-rush-engine": "2.19.4",
     "typescript": "5.9.3"
   }
