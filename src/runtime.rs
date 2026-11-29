@@ -11,6 +11,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub(crate) const OPTION_BLOCK: i32 = 2002;
 pub(crate) const TEMPORARY_BLOCK: i32 = 10000;
 const MAX_ENTITIES: usize = 1_000_000;
+const ENTITIES_PER_SPAWN_RANGE: usize = 128;
 const MAX_ENTITY_MEMORY: usize = 128_000_000;
 const MAX_JSON: usize = 160 * 1024 * 1024;
 const BASE_INSTRUCTIONS: usize = 25_000_000;
@@ -109,6 +110,35 @@ impl Entity {
             active: false,
             level,
         }
+    }
+
+    fn active_at(&self, time: f32) -> bool {
+        time >= self.first && time < self.last
+    }
+}
+
+struct SpawnRange {
+    first: f32,
+    last: f32,
+}
+
+impl SpawnRange {
+    fn from_entities(entities: &[Entity]) -> Self {
+        let mut range = Self {
+            first: f32::INFINITY,
+            last: f32::NEG_INFINITY,
+        };
+        for entity in entities {
+            if entity.first < entity.last {
+                range.first = range.first.min(entity.first);
+                range.last = range.last.max(entity.last);
+            }
+        }
+        range
+    }
+
+    fn contains(&self, time: f32) -> bool {
+        time >= self.first && time < self.last
     }
 }
 
@@ -455,6 +485,8 @@ pub struct Runtime {
     prep_audio: Vec<Audio>,
     haptic_times: Vec<f32>,
     option_usage: Vec<bool>,
+    spawn_ranges: Vec<SpawnRange>,
+    active_entities: Vec<usize>,
     particle_system: Option<ParticleSystem>,
 }
 
@@ -604,6 +636,8 @@ impl Runtime {
             prep_audio: Vec::new(),
             haptic_times: Vec::new(),
             option_usage,
+            spawn_ranges: Vec::new(),
+            active_entities: Vec::new(),
             particle_system: None,
         };
         runtime.prepare(runtime.options.aspect.unwrap_or(16.0 / 9.0), &ids)?;
@@ -669,6 +703,8 @@ impl Runtime {
         }
         state.entities.clear();
         state.pending.clear();
+        self.spawn_ranges.clear();
+        self.active_entities.clear();
         state.audio.clear();
         state.particles.clear();
         state.draws.clear();
@@ -720,7 +756,7 @@ impl Runtime {
         self.state.loaded = 0;
         self.state.load_estimate = load_estimate(self.state.level_count);
         let prepared = self
-            .run_phase(Phase::Preprocess, (0..self.state.level_count).collect())
+            .run_phase(Phase::Preprocess, 0..self.state.level_count)
             .and_then(|()| self.admit(0));
         self.state.load_estimate = 0;
         prepared?;
@@ -776,7 +812,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn run_phase(&mut self, phase: Phase, entities: Vec<usize>) -> Result<()> {
+    fn run_phase(&mut self, phase: Phase, entities: impl IntoIterator<Item = usize>) -> Result<()> {
         let mut entries: Vec<_> = entities
             .into_iter()
             .filter_map(|i| {
@@ -835,9 +871,17 @@ impl Runtime {
             state.entities.push(Entity::new(archetype, values, false));
         }
         let range = first..state.entities.len();
-        self.run_phase(Phase::SpawnTime, range.clone().collect())?;
-        self.run_phase(Phase::DespawnTime, range.collect())?;
-        Ok(())
+        let result = self
+            .run_phase(Phase::SpawnTime, range.clone())
+            .and_then(|()| self.run_phase(Phase::DespawnTime, range));
+        let first_range = first / ENTITIES_PER_SPAWN_RANGE;
+        self.spawn_ranges.truncate(first_range);
+        self.spawn_ranges.extend(
+            self.state.entities[first_range * ENTITIES_PER_SPAWN_RANGE..]
+                .chunks(ENTITIES_PER_SPAWN_RANGE)
+                .map(SpawnRange::from_entities),
+        );
+        result
     }
 
     pub fn load_particles(&mut self, data: &[u8]) -> Result<()> {
@@ -902,20 +946,31 @@ impl Runtime {
             self.admit(self.state.entities.len())?;
         }
         let at = self.run(Phase::UpdateSpawn, None, self.update_spawn)?;
-        let mut leaving = Vec::new();
         let mut entering = Vec::new();
         let mut active = Vec::new();
-        for (i, e) in self.state.entities.iter().enumerate() {
-            if at >= e.first && at < e.last {
-                active.push(i);
-                if !e.active {
-                    entering.push(i);
+        for (range_id, range) in self.spawn_ranges.iter().enumerate() {
+            if !range.contains(at) {
+                continue;
+            }
+            let start = range_id * ENTITIES_PER_SPAWN_RANGE;
+            let end = (start + ENTITIES_PER_SPAWN_RANGE).min(self.state.entities.len());
+            for (offset, entity) in self.state.entities[start..end].iter().enumerate() {
+                if entity.active_at(at) {
+                    let index = start + offset;
+                    active.push(index);
+                    if !entity.active {
+                        entering.push(index);
+                    }
                 }
-            } else if e.active {
-                leaving.push(i);
             }
         }
-        self.run_phase(Phase::Terminate, leaving.clone())?;
+        let leaving: Vec<_> = self
+            .active_entities
+            .iter()
+            .copied()
+            .filter(|&index| !self.state.entities[index].active_at(at))
+            .collect();
+        self.run_phase(Phase::Terminate, leaving.iter().copied())?;
         for (list, on) in [(&leaving, false), (&entering, true)] {
             for &i in list {
                 let e = &mut self.state.entities[i];
@@ -925,8 +980,9 @@ impl Runtime {
                 }
             }
         }
+        self.active_entities.clone_from(&active);
         self.run_phase(Phase::Initialize, entering)?;
-        self.run_phase(Phase::Sequential, active.clone())?;
+        self.run_phase(Phase::Sequential, active.iter().copied())?;
         self.run_phase(Phase::Parallel, active)?;
         self.state.draws.sort_by(|a, b| {
             a.z.iter()

@@ -118,6 +118,7 @@ enum Node {
     Write(i32, Offset, usize),
     ReadTemporary(Offset),
     WriteTemporary(Offset, usize),
+    WriteTemporaryAndReturn(i32, usize, f32),
     WriteValue(i32, i32, f32),
     DirectMemory(Memory, i32, i32, Option<usize>),
     ShiftedMemory(usize),
@@ -331,7 +332,14 @@ impl Program {
                     if let Some((&last, body)) = args.split_last()
                         && let Node::Value(value) = nodes[last]
                     {
-                        nodes[index] = Node::Sequence(body.into(), value);
+                        nodes[index] = if let &[statement] = body
+                            && let Node::WriteTemporary(Offset::Fixed(offset), input) =
+                                nodes[statement]
+                        {
+                            Node::WriteTemporaryAndReturn(offset, input, value)
+                        } else {
+                            Node::Sequence(body.into(), value)
+                        };
                     }
                     continue;
                 }
@@ -524,6 +532,17 @@ impl Program {
             Some(Node::ReadTemporary(offset)) => {
                 let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
                 return Eval::number(state.read_temporary(offset));
+            }
+            Some(Node::WriteTemporaryAndReturn(offset, input, result)) => {
+                if depth >= MAX_DEPTH - 1 {
+                    checked!(Self::steps(state, 1));
+                    return Eval::fault(state, "Watch call depth limit exceeded");
+                }
+                checked!(Self::steps(state, 3));
+                let input = checked!(self.eval(*input, state, depth + 2)).value();
+                state.write_temporary(i64::from(*offset), input);
+                checked!(Self::steps(state, 1));
+                return Eval::number(*result);
             }
             Some(Node::WriteTemporary(offset, value)) => {
                 let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();

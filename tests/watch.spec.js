@@ -620,17 +620,18 @@ test("preserves Watch expression evaluation, nested breaks, and callback failure
         ]
         const compareTemporary = value => [
             { value: 10000 }, { value: 0 }, { value: 7 }, { value: 1 }, { value },
-            { func: "Set", args: [0, 1, 4] },
+            { func: "Add", args: [4, 1] },
+            { func: "Set", args: [0, 1, 5] },
+            { func: "Execute", args: [6, 3] },
             { func: "Get", args: [0, 1] },
-            { func: "Equal", args: [6, 2] },
-            { func: "If", args: [7, 3, 1] },
+            { func: "Equal", args: [8, 2] },
+            { func: "And", args: [7, 9] },
             { func: "Spawn", args: [3] },
-            { func: "If", args: [8, 1, 9] },
-            { func: "Execute", args: [5, 10, 1] },
+            { func: "If", args: [10, 1, 11] },
         ]
         return {
-            equal: await run(compareTemporary(7), 11),
-            different: await run(compareTemporary(8), 11),
+            equal: await run(compareTemporary(7), 12),
+            different: await run(compareTemporary(8), 12),
             nested: await run(nestedBreak(2), 5),
             escaping: await run(nestedBreak(3), 5),
             depth: await run([{ func: "Block", args: [0] }], 0),
@@ -643,4 +644,48 @@ test("preserves Watch expression evaluation, nested breaks, and callback failure
     expect(result.escaping).toContain("Break escaped the Watch callback")
     expect(result.depth).toContain("Watch call depth limit exceeded")
     expect(result.spawn).toContain("Spawn references unknown archetype 1")
+})
+
+test("preserves spawn callbacks when moving across time ranges in either direction", async ({ page }) => {
+    await page.goto(base)
+    const draws = await page.evaluate(async () => {
+        const { compile, vm } = await import("/assets.js")
+        const bridge = await vm(await compile("/sonolus_next_rush_preview.wasm"))
+        const nodes = []
+        const value = value => nodes.push({ value }) - 1
+        const call = (func, ...args) => nodes.push({ func, args }) - 1
+        const zero = value(0)
+        const one = value(1)
+        const two = value(2)
+        const three = value(3)
+        const time = call("Get", value(1001), zero)
+        const updateSpawn = call("Execute",
+            call("If", call("Equal", time, two), call("Spawn", two), zero), time)
+        const draw = z => ({ index: call("Draw",
+            zero, zero, zero, zero, one, one, one, one, zero, value(z), one) })
+        const watch = {
+            nodes,
+            updateSpawn,
+            archetypes: [
+                { name: "Inactive" },
+                {
+                    name: "Note", spawnTime: { index: one }, despawnTime: { index: three },
+                    initialize: draw(10), updateParallel: draw(11), terminate: draw(12),
+                },
+                {
+                    name: "Spawned", spawnTime: { index: three }, despawnTime: { index: value(5) },
+                    initialize: draw(20), updateParallel: draw(21), terminate: draw(22),
+                },
+            ],
+            skin: { sprites: [{ id: 0, name: "marker" }] },
+            effect: { clips: [] }, particle: { effects: [] },
+        }
+        const entities = Array.from({ length: 129 }, () => ({ archetype: "Inactive" }))
+        entities.push({ archetype: "Note" })
+        const encode = data => new TextEncoder().encode(JSON.stringify(data))
+        const empty = new Uint8Array()
+        bridge.load(encode(watch), encode({ entities }), empty, empty, { aspect: 1, skin: ["marker"] })
+        return [0, 1, 2, 3, 4, 5, 1].map(time => bridge.frame(time, true).draws.map(draw => draw.z[0]))
+    })
+    expect(draws).toEqual([[], [10, 11], [11], [12, 20, 21], [21], [22], [10, 11]])
 })
