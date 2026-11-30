@@ -128,6 +128,12 @@ test.beforeAll(async () => {
         if (path === "/level") return send("application/octet-stream", gzipSync(JSON.stringify(chart)))
         if (path === "/skin") return send("application/json", JSON.stringify(skin))
         if (path === "/atlas") return send("image/png", atlas)
+        if (path === "/BackgroundData") return send("application/octet-stream", gzipSync(JSON.stringify({
+            aspectRatio: 1, fit: "contain", color: "#0000ff", scaleX: 0.5, scaleY: 0.75,
+        })))
+        if (path === "/BackgroundConfiguration") return send("application/json", JSON.stringify({
+            scope: "background-test", blur: 0.65, mask: "#ff000080",
+        }))
         if (path === "/particles") return send("application/json", JSON.stringify({
             width: skin.width, height: 4, sprites: [skin.sprites[0]],
             effects: watch.particle.effects.filter(({ name }) =>
@@ -688,4 +694,67 @@ test("preserves spawn callbacks when moving across time ranges in either directi
         return [0, 1, 2, 3, 4, 5, 1].map(time => bridge.frame(time, true).draws.map(draw => draw.z[0]))
     })
     expect(draws).toEqual([[], [10, 11], [11], [12, 20, 21], [21], [22], [10, 11]])
+})
+
+test("renders Studio background data and configuration on WebGL and Canvas 2D", async ({ page }) => {
+    await page.goto(base)
+    const results = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const image = document.createElement("canvas")
+        image.width = 160
+        image.height = 80
+        const imageContext = image.getContext("2d")
+        imageContext.fillStyle = "#f00"
+        imageContext.fillRect(0, 0, 80, 80)
+        imageContext.fillStyle = "#0f0"
+        imageContext.fillRect(80, 0, 80, 80)
+        const png = await new Promise(resolve => image.toBlob(resolve))
+        const json = data => new Blob([JSON.stringify(data)])
+        const watch = json({
+            nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [],
+            skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+        })
+        const level = json({ entities: [] })
+        const configuration = new Uint8Array()
+        async function render(background, renderer) {
+            const canvas = document.createElement("canvas")
+            canvas.style.cssText = "display:block;width:160px;height:80px"
+            document.body.append(canvas)
+            const player = await WatchPreview.create(canvas, {
+                watch, level, configuration, background,
+            }, { renderer, worker: renderer === "canvas2d" ? false : undefined })
+            try {
+                const gl = renderer === "auto" ? canvas.getContext("webgl2") : null
+                const pixels = new Uint8Array(4)
+                function sample(u, v) {
+                    const x = Math.floor(canvas.width * u)
+                    const y = Math.floor(canvas.height * v)
+                    if (!gl) return [...canvas.getContext("2d").getImageData(x, y, 1, 1).data].slice(0, 3)
+                    gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+                    return [...pixels].slice(0, 3)
+                }
+                return [sample(.1, .1), sample(.31, .5), sample(.57, .08), sample(.57, .5), sample(.5, .5)]
+            } finally {
+                player.dispose()
+                canvas.remove()
+            }
+        }
+        const resources = {
+            image: png, data: "/BackgroundData", configuration: "/BackgroundConfiguration",
+        }
+        const legacy = await render(png, "auto")
+        const webgl = await render(resources, "auto")
+        Object.defineProperty(CanvasRenderingContext2D.prototype, "filter", { get: () => undefined, configurable: true })
+        const canvas = await render(resources, "canvas2d")
+        return { legacy, webgl, canvas }
+    })
+    expect(results.legacy[0]).toEqual([255, 0, 0])
+    expect(results.legacy[3]).toEqual([0, 255, 0])
+    for (const pixels of [results.webgl, results.canvas]) {
+        expect(pixels.slice(0, 3)).toEqual(Array(3).fill([128, 0, 127]))
+        expect(pixels[3][0]).toBeCloseTo(128, -1)
+        expect(pixels[3][1]).toBeGreaterThan(120)
+        expect(pixels[4][1]).toBeGreaterThan(25)
+        expect(pixels[4][1]).toBeLessThan(110)
+    }
 })

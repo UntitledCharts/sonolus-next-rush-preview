@@ -7,9 +7,9 @@ import { Graphics, graphicsContext } from "./graphics.js"
 import { languageOf, observeLanguage, translator } from "./localization.js"
 import type { Translate } from "./localization.js"
 import { createSettings } from "./settings.js"
-import type { CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ResourceSource, WatchFrame } from "./types.js"
+import type { BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ResourceSource, WatchFrame } from "./types.js"
 
-export type { Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
+export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
 
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
 
@@ -20,6 +20,11 @@ function previewWorker(worker?: Worker | false) {
     } catch {
         return null
     }
+}
+
+function backgroundResources(source: PreviewSource["background"]): BackgroundSource | undefined {
+    if (source && typeof source === "object" && "image" in source) return source
+    return source === undefined ? undefined : { image: source }
 }
 
 function image(source?: ResourceSource) {
@@ -40,7 +45,8 @@ export class WatchPreview extends EventTarget {
         const engine = instance ? workerEngine(instance) : inlineEngine()
         const fixed = source.runtime?.duration
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
-        const images = [image(source.skin?.texture), image(source.particle?.texture), image(source.background)] as const
+        const background = backgroundResources(source.background)
+        const images = [image(source.skin?.texture), image(source.particle?.texture), image(background?.image)] as const
         let loading = true
         try {
             player.measure()
@@ -52,16 +58,21 @@ export class WatchPreview extends EventTarget {
                 source.particle ? read(source.particle.data) : null,
                 source.effect ? read(source.effect.data) : null,
                 source.effect ? read(source.effect.audio) : null,
-            ]).then(([wasm, watch, level, configuration, rom, skin, particle, effectData, effectAudio]) => {
+                background?.data === undefined ? null : read(background.data),
+                background?.configuration === undefined ? null : read(background.configuration),
+            ]).then(([wasm, watch, level, configuration, rom, skin, particle, effectData, effectAudio,
+                backgroundData, backgroundConfiguration]) => {
                 if (player.disposed) throw new Error("The preview was disposed")
                 return engine.load({
                     wasm, watch, level, configuration, rom, skin, particle,
                     effect: effectData && effectAudio ? { data: effectData, audio: effectAudio } : null,
+                    background: backgroundData || backgroundConfiguration
+                        ? { data: backgroundData, configuration: backgroundConfiguration } : undefined,
                     runtime: source.runtime,
                     aspect: player.aspect,
                 }, value => { if (loading) onProgress?.(Math.min(0.99, value)) })
             })
-            const [loaded, [skin, particle, background], music] = await Promise.all([
+            const [loaded, [skin, particle, backgroundImage], music] = await Promise.all([
                 engineReady,
                 Promise.all(images),
                 source.bgm ? read(source.bgm).then(decodeAudio) : null,
@@ -72,7 +83,12 @@ export class WatchPreview extends EventTarget {
             player.graphics = new Graphics(context,
                 loaded.skin && skin ? { data: loaded.skin, image: skin } : null,
                 loaded.particle && particle ? { data: loaded.particle, image: particle } : null,
-                background,
+                backgroundImage && {
+                    image: backgroundImage,
+                    layout: loaded.background,
+                    width: canvas.width,
+                    height: canvas.height,
+                },
             )
             player.engineConfiguration = loaded.configuration
             player.optionValues = Object.fromEntries(player.engineOptions.map(option => [

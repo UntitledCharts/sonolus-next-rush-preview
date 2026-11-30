@@ -1,3 +1,5 @@
+import { composeBackground } from "./background.js"
+import type { BackgroundTexture } from "./background.js"
 import { CanvasSurface, VERTEX_COMPONENTS } from "./canvas.js"
 import type { Surface, TextureLayer, Viewport } from "./canvas.js"
 import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, TextureImage, WatchDraw, WatchFrame } from "./types.js"
@@ -11,6 +13,7 @@ interface TextureAtlas {
 
 const corners = ["x1", "y1", "x2", "y2", "x3", "y3", "x4", "y4"] as const
 const indices = [0, 1, 2, 0, 2, 3]
+const backgroundUv = [[0, 1], [0, 0], [1, 0], [1, 1]]
 const vertex = `#version 300 es
 in vec4 position;
 in vec2 uv;
@@ -292,13 +295,18 @@ export class Graphics {
     private readonly particle: TextureAtlas | null
     private readonly background: TextureLayer | null
     private readonly backgroundAspect: number
+    private readonly composedBackground: boolean
 
-    constructor(context: GraphicsContext, skin: Atlas | null, particle: Atlas | null, background: TextureImage | null) {
+    constructor(context: GraphicsContext, skin: Atlas | null, particle: Atlas | null, background: BackgroundTexture | null) {
         this.surface = "gl" in context ? new WebGLSurface(context) : new CanvasSurface(context)
         this.skin = skin && { data: skin.data, texture: this.surface.texture(skin.image, skin.data.interpolation) }
         this.particle = particle && { data: particle.data, texture: this.surface.texture(particle.image, particle.data.interpolation) }
-        this.background = background && this.surface.texture(background, true)
-        this.backgroundAspect = background ? background.width / background.height : 1
+        this.composedBackground = Boolean(background?.layout)
+        const backgroundImage = background?.layout
+            ? composeBackground(background, "gl" in context ? context.gl.getParameter(context.gl.MAX_TEXTURE_SIZE) : this.surface.maxSize)
+            : background?.image
+        this.background = backgroundImage ? this.surface.texture(backgroundImage, true) : null
+        this.backgroundAspect = backgroundImage ? backgroundImage.width / backgroundImage.height : 1
     }
 
     get maxSize() {
@@ -320,7 +328,8 @@ export class Graphics {
     private paint(frame: WatchFrame, viewport: Viewport, aspect: number) {
         if (this.background) {
             const vertices: number[] = []
-            quadVertices(vertices, frame.background, cover(frame.background, this.backgroundAspect), [1, 1, 1, 1], aspect, "projective")
+            const uv = this.composedBackground ? backgroundUv : cover(frame.background, this.backgroundAspect)
+            quadVertices(vertices, frame.background, uv, [1, 1, 1, 1], aspect, "projective")
             this.background.draw(vertices, viewport)
         }
         if (this.skin) {
