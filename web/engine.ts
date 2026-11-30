@@ -1,4 +1,5 @@
-import { vm } from "./assets.js"
+import { decodeWatchFrame, vm } from "./assets.js"
+import type { BackgroundConfiguration, BackgroundData, BackgroundLayout } from "./background.js"
 import type { Bridge } from "./assets.js"
 import type { AtlasData, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, WatchFrame } from "./types.js"
 
@@ -11,6 +12,7 @@ export interface EngineFiles {
     skin: Uint8Array | null
     particle: Uint8Array | null
     effect: { data: Uint8Array; audio: Uint8Array } | null
+    background?: { data: Uint8Array | null; configuration: Uint8Array | null }
     runtime: PreviewSource["runtime"]
     aspect: number
 }
@@ -25,6 +27,7 @@ export interface EngineLoad {
     configuration: EngineConfiguration
     skin: AtlasData | null
     particle: ParticleAtlasData | null
+    background?: BackgroundLayout
     clips: EngineClip[]
 }
 
@@ -39,7 +42,7 @@ type Request =
     | { id: number; type: "probe"; wasm: WebAssembly.Module }
     | { id: number; type: "load"; files: Omit<EngineFiles, "wasm"> }
     | { id: number; type: "setOptions"; options: Record<string, number> }
-    | { id: number; type: "frame"; time: number; seek: boolean }
+    | { id: number; type: "frame"; time: number; seek: boolean; transferFrame?: boolean }
 
 export type WorkerRequest = Request
 
@@ -61,6 +64,11 @@ export async function startEngine(files: EngineFiles, progress: (value: number) 
     const bridge = await vm(files.wasm, progress)
     const skin = atlas<AtlasData>(bridge, files.skin, "sprites")
     const particle = atlas<ParticleAtlasData>(bridge, files.particle, "effects")
+    const background = files.background && {
+        data: files.background.data ? bridge.json<BackgroundData>(files.background.data) : undefined,
+        configuration: files.background.configuration
+            ? bridge.json<BackgroundConfiguration>(files.background.configuration) : undefined,
+    }
     const effect = files.effect
     const definition = effect ? bridge.json<{ clips?: { name: string; filename: string }[] } | null>(effect.data) : null
     const clips = effect
@@ -75,7 +83,7 @@ export async function startEngine(files: EngineFiles, progress: (value: number) 
     }
     const metadata = bridge.load(files.watch, files.level, files.configuration, files.rom, options, files.particle ?? undefined)
     const configuration = files.configuration.length ? bridge.json<EngineConfiguration>(files.configuration) : {}
-    const result: EngineLoad = { metadata, configuration, skin, particle, clips }
+    const result: EngineLoad = { metadata, configuration, skin, particle, background, clips }
     return { bridge, result }
 }
 
@@ -179,7 +187,8 @@ export function workerEngine(worker: Worker): Engine {
             return fallback?.setOptions(options) ?? call<EngineMetadata>({ type: "setOptions", options })
         },
         frame(time, seek) {
-            return fallback?.frame(time, seek) ?? call<WatchFrame>({ type: "frame", time, seek })
+            return fallback?.frame(time, seek) ?? call<WatchFrame | Uint8Array<ArrayBuffer>>({ type: "frame", time, seek, transferFrame: true })
+                .then(frame => frame instanceof Uint8Array ? decodeWatchFrame(frame) : frame)
         },
         dispose() {
             disposed = true

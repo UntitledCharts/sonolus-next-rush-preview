@@ -28,6 +28,12 @@ export interface EffectSource {
     audio: ResourceSource
 }
 
+export interface BackgroundSource {
+    image: ResourceSource
+    data?: ResourceSource
+    configuration?: ResourceSource
+}
+
 export interface PreviewSource {
     watch: ResourceSource
     level: ResourceSource
@@ -37,7 +43,7 @@ export interface PreviewSource {
     particle?: AtlasSource
     effect?: EffectSource
     bgm?: ResourceSource
-    background?: ResourceSource
+    background?: ResourceSource | BackgroundSource
     wasm?: ResourceSource
     runtime?: {
         duration?: number
@@ -131,7 +137,7 @@ export interface ParticleAtlasData extends AtlasData {
     effects: { name: string }[]
 }
 
-export type TextureImage = ImageBitmap | HTMLImageElement
+export type TextureImage = ImageBitmap | HTMLImageElement | HTMLCanvasElement
 
 export interface Atlas<T extends AtlasData = AtlasData> {
     data: T
