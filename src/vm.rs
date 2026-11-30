@@ -106,6 +106,7 @@ enum Offset {
 enum Scalar {
     Number(f32),
     Temporary(i32),
+    Memory { block: u16, offset: i16 },
 }
 
 enum Node {
@@ -201,6 +202,10 @@ impl Scalar {
         match node {
             Node::Value(value) => Some(Self::Number(*value)),
             Node::ReadTemporary(Offset::Fixed(offset)) => Some(Self::Temporary(*offset)),
+            Node::Read(block, Offset::Fixed(offset)) => Some(Self::Memory {
+                block: u16::try_from(*block).ok()?,
+                offset: i16::try_from(*offset).ok()?,
+            }),
             _ => None,
         }
     }
@@ -208,23 +213,24 @@ impl Scalar {
     fn steps(self) -> usize {
         match self {
             Self::Number(_) => 1,
-            Self::Temporary(_) => 3,
+            Self::Temporary(_) | Self::Memory { .. } => 3,
         }
     }
 
     fn read(self, state: &State) -> f32 {
         match self {
             Self::Number(value) => value,
-            Self::Temporary(offset) => state.read_temporary(i64::from(offset)),
+            Self::Temporary(offset) => state.read_temporary(offset),
+            Self::Memory { block, offset } => state.read(i32::from(block), i64::from(offset)),
         }
     }
 
-    fn eval(self, state: &mut State, depth: usize) -> Eval {
-        if depth > MAX_DEPTH || (depth == MAX_DEPTH && matches!(self, Self::Temporary(_))) {
-            checked!(Program::steps(state, 1));
+    fn eval<const LOADING: bool>(self, state: &mut State, depth: usize) -> Eval {
+        if depth > MAX_DEPTH || (depth == MAX_DEPTH && !matches!(self, Self::Number(_))) {
+            checked!(Program::steps::<LOADING>(state, 1));
             return Eval::fault(state, "Watch call depth limit exceeded");
         }
-        checked!(Program::steps(state, self.steps()));
+        checked!(Program::steps::<LOADING>(state, self.steps()));
         Eval::number(self.read(state))
     }
 }
@@ -444,7 +450,12 @@ impl Program {
     }
 
     pub fn run(&self, index: usize, state: &mut State) -> Result<f32> {
-        let result = self.eval(index, state, 0);
+        let result = if state.load_estimate > 0 {
+            self.eval::<true>(index, state, 0)
+        } else {
+            state.instructions_remaining = state.instruction_limit;
+            self.eval::<false>(index, state, 0)
+        };
         match result.tag() {
             0 => Ok(result.value()),
             Eval::FAULT => Err(state
@@ -456,9 +467,16 @@ impl Program {
     }
 
     #[inline]
-    fn steps(state: &mut State, count: usize) -> Eval {
+    fn steps<const LOADING: bool>(state: &mut State, count: usize) -> Eval {
+        if !LOADING {
+            let Some(remaining) = state.instructions_remaining.checked_sub(count) else {
+                return Eval::fault(state, "Watch execution limit exceeded");
+            };
+            state.instructions_remaining = remaining;
+            return Eval::number(0.0);
+        }
         state.instructions += count;
-        if state.instructions % PROGRESS_STEP < count && state.load_estimate > 0 {
+        if state.instructions % PROGRESS_STEP < count {
             let completed = state.instructions / PROGRESS_STEP * PROGRESS_STEP;
             crate::report_progress(
                 (state.loaded + completed as u64) as f64 / state.load_estimate as f64,
@@ -471,24 +489,29 @@ impl Program {
     }
 
     #[inline(always)]
-    fn memory_offset(&self, state: &mut State, offset: Offset, depth: usize) -> Eval {
+    fn memory_offset<const LOADING: bool>(
+        &self,
+        state: &mut State,
+        offset: Offset,
+        depth: usize,
+    ) -> Eval {
         if depth == MAX_DEPTH {
             return Eval::fault(state, "Watch call depth limit exceeded");
         }
         match offset {
             Offset::Fixed(offset) => {
-                checked!(Self::steps(state, 2));
+                checked!(Self::steps::<LOADING>(state, 2));
                 Eval::offset(offset)
             }
             Offset::Node(node) => {
-                checked!(Self::steps(state, 1));
-                Eval::offset(checked!(self.eval(node, state, depth + 1)).value() as i32)
+                checked!(Self::steps::<LOADING>(state, 1));
+                Eval::offset(checked!(self.eval::<LOADING>(node, state, depth + 1)).value() as i32)
             }
         }
     }
 
-    fn eval(&self, node: usize, state: &mut State, depth: usize) -> Eval {
-        checked!(Self::steps(state, 1));
+    fn eval<const LOADING: bool>(&self, node: usize, state: &mut State, depth: usize) -> Eval {
+        checked!(Self::steps::<LOADING>(state, 1));
         if depth > MAX_DEPTH {
             return Eval::fault(state, "Watch call depth limit exceeded");
         }
@@ -496,15 +519,15 @@ impl Program {
             Some(Node::Value(value)) => return Eval::number(*value),
             Some(Node::Call(op, args)) => (*op, args.as_ref()),
             Some(Node::Select(test, yes, no)) => {
-                let condition = checked!(self.eval(*test, state, depth + 1)).value();
-                checked!(Self::steps(state, 1));
+                let condition = checked!(self.eval::<LOADING>(*test, state, depth + 1)).value();
+                checked!(Self::steps::<LOADING>(state, 1));
                 return Eval::number(if condition != 0.0 { *yes } else { *no });
             }
             Some(Node::Sequence(body, value)) => {
                 for &instruction in body {
-                    checked!(self.eval(instruction, state, depth + 1));
+                    checked!(self.eval::<LOADING>(instruction, state, depth + 1));
                 }
-                checked!(Self::steps(state, 1));
+                checked!(Self::steps::<LOADING>(state, 1));
                 if depth == MAX_DEPTH {
                     return Eval::fault(state, "Watch call depth limit exceeded");
                 }
@@ -512,63 +535,67 @@ impl Program {
             }
             Some(Node::ScalarBinary(op, left, right)) => {
                 if depth < MAX_DEPTH - 1 {
-                    checked!(Self::steps(state, left.steps() + right.steps()));
+                    checked!(Self::steps::<LOADING>(state, left.steps() + right.steps()));
                     return Eval::number(binary(*op, left.read(state), right.read(state)));
                 }
-                let left = checked!(left.eval(state, depth + 1)).value();
-                let right = checked!(right.eval(state, depth + 1)).value();
+                let left = checked!(left.eval::<LOADING>(state, depth + 1)).value();
+                let right = checked!(right.eval::<LOADING>(state, depth + 1)).value();
                 return Eval::number(binary(*op, left, right));
             }
             Some(Node::Read(block, offset)) => {
-                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
+                let offset =
+                    checked!(self.memory_offset::<LOADING>(state, *offset, depth)).as_offset();
                 return Eval::number(state.read(*block, offset));
             }
             Some(Node::Write(block, offset, value)) => {
-                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
-                let value = checked!(self.eval(*value, state, depth + 1)).value();
+                let offset =
+                    checked!(self.memory_offset::<LOADING>(state, *offset, depth)).as_offset();
+                let value = checked!(self.eval::<LOADING>(*value, state, depth + 1)).value();
                 state.write(*block, offset, value);
                 return Eval::number(value);
             }
             Some(Node::ReadTemporary(offset)) => {
-                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
-                return Eval::number(state.read_temporary(offset));
+                let offset =
+                    checked!(self.memory_offset::<LOADING>(state, *offset, depth)).as_offset();
+                return Eval::number(state.read_temporary(offset as i32));
             }
             Some(Node::WriteTemporaryAndReturn(offset, input, result)) => {
                 if depth >= MAX_DEPTH - 1 {
-                    checked!(Self::steps(state, 1));
+                    checked!(Self::steps::<LOADING>(state, 1));
                     return Eval::fault(state, "Watch call depth limit exceeded");
                 }
-                checked!(Self::steps(state, 3));
-                let input = checked!(self.eval(*input, state, depth + 2)).value();
-                state.write_temporary(i64::from(*offset), input);
-                checked!(Self::steps(state, 1));
+                checked!(Self::steps::<LOADING>(state, 3));
+                let input = checked!(self.eval::<LOADING>(*input, state, depth + 2)).value();
+                state.write_temporary(*offset, input);
+                checked!(Self::steps::<LOADING>(state, 1));
                 return Eval::number(*result);
             }
             Some(Node::WriteTemporary(offset, value)) => {
-                let offset = checked!(self.memory_offset(state, *offset, depth)).as_offset();
-                let value = checked!(self.eval(*value, state, depth + 1)).value();
-                state.write_temporary(offset, value);
+                let offset =
+                    checked!(self.memory_offset::<LOADING>(state, *offset, depth)).as_offset();
+                let value = checked!(self.eval::<LOADING>(*value, state, depth + 1)).value();
+                state.write_temporary(offset as i32, value);
                 return Eval::number(value);
             }
             Some(Node::WriteValue(block, offset, value)) => {
                 if depth == MAX_DEPTH {
                     return Eval::fault(state, "Watch call depth limit exceeded");
                 }
-                checked!(Self::steps(state, 3));
+                checked!(Self::steps::<LOADING>(state, 3));
                 if *block == TEMPORARY_BLOCK {
-                    state.write_temporary(i64::from(*offset), *value);
+                    state.write_temporary(*offset, *value);
                 } else {
                     state.write(*block, i64::from(*offset), *value);
                 }
                 return Eval::number(*value);
             }
             Some(Node::DirectMemory(op, block, offset, value)) => {
-                checked!(Self::steps(state, 2));
+                checked!(Self::steps::<LOADING>(state, 2));
                 if depth == MAX_DEPTH {
                     return Eval::fault(state, "Watch call depth limit exceeded");
                 }
                 let value = match value {
-                    Some(node) => checked!(self.eval(*node, state, depth + 1)).value(),
+                    Some(node) => checked!(self.eval::<LOADING>(*node, state, depth + 1)).value(),
                     None => 0.0,
                 };
                 return Eval::number(access_memory(state, *op, *block, i64::from(*offset), value));
@@ -578,15 +605,15 @@ impl Program {
                 if depth == MAX_DEPTH {
                     return Eval::fault(state, "Watch call depth limit exceeded");
                 }
-                checked!(Self::steps(state, 2));
-                let index = checked!(self.eval(memory.index, state, depth + 1)).value();
-                checked!(Self::steps(state, 1));
+                checked!(Self::steps::<LOADING>(state, 2));
+                let index = checked!(self.eval::<LOADING>(memory.index, state, depth + 1)).value();
+                checked!(Self::steps::<LOADING>(state, 1));
                 let offset = memory.offset(index);
                 if matches!(memory.mode, self::Memory::Get) {
                     return Eval::number(state.read(memory.block, offset));
                 }
                 let value = match memory.value {
-                    Some(node) => checked!(self.eval(node, state, depth + 1)).value(),
+                    Some(node) => checked!(self.eval::<LOADING>(node, state, depth + 1)).value(),
                     None => 0.0,
                 };
                 return Eval::number(access_memory(
@@ -599,7 +626,7 @@ impl Program {
             }
             None => return Eval::fault(state, format!("Missing callback node {node}")),
         };
-        let eval = |state: &mut State, id| self.eval(id, state, depth + 1);
+        let eval = |state: &mut State, id| self.eval::<LOADING>(id, state, depth + 1);
         use Op::*;
         Eval::number(match op {
             If => {

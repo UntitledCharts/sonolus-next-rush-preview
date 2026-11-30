@@ -1,4 +1,4 @@
-import { vm } from "./assets.js"
+import { decodeWatchFrame, vm } from "./assets.js"
 import type { BackgroundConfiguration, BackgroundData, BackgroundLayout } from "./background.js"
 import type { Bridge } from "./assets.js"
 import type { AtlasData, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, WatchFrame } from "./types.js"
@@ -42,7 +42,7 @@ type Request =
     | { id: number; type: "probe"; wasm: WebAssembly.Module }
     | { id: number; type: "load"; files: Omit<EngineFiles, "wasm"> }
     | { id: number; type: "setOptions"; options: Record<string, number> }
-    | { id: number; type: "frame"; time: number; seek: boolean }
+    | { id: number; type: "frame"; time: number; seek: boolean; transferFrame?: boolean }
 
 export type WorkerRequest = Request
 
@@ -187,7 +187,8 @@ export function workerEngine(worker: Worker): Engine {
             return fallback?.setOptions(options) ?? call<EngineMetadata>({ type: "setOptions", options })
         },
         frame(time, seek) {
-            return fallback?.frame(time, seek) ?? call<WatchFrame>({ type: "frame", time, seek })
+            return fallback?.frame(time, seek) ?? call<WatchFrame | Uint8Array<ArrayBuffer>>({ type: "frame", time, seek, transferFrame: true })
+                .then(frame => frame instanceof Uint8Array ? decodeWatchFrame(frame) : frame)
         },
         dispose() {
             disposed = true

@@ -171,6 +171,8 @@ type IdMap<V> = HashMap<i32, V, BuildHasherDefault<IdHasher>>;
 pub(crate) struct State {
     pub timing: Timing,
     globals: IdMap<Vec<f32>>,
+    level_options: Vec<f32>,
+    update_values: [f32; 4],
     arrays: [Block; 7],
     entities: Vec<Entity>,
     level_count: usize,
@@ -182,6 +184,7 @@ pub(crate) struct State {
     temporary: [f32; 4096],
     temp_end: usize,
     pub instructions: usize,
+    pub instructions_remaining: usize,
     pub instruction_limit: usize,
     pub execution_error: Option<String>,
     pub loaded: u64,
@@ -199,6 +202,12 @@ pub(crate) struct State {
 
 impl State {
     fn block(&self, id: i32) -> &[f32] {
+        if id == OPTION_BLOCK {
+            return &self.level_options;
+        }
+        if id == 1001 {
+            return &self.update_values;
+        }
         if id == TEMPORARY_BLOCK {
             return &self.temporary;
         }
@@ -232,19 +241,14 @@ impl State {
     }
 
     #[inline(always)]
-    pub(crate) fn read_temporary(&self, offset: i64) -> f32 {
-        usize::try_from(offset)
-            .ok()
-            .and_then(|offset| self.temporary.get(offset))
-            .copied()
-            .unwrap_or(0.0)
+    pub(crate) fn read_temporary(&self, offset: i32) -> f32 {
+        self.temporary.get(offset as usize).copied().unwrap_or(0.0)
     }
 
     #[inline(always)]
-    pub(crate) fn write_temporary(&mut self, offset: i64, value: f32) {
-        if let Ok(offset) = usize::try_from(offset)
-            && let Some(cell) = self.temporary.get_mut(offset)
-        {
+    pub(crate) fn write_temporary(&mut self, offset: i32, value: f32) {
+        let offset = offset as usize;
+        if let Some(cell) = self.temporary.get_mut(offset) {
             *cell = value;
             self.temp_end = self.temp_end.max(offset + 1);
         }
@@ -570,6 +574,8 @@ impl Runtime {
                 (5000, vec![0.0; watch.archetypes.len() * 4]),
                 (5001, vec![1.0; watch.archetypes.len()]),
             ]),
+            level_options: Vec::new(),
+            update_values: [0.0; 4],
             arrays: [0, lengths[1], lengths[2], 3, 3, 1, 4].map(|stride| Block {
                 stride,
                 values: vec![0.0; stride * count],
@@ -584,6 +590,7 @@ impl Runtime {
             temporary: [0.0; 4096],
             temp_end: 0,
             instructions: 0,
+            instructions_remaining: 0,
             instruction_limit: BASE_INSTRUCTIONS + INSTRUCTIONS_PER_ENTITY * count,
             execution_error: None,
             loaded: 0,
@@ -671,7 +678,6 @@ impl Runtime {
                     1.0,
                 ],
             ),
-            (1001, vec![0.0; 4]),
             (1002, IDENTITY.to_vec()),
             (1003, IDENTITY.to_vec()),
             (
@@ -682,18 +688,17 @@ impl Runtime {
             (1006, vec![0.0; 12]),
             (2000, vec![0.0; 4096]),
             (2001, vec![0.0; 4096]),
-            (
-                OPTION_BLOCK,
-                self.configuration
-                    .options
-                    .iter()
-                    .map(|o| *self.options.options.get(&o.name).unwrap_or(&o.def))
-                    .collect(),
-            ),
             (2004, vec![0.0; 12]),
             (2005, vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1000.0, 1000.0]),
             (3000, self.rom.clone()),
         ]);
+        state.update_values = [0.0; 4];
+        state.level_options = self
+            .configuration
+            .options
+            .iter()
+            .map(|o| *self.options.options.get(&o.name).unwrap_or(&o.def))
+            .collect();
         for (i, ui) in self.configuration.ui.entries().into_iter().enumerate() {
             if let Some(ui) = ui {
                 let config = state.globals.get_mut(&1006).unwrap();
@@ -933,11 +938,7 @@ impl Runtime {
             time - self.last_time.unwrap()
         };
         let scaled = self.state.timing.scale(time).0;
-        self.state
-            .globals
-            .get_mut(&1001)
-            .unwrap()
-            .copy_from_slice(&[time, delta, scaled, if skip { 1.0 } else { 0.0 }]);
+        self.state.update_values = [time, delta, scaled, if skip { 1.0 } else { 0.0 }];
         self.state.draws.clear();
         self.state.audio.clear();
         self.state.particles.clear();

@@ -7,8 +7,10 @@ export interface Viewport {
     height: number
 }
 
+export type VertexArray = Float32Array<ArrayBuffer> | Float64Array<ArrayBuffer>
+
 export interface TextureLayer {
-    draw(vertices: number[], viewport: Viewport): void
+    draw(vertices: VertexArray, viewport: Viewport): void
     dispose(): void
 }
 

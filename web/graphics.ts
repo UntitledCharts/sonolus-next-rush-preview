@@ -1,7 +1,7 @@
 import { composeBackground } from "./background.js"
 import type { BackgroundTexture } from "./background.js"
 import { CanvasSurface, VERTEX_COMPONENTS } from "./canvas.js"
-import type { Surface, TextureLayer, Viewport } from "./canvas.js"
+import type { Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
 import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, TextureImage, WatchDraw, WatchFrame } from "./types.js"
 
 type Mapping = "projective" | "bilinear" | "affine"
@@ -78,7 +78,6 @@ void main() {
 }`
 
 const blend = (a: number, b: number, t: number) => a + (b - a) * t
-const point = (quad: number[], i: number) => [quad[i * 2], quad[i * 2 + 1]]
 function sample(quad: number[], u: number, v: number) {
     return [0, 1].map(i => blend(blend(quad[i], quad[2 + i], v), blend(quad[6 + i], quad[4 + i], v), u))
 }
@@ -101,27 +100,89 @@ function skinTransform(quad: number[], matrix?: SpriteTransform) {
     })
 }
 
-function projectiveWeights(q: number[]) {
-    const [a, b, c, d] = [0, 1, 2, 3].map(i => point(q, i))
-    const x = c[0] - a[0], y = c[1] - a[1], u = d[0] - b[0], v = d[1] - b[1]
-    const dx = b[0] - a[0], dy = b[1] - a[1]
+function projectiveWeights([ax, ay, bx, by, cx, cy, dx, dy]: number[]) {
+    const x = cx - ax, y = cy - ay, u = dx - bx, v = dy - by
+    const startX = bx - ax, startY = by - ay
     const determinant = x * v - y * u
-    if (Math.abs(determinant) < 1e-10) return [1, 1, 1, 1]
-    const t = (dx * v - dy * u) / determinant
-    const p = (dx * y - dy * x) / determinant
-    if (t <= 0 || t >= 1 || p <= 0 || p >= 1) return [1, 1, 1, 1]
+    if (Math.abs(determinant) < 1e-10) return unitWeights
+    const t = (startX * v - startY * u) / determinant
+    const p = (startX * y - startY * x) / determinant
+    if (t <= 0 || t >= 1 || p <= 0 || p >= 1) return unitWeights
     return [2 * (1 - t), 2 * (1 - p), 2 * t, 2 * p]
 }
 
-function quadVertices(out: number[], quad: number[], uv: number[][], color: number[], aspect: number, mapping: Mapping) {
-    if (!quad.every(Number.isFinite)) return
-    const weights = mapping === "projective" ? projectiveWeights(quad) : [1, 1, 1, 1]
-    const screen = quad.map((coordinate, i) => i % 2 ? coordinate : coordinate / aspect)
-    const bounds = [...uv[0], ...uv[2]]
-    for (const i of indices) {
-        const w = weights[i]
-        out.push(screen[i * 2] * w, screen[i * 2 + 1] * w, 0, w, ...uv[i], ...color, ...screen, ...bounds, Number(mapping === "bilinear"))
+class VertexBatch {
+    private data: VertexArray
+    private length = 0
+
+    constructor(private readonly ArrayType: Float32ArrayConstructor | Float64ArrayConstructor) {
+        this.data = new ArrayType(VERTEX_COMPONENTS * indices.length)
     }
+
+    reset() {
+        this.length = 0
+    }
+
+    vertices() {
+        return this.data.subarray(0, this.length)
+    }
+
+    quad(screen: number[], uv: number[][], color: number[], weights: number[], bilinear: boolean) {
+        const end = this.length + indices.length * VERTEX_COMPONENTS
+        if (end > this.data.length) {
+            const next = new this.ArrayType(Math.max(end, this.data.length * 2))
+            next.set(this.data.subarray(0, this.length))
+            this.data = next
+        }
+
+        const data = this.data
+        const [x0, y0, x1, y1, x2, y2, x3, y3] = screen
+        const [[left, bottom], , [right, top]] = uv
+        const [r, g, b, a] = color
+        let offset = this.length
+        for (const i of indices) {
+            const w = weights[i]
+            data[offset] = screen[i * 2] * w
+            data[offset + 1] = screen[i * 2 + 1] * w
+            data[offset + 2] = 0
+            data[offset + 3] = w
+            data[offset + 4] = uv[i][0]
+            data[offset + 5] = uv[i][1]
+            data[offset + 6] = r
+            data[offset + 7] = g
+            data[offset + 8] = b
+            data[offset + 9] = a
+            data[offset + 10] = x0
+            data[offset + 11] = y0
+            data[offset + 12] = x1
+            data[offset + 13] = y1
+            data[offset + 14] = x2
+            data[offset + 15] = y2
+            data[offset + 16] = x3
+            data[offset + 17] = y3
+            data[offset + 18] = left
+            data[offset + 19] = bottom
+            data[offset + 20] = right
+            data[offset + 21] = top
+            data[offset + 22] = Number(bilinear)
+            offset += VERTEX_COMPONENTS
+        }
+        this.length = end
+    }
+}
+
+const unitWeights = [1, 1, 1, 1]
+const fullQuad = [[0, 0], [0, 1], [1, 1], [1, 0]]
+const whiteTint = [1, 1, 1]
+
+function quadVertices(out: VertexBatch, quad: number[], uv: number[][], color: number[], aspect: number, mapping: Mapping) {
+    if (!quad.every(Number.isFinite)) return
+    const [x0, y0, x1, y1, x2, y2, x3, y3] = quad
+    if (Math.min(x0, x1, x2, x3) > aspect || Math.max(x0, x1, x2, x3) < -aspect
+        || Math.min(y0, y1, y2, y3) > 1 || Math.max(y0, y1, y2, y3) < -1) return
+    const weights = mapping === "projective" ? projectiveWeights(quad) : unitWeights
+    const screen = [x0 / aspect, y0, x1 / aspect, y1, x2 / aspect, y2, x3 / aspect, y3]
+    out.quad(screen, uv, color, weights, mapping === "bilinear")
 }
 
 function cover(quad: number[], image: number) {
@@ -134,8 +195,8 @@ function cover(quad: number[], image: number) {
 }
 
 function drawSprite(
-    out: number[], command: Pick<WatchDraw, "quad" | "alpha" | "curve">, sprite: AtlasSprite | undefined,
-    atlas: AtlasData, matrix: number[], aspect: number, mapping: Mapping, tint = [1, 1, 1],
+    out: VertexBatch, command: Pick<WatchDraw, "quad" | "alpha" | "curve">, sprite: AtlasSprite | undefined,
+    atlas: AtlasData, matrix: number[], aspect: number, mapping: Mapping, tint = whiteTint,
 ) {
     if (!sprite) return
     const quad = skinTransform(command.quad, sprite.transform)
@@ -144,30 +205,39 @@ function drawSprite(
     const uv = (u: number, v: number) => [x + w * u, y + h * (1 - v)]
     const color = [...tint, command.alpha]
     const emit = (q: number[], coords: number[][]) => quadVertices(out, transform(q, matrix), coords.map(([u, v]) => uv(u, v)), color, aspect, mapping)
-    const full = [[0, 0], [0, 1], [1, 1], [1, 0]]
     if (!command.curve) {
-        emit(quad, full)
+        emit(quad, fullQuad)
         return
     }
     const [edges, segments, cp] = command.curve
     const vertical = edges.includes("L") || edges.includes("R")
-    function edge(which: 0 | 1, t: number) {
-        const [u, v] = vertical ? [which, t] : [t, which]
-        const straight = sample(quad, u, v)
+    const offsets = [0, 1].map(which => {
         const name = (vertical ? "LR" : "BT")[which]
         const at = edges.indexOf(name) * 2
-        if (at < 0) return straight
+        if (at < 0) return
         const control = sample(quad, (cp[at] + 1) / 2, (cp[at + 1] + 1) / 2)
         const middle = vertical ? sample(quad, which, 0.5) : sample(quad, 0.5, which)
-        return straight.map((coordinate, i) => coordinate + 2 * t * (1 - t) * (control[i] - middle[i]))
+        return [control[0] - middle[0], control[1] - middle[1]]
+    })
+    function edge(which: 0 | 1, t: number) {
+        const straight = vertical ? sample(quad, which, t) : sample(quad, t, which)
+        const offset = offsets[which]
+        if (!offset) return straight
+        const scale = 2 * t * (1 - t)
+        return [straight[0] + scale * offset[0], straight[1] + scale * offset[1]]
     }
+    let first = edge(0, 0)
+    let second = edge(1, 0)
     for (let i = 0; i < segments; i++) {
         const a = i / segments, b = (i + 1) / segments
+        const nextFirst = edge(0, b), nextSecond = edge(1, b)
         if (vertical) {
-            emit([...edge(0, a), ...edge(0, b), ...edge(1, b), ...edge(1, a)], [[0, a], [0, b], [1, b], [1, a]])
+            emit([...first, ...nextFirst, ...nextSecond, ...second], [[0, a], [0, b], [1, b], [1, a]])
         } else {
-            emit([...edge(0, a), ...edge(1, a), ...edge(1, b), ...edge(0, b)], [[a, 0], [a, 1], [b, 1], [b, 0]])
+            emit([...first, ...second, ...nextSecond, ...nextFirst], [[a, 0], [a, 1], [b, 1], [b, 0]])
         }
+        first = nextFirst
+        second = nextSecond
     }
 }
 
@@ -268,7 +338,7 @@ class WebGLSurface implements Surface {
             draw(vertices) {
                 if (!vertices.length) return
                 gl.bindTexture(gl.TEXTURE_2D, texture)
-                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STREAM_DRAW)
+                gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STREAM_DRAW)
                 gl.drawArrays(gl.TRIANGLES, 0, vertices.length / VERTEX_COMPONENTS)
             },
             dispose() { gl.deleteTexture(texture) },
@@ -291,6 +361,7 @@ class WebGLSurface implements Surface {
 
 export class Graphics {
     private readonly surface: Surface
+    private readonly batch: VertexBatch
     private readonly skin: TextureAtlas | null
     private readonly particle: TextureAtlas | null
     private readonly background: TextureLayer | null
@@ -299,6 +370,7 @@ export class Graphics {
 
     constructor(context: GraphicsContext, skin: Atlas | null, particle: Atlas | null, background: BackgroundTexture | null) {
         this.surface = "gl" in context ? new WebGLSurface(context) : new CanvasSurface(context)
+        this.batch = new VertexBatch("gl" in context ? Float32Array : Float64Array)
         this.skin = skin && { data: skin.data, texture: this.surface.texture(skin.image, skin.data.interpolation) }
         this.particle = particle && { data: particle.data, texture: this.surface.texture(particle.image, particle.data.interpolation) }
         this.composedBackground = Boolean(background?.layout)
@@ -326,23 +398,24 @@ export class Graphics {
     }
 
     private paint(frame: WatchFrame, viewport: Viewport, aspect: number) {
+        const vertices = this.batch
         if (this.background) {
-            const vertices: number[] = []
+            vertices.reset()
             const uv = this.composedBackground ? backgroundUv : cover(frame.background, this.backgroundAspect)
             quadVertices(vertices, frame.background, uv, [1, 1, 1, 1], aspect, "projective")
-            this.background.draw(vertices, viewport)
+            this.background.draw(vertices.vertices(), viewport)
         }
         if (this.skin) {
             const { data, texture } = this.skin
-            const vertices: number[] = []
+            vertices.reset()
             for (const draw of frame.draws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.skinTransform, aspect, frame.projective ? "projective" : "bilinear")
-            texture.draw(vertices, viewport)
+            texture.draw(vertices.vertices(), viewport)
         }
         if (this.particle) {
             const { data, texture } = this.particle
-            const vertices: number[] = []
+            vertices.reset()
             for (const draw of frame.particleDraws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.particleTransform, aspect, "affine", draw.color)
-            texture.draw(vertices, viewport)
+            texture.draw(vertices.vertices(), viewport)
         }
     }
     dispose() {

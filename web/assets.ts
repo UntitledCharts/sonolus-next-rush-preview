@@ -60,6 +60,10 @@ function parse<T>(bytes: Uint8Array<ArrayBuffer>): T {
     return JSON.parse(decoder.decode(bytes)) as T
 }
 
+export function decodeWatchFrame(bytes: Uint8Array<ArrayBuffer>): WatchFrame {
+    return parse<WatchFrame>(bytes)
+}
+
 export async function vm(module: WebAssembly.Module, progress: (value: number) => void = () => {}) {
     const instance = await WebAssembly.instantiate(module, { env: { progress } })
     const exports = instance.exports as WasmExports
@@ -84,7 +88,8 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
             call("load", [], [watch, level, config, rom, encoder.encode(JSON.stringify(options)), particle], parse<EngineMetadata>),
         setOptions: (options: Record<string, number>) =>
             call("set_options", [], [encoder.encode(JSON.stringify(options))], parse<EngineMetadata>),
-        frame: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], parse<WatchFrame>),
+        frame: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], decodeWatchFrame),
+        frameBytes: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], bytes => bytes.slice()),
         json: <T>(data: Uint8Array) => call("decode_json", [], [data], parse<T>),
         clip: (archive: Uint8Array, filename: string) => call("zip_file", [], [archive, encoder.encode(filename)], bytes => bytes.slice()),
     }
