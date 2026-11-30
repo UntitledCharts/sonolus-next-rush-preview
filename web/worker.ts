@@ -4,7 +4,7 @@ import type { WorkerRequest, WorkerResponse } from "./engine.js"
 
 interface WorkerScope {
     addEventListener(type: "message", listener: (event: MessageEvent<WorkerRequest>) => void): void
-    postMessage(message: WorkerResponse): void
+    postMessage(message: WorkerResponse, transfer?: Transferable[]): void
 }
 
 const scope = globalThis as unknown as WorkerScope
@@ -13,7 +13,10 @@ let wasm: WebAssembly.Module | null = null
 
 function answer(id: number, run: () => unknown) {
     try {
-        scope.postMessage({ type: "result", id, ok: true, value: run() })
+        const value = run()
+        const message: WorkerResponse = { type: "result", id, ok: true, value }
+        if (value instanceof Uint8Array && value.buffer instanceof ArrayBuffer) scope.postMessage(message, [value.buffer])
+        else scope.postMessage(message)
     } catch (error) {
         scope.postMessage({ type: "result", id, ok: false, error: error instanceof Error ? error.message : String(error) })
     }
@@ -48,6 +51,8 @@ scope.addEventListener("message", event => {
         )
     } else if (request.type === "setOptions") {
         answer(request.id, () => loaded().setOptions(request.options))
+    } else if (request.transferFrame) {
+        answer(request.id, () => loaded().frameBytes(request.time, request.seek))
     } else {
         answer(request.id, () => loaded().frame(request.time, request.seek))
     }

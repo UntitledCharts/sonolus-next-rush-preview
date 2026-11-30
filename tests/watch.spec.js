@@ -635,6 +635,7 @@ test("preserves Watch expression evaluation, nested breaks, and callback failure
             nested: await run(nestedBreak(2), 5),
             escaping: await run(nestedBreak(3), 5),
             depth: await run([{ func: "Block", args: [0] }], 0),
+            limit: await run([{ value: 1 }, { func: "While", args: [0, 0] }], 1),
             spawn: await run([{ value: 1 }, { func: "Spawn", args: [0] }], 1),
         }
     })
@@ -643,6 +644,7 @@ test("preserves Watch expression evaluation, nested breaks, and callback failure
     expect(result.nested).toBeNull()
     expect(result.escaping).toContain("Break escaped the Watch callback")
     expect(result.depth).toContain("Watch call depth limit exceeded")
+    expect(result.limit).toContain("Watch execution limit exceeded")
     expect(result.spawn).toContain("Spawn references unknown archetype 1")
 })
 
@@ -688,4 +690,41 @@ test("preserves spawn callbacks when moving across time ranges in either directi
         return [0, 1, 2, 3, 4, 5, 1].map(time => bridge.frame(time, true).draws.map(draw => draw.z[0]))
     })
     expect(draws).toEqual([[], [10, 11], [11], [12, 20, 21], [21], [22], [10, 11]])
+})
+
+test("clips offscreen draws after transforming quads and resets the vertex batch", async ({ page }) => {
+    await page.goto(base)
+    const results = await page.evaluate(async () => {
+        const { Graphics, graphicsContext } = await import("/graphics.js")
+        const texture = document.createElement("canvas")
+        texture.width = texture.height = 2
+        const ctx = texture.getContext("2d")
+        ctx.fillStyle = "white"
+        ctx.fillRect(0, 0, 2, 2)
+        const skin = { image: texture, data: { width: 2, height: 2, sprites: [{ x: 0, y: 0, w: 2, h: 2 }] } }
+        const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        const translated = identity.slice()
+        translated[3] = -2
+        const draw = x => ({ sprite: 0, quad: [x, -.5, x, .5, x + 1, .5, x + 1, -.5], alpha: 1 })
+        const frame = (draws, skinTransform) => ({ draws, skinTransform, projective: true })
+        return ["auto", "canvas2d"].map(renderer => {
+            const canvas = document.createElement("canvas")
+            canvas.width = canvas.height = 32
+            const context = graphicsContext(canvas, renderer)
+            const graphics = new Graphics(context, skin, null, null)
+            const center = () => {
+                if (!("gl" in context)) return context.getImageData(16, 16, 1, 1).data[0]
+                const bytes = new Uint8Array(4)
+                context.gl.readPixels(16, 16, 1, 1, context.gl.RGBA, context.gl.UNSIGNED_BYTE, bytes)
+                return bytes[0]
+            }
+            graphics.frame(frame([draw(4), draw(1.5)], translated), 32, 32, 1)
+            const visible = center()
+            graphics.frame(frame([draw(4)], translated), 32, 32, 1)
+            const offscreen = center()
+            graphics.dispose()
+            return [visible, offscreen]
+        })
+    })
+    expect(results).toEqual([[255, 0], [255, 0]])
 })
