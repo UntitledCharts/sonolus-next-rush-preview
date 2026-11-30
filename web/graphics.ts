@@ -1,6 +1,6 @@
 import { composeBackground } from "./background.js"
 import type { BackgroundTexture } from "./background.js"
-import { CanvasSurface, VERTEX_COMPONENTS } from "./canvas.js"
+import { CanvasSurface, QUAD_VERTICES, VERTEX_COMPONENTS } from "./canvas.js"
 import type { Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
 import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, TextureImage, WatchDraw, WatchFrame } from "./types.js"
 
@@ -13,6 +13,9 @@ interface TextureAtlas {
 
 const corners = ["x1", "y1", "x2", "y2", "x3", "y3", "x4", "y4"] as const
 const indices = [0, 1, 2, 0, 2, 3]
+const INSTANCE_COMPONENTS = 28
+const PROJECTIVE_COMPONENTS = 20
+const MAX_INDEXED_QUADS = Math.floor(0xffff / QUAD_VERTICES)
 const backgroundUv = [[0, 1], [0, 0], [1, 0], [1, 1]]
 const vertex = `#version 300 es
 in vec4 position;
@@ -37,6 +40,34 @@ void main() {
     bounds = atlasBounds;
     bilinear = useBilinear;
     texCoord = uv;
+    tint = color;
+}`
+const vertexInstanced = `#version 300 es
+in vec4 firstPositions;
+in vec4 lastPositions;
+in vec4 weights;
+in vec4 firstCorners;
+in vec4 lastCorners;
+in vec4 atlasBounds;
+in vec4 color;
+flat out vec4 blTl;
+flat out vec4 trBr;
+flat out vec4 bounds;
+out vec2 screen;
+out vec2 texCoord;
+out vec4 tint;
+void main() {
+    int corner = gl_VertexID;
+    vec2 xy = corner == 0 ? firstPositions.xy
+        : corner == 1 ? firstPositions.zw
+        : corner == 2 ? lastPositions.xy : lastPositions.zw;
+    gl_Position = vec4(xy, 0.0, weights[corner]);
+    screen = xy;
+    blTl = firstCorners;
+    trBr = lastCorners;
+    bounds = atlasBounds;
+    texCoord = vec2(corner < 2 ? atlasBounds.x : atlasBounds.z,
+        corner == 1 || corner == 2 ? atlasBounds.w : atlasBounds.y);
     tint = color;
 }`
 const fragment = `#version 300 es
@@ -77,6 +108,17 @@ void main() {
     pixel = texture(atlas, uv) * tint;
 }`
 
+const fragmentProjective = `#version 300 es
+precision highp float;
+uniform sampler2D atlas;
+in vec2 texCoord;
+in vec4 tint;
+out vec4 pixel;
+void main() { pixel = texture(atlas, texCoord) * tint; }`
+const fragmentBilinear = fragment.replace("flat in float bilinear;\n", "")
+    .replace("bilinear > 0.5 ? mix(bounds.xy, bounds.zw, inverseQuad()) : texCoord",
+        "mix(bounds.xy, bounds.zw, inverseQuad())")
+
 const blend = (a: number, b: number, t: number) => a + (b - a) * t
 function sample(quad: number[], u: number, v: number) {
     return [0, 1].map(i => blend(blend(quad[i], quad[2 + i], v), blend(quad[6 + i], quad[4 + i], v), u))
@@ -114,13 +156,16 @@ function projectiveWeights([ax, ay, bx, by, cx, cy, dx, dy]: number[]) {
 class VertexBatch {
     private data: VertexArray
     private length = 0
+    private stride: number
 
-    constructor(private readonly ArrayType: Float32ArrayConstructor | Float64ArrayConstructor) {
-        this.data = new ArrayType(VERTEX_COMPONENTS * indices.length)
+    constructor(private readonly ArrayType: Float32ArrayConstructor | Float64ArrayConstructor, private readonly instanced: boolean) {
+        this.stride = instanced ? INSTANCE_COMPONENTS : VERTEX_COMPONENTS * QUAD_VERTICES
+        this.data = new ArrayType(this.stride)
     }
 
-    reset() {
+    reset(bilinear = false) {
         this.length = 0
+        if (this.instanced) this.stride = bilinear ? INSTANCE_COMPONENTS : PROJECTIVE_COMPONENTS
     }
 
     vertices() {
@@ -128,7 +173,7 @@ class VertexBatch {
     }
 
     quad(screen: number[], uv: number[][], color: number[], weights: number[], bilinear: boolean) {
-        const end = this.length + indices.length * VERTEX_COMPONENTS
+        const end = this.length + this.stride
         if (end > this.data.length) {
             const next = new this.ArrayType(Math.max(end, this.data.length * 2))
             next.set(this.data.subarray(0, this.length))
@@ -140,7 +185,27 @@ class VertexBatch {
         const [[left, bottom], , [right, top]] = uv
         const [r, g, b, a] = color
         let offset = this.length
-        for (const i of indices) {
+        if (this.instanced) {
+            for (let i = 0; i < QUAD_VERTICES; i++) {
+                const w = weights[i]
+                data[offset + 2 * i] = screen[2 * i] * w
+                data[offset + 2 * i + 1] = screen[2 * i + 1] * w
+                data[offset + 8 + i] = w
+            }
+            let attributes = offset + 12
+            if (bilinear) {
+                data.set(screen, attributes)
+                attributes += 8
+            }
+            data[attributes] = left
+            data[attributes + 1] = bottom
+            data[attributes + 2] = right
+            data[attributes + 3] = top
+            data.set(color, attributes + 4)
+            this.length = end
+            return
+        }
+        for (let i = 0; i < QUAD_VERTICES; i++) {
             const w = weights[i]
             data[offset] = screen[i * 2] * w
             data[offset + 1] = screen[i * 2 + 1] * w
@@ -241,10 +306,9 @@ function drawSprite(
     }
 }
 
-interface WebGLContext {
-    gl: WebGLRenderingContext | WebGL2RenderingContext
-    modern: boolean
-}
+type WebGLContext =
+    | { gl: WebGL2RenderingContext; modern: true }
+    | { gl: WebGLRenderingContext; modern: false }
 
 type GraphicsContext = WebGLContext | CanvasRenderingContext2D
 
@@ -286,44 +350,105 @@ function shader(gl: WebGLContext["gl"], type: number, source: string) {
     return shader
 }
 
+type VertexAttribute = readonly [name: string, length: number, offset: number]
+
+const legacyAttributes: VertexAttribute[] = [
+    ["position", 4, 0], ["uv", 2, 4], ["color", 4, 6], ["firstCorners", 4, 10],
+    ["lastCorners", 4, 14], ["atlasBounds", 4, 18], ["useBilinear", 1, 22],
+]
+const instancePosition: VertexAttribute[] = [
+    ["firstPositions", 4, 0], ["lastPositions", 4, 4], ["weights", 4, 8],
+]
+const bilinearAttributes: VertexAttribute[] = [
+    ...instancePosition, ["firstCorners", 4, 12], ["lastCorners", 4, 16],
+    ["atlasBounds", 4, 20], ["color", 4, 24],
+]
+const projectiveAttributes: VertexAttribute[] = [
+    ...instancePosition, ["atlasBounds", 4, 12], ["color", 4, 16],
+]
+
+function shaderProgram(gl: WebGLContext["gl"], vertexSource: string, fragmentSource: string) {
+    const program = gl.createProgram()
+    if (!program) throw new Error("Could not create WebGL program")
+    const shaders = [shader(gl, gl.VERTEX_SHADER, vertexSource), shader(gl, gl.FRAGMENT_SHADER, fragmentSource)]
+    for (const shader of shaders) gl.attachShader(program, shader)
+    gl.linkProgram(program)
+    for (const shader of shaders) gl.deleteShader(shader)
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        const message = gl.getProgramInfoLog(program)
+        gl.deleteProgram(program)
+        throw new Error(message ?? "Could not link WebGL program")
+    }
+    return program
+}
+
+interface Pipeline {
+    program: WebGLProgram
+    array: WebGLVertexArrayObject | null
+}
+
 class WebGLSurface implements Surface {
     private readonly gl: WebGLContext["gl"]
     readonly maxSize: number
-    private readonly program: WebGLProgram
+    private readonly pipeline: Pipeline
+    private readonly projective: Pipeline | null
     private readonly buffer: WebGLBuffer
+    private readonly indexBuffer: WebGLBuffer
+    private readonly instanced: WebGL2RenderingContext | null
+    private activePipeline: Pipeline | null = null
+    private indexCapacity = 0
 
     constructor({ gl, modern }: WebGLContext) {
         this.gl = gl
+        this.instanced = modern ? gl : null
         this.maxSize = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)
-        const program = gl.createProgram()
-        if (!program) throw new Error("Could not create WebGL program")
-        this.program = program
-        const precise = modern || Boolean(gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision)
-        const shaders = [
-            shader(gl, gl.VERTEX_SHADER, modern ? vertex : precise ? vertex1 : vertex1LowPrecision),
-            shader(gl, gl.FRAGMENT_SHADER, modern ? fragment : precise ? fragment1 : fragment1LowPrecision),
-        ]
-        for (const shader of shaders) gl.attachShader(this.program, shader)
-        gl.linkProgram(this.program)
-        for (const shader of shaders) gl.deleteShader(shader)
-        if (!gl.getProgramParameter(this.program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(this.program) ?? "Could not link WebGL program")
-        gl.useProgram(this.program)
         const buffer = gl.createBuffer()
-        if (!buffer) throw new Error("Could not create WebGL vertex buffer")
+        const indexBuffer = gl.createBuffer()
+        if (!buffer || !indexBuffer) {
+            gl.deleteBuffer(buffer)
+            gl.deleteBuffer(indexBuffer)
+            throw new Error("Could not create WebGL buffers")
+        }
         this.buffer = buffer
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer)
-        const attributes = [
-            ["position", 4, 0], ["uv", 2, 4], ["color", 4, 6], ["firstCorners", 4, 10],
-            ["lastCorners", 4, 14], ["atlasBounds", 4, 18], ["useBilinear", 1, 22],
-        ] as const
-        for (const [name, length, offset] of attributes) {
-            const location = gl.getAttribLocation(this.program, name)
-            if (location < 0) continue
-            gl.vertexAttribPointer(location, length, gl.FLOAT, false, VERTEX_COMPONENTS * 4, offset * 4)
-            gl.enableVertexAttribArray(location)
+        this.indexBuffer = indexBuffer
+        if (modern) {
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer)
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW)
+            this.pipeline = this.makePipeline(vertexInstanced, fragmentBilinear, bilinearAttributes, INSTANCE_COMPONENTS)
+            this.projective = this.makePipeline(vertexInstanced, fragmentProjective, projectiveAttributes, PROJECTIVE_COMPONENTS)
+        } else {
+            const precise = Boolean(gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision)
+            this.pipeline = this.makePipeline(
+                precise ? vertex1 : vertex1LowPrecision,
+                precise ? fragment1 : fragment1LowPrecision,
+                legacyAttributes,
+                VERTEX_COMPONENTS,
+            )
+            this.projective = null
         }
         gl.enable(gl.BLEND)
         gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    }
+
+    private makePipeline(vertexSource: string, fragmentSource: string, attributes: VertexAttribute[], stride: number): Pipeline {
+        const gl = this.gl
+        const program = shaderProgram(gl, vertexSource, fragmentSource)
+        const array = this.instanced?.createVertexArray() ?? null
+        if (this.instanced && !array) {
+            gl.deleteProgram(program)
+            throw new Error("Could not create WebGL vertex array")
+        }
+        this.instanced?.bindVertexArray(array)
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer)
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer)
+        for (const [name, length, offset] of attributes) {
+            const location = gl.getAttribLocation(program, name)
+            if (location < 0) continue
+            gl.vertexAttribPointer(location, length, gl.FLOAT, false, stride * 4, offset * 4)
+            gl.enableVertexAttribArray(location)
+            this.instanced?.vertexAttribDivisor(location, 1)
+        }
+        return { program, array }
     }
 
     texture(image: TextureImage, smooth?: boolean): TextureLayer {
@@ -335,13 +460,45 @@ class WebGLSurface implements Surface {
         for (const direction of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, direction, gl.CLAMP_TO_EDGE)
         for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, filter, smooth ? gl.LINEAR : gl.NEAREST)
         return {
-            draw(vertices) {
-                if (!vertices.length) return
-                gl.bindTexture(gl.TEXTURE_2D, texture)
-                gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STREAM_DRAW)
-                gl.drawArrays(gl.TRIANGLES, 0, vertices.length / VERTEX_COMPONENTS)
-            },
+            draw: (vertices, _, bilinear) => this.draw(texture, vertices, bilinear),
             dispose() { gl.deleteTexture(texture) },
+        }
+    }
+
+    private draw(texture: WebGLTexture, vertices: VertexArray, bilinear = false) {
+        if (!vertices.length) return
+        const gl = this.gl
+        const pipeline = bilinear ? this.pipeline : this.projective ?? this.pipeline
+        if (pipeline !== this.activePipeline) {
+            gl.useProgram(pipeline.program)
+            this.instanced?.bindVertexArray(pipeline.array)
+            this.activePipeline = pipeline
+        }
+        gl.bindTexture(gl.TEXTURE_2D, texture)
+        if (this.instanced) {
+            gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STREAM_DRAW)
+            this.instanced.drawElementsInstanced(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0,
+                vertices.length / (bilinear ? INSTANCE_COMPONENTS : PROJECTIVE_COMPONENTS))
+            return
+        }
+
+        const quadStride = QUAD_VERTICES * VERTEX_COMPONENTS
+        const total = vertices.length / quadStride
+        const needed = Math.min(total, MAX_INDEXED_QUADS)
+        if (needed > this.indexCapacity) {
+            this.indexCapacity = Math.min(MAX_INDEXED_QUADS, Math.max(needed, this.indexCapacity * 2))
+            const elements = new Uint16Array(this.indexCapacity * indices.length)
+            for (let i = 0; i < this.indexCapacity; i++) {
+                for (let j = 0; j < indices.length; j++) {
+                    elements[i * indices.length + j] = i * QUAD_VERTICES + indices[j]
+                }
+            }
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.STATIC_DRAW)
+        }
+        for (let start = 0; start < total; start += MAX_INDEXED_QUADS) {
+            const count = Math.min(total - start, MAX_INDEXED_QUADS)
+            gl.bufferData(gl.ARRAY_BUFFER, vertices.subarray(start * quadStride, (start + count) * quadStride), gl.STREAM_DRAW)
+            gl.drawElements(gl.TRIANGLES, count * indices.length, gl.UNSIGNED_SHORT, 0)
         }
     }
 
@@ -355,7 +512,12 @@ class WebGLSurface implements Surface {
 
     dispose() {
         this.gl.deleteBuffer(this.buffer)
-        this.gl.deleteProgram(this.program)
+        this.gl.deleteBuffer(this.indexBuffer)
+        for (const pipeline of [this.pipeline, this.projective]) {
+            if (!pipeline) continue
+            this.instanced?.deleteVertexArray(pipeline.array)
+            this.gl.deleteProgram(pipeline.program)
+        }
     }
 }
 
@@ -370,7 +532,7 @@ export class Graphics {
 
     constructor(context: GraphicsContext, skin: Atlas | null, particle: Atlas | null, background: BackgroundTexture | null) {
         this.surface = "gl" in context ? new WebGLSurface(context) : new CanvasSurface(context)
-        this.batch = new VertexBatch("gl" in context ? Float32Array : Float64Array)
+        this.batch = new VertexBatch("gl" in context ? Float32Array : Float64Array, "gl" in context && context.modern)
         this.skin = skin && { data: skin.data, texture: this.surface.texture(skin.image, skin.data.interpolation) }
         this.particle = particle && { data: particle.data, texture: this.surface.texture(particle.image, particle.data.interpolation) }
         this.composedBackground = Boolean(background?.layout)
@@ -407,9 +569,10 @@ export class Graphics {
         }
         if (this.skin) {
             const { data, texture } = this.skin
-            vertices.reset()
-            for (const draw of frame.draws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.skinTransform, aspect, frame.projective ? "projective" : "bilinear")
-            texture.draw(vertices.vertices(), viewport)
+            const bilinear = !frame.projective
+            vertices.reset(bilinear)
+            for (const draw of frame.draws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.skinTransform, aspect, bilinear ? "bilinear" : "projective")
+            texture.draw(vertices.vertices(), viewport, bilinear)
         }
         if (this.particle) {
             const { data, texture } = this.particle

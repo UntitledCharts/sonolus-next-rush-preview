@@ -10,7 +10,7 @@ export interface Viewport {
 export type VertexArray = Float32Array<ArrayBuffer> | Float64Array<ArrayBuffer>
 
 export interface TextureLayer {
-    draw(vertices: VertexArray, viewport: Viewport): void
+    draw(vertices: VertexArray, viewport: Viewport, bilinear?: boolean): void
     dispose(): void
 }
 
@@ -23,7 +23,7 @@ export interface Surface {
 }
 
 export const VERTEX_COMPONENTS = 23
-const quadCorners = [0, 1, 2, 5]
+export const QUAD_VERTICES = 4
 const tintLimit = 48
 
 interface Vertex {
@@ -179,10 +179,10 @@ export class CanvasSurface implements Surface {
         return {
             draw(vertices, viewport) {
                 ctx.imageSmoothingEnabled = smooth
-                for (let start = 0; start < vertices.length; start += 6 * VERTEX_COMPONENTS) {
+                for (let start = 0; start < vertices.length; start += QUAD_VERTICES * VERTEX_COMPONENTS) {
                     const alpha = vertices[start + 9]
                     if (!(alpha > 0)) continue
-                    const quad = quadCorners.map(corner => {
+                    const quad = Array.from({ length: QUAD_VERTICES }, (_, corner) => {
                         const i = start + corner * VERTEX_COMPONENTS
                         return { x: vertices[i], y: vertices[i + 1], w: vertices[i + 3], u: vertices[i + 4], v: vertices[i + 5] }
                     })

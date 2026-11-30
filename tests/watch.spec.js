@@ -761,7 +761,7 @@ test("renders Studio background data and configuration on WebGL and Canvas 2D", 
     }
 })
 
-test("clips offscreen draws after transforming quads and resets the vertex batch", async ({ page }) => {
+test("clips offscreen draws and preserves WebGL 1 batches at the index limit", async ({ page }) => {
     await page.goto(base)
     const results = await page.evaluate(async () => {
         const { Graphics, graphicsContext } = await import("/graphics.js")
@@ -775,11 +775,13 @@ test("clips offscreen draws after transforming quads and resets the vertex batch
         const translated = identity.slice()
         translated[3] = -2
         const draw = x => ({ sprite: 0, quad: [x, -.5, x, .5, x + 1, .5, x + 1, -.5], alpha: 1 })
-        const frame = (draws, skinTransform) => ({ draws, skinTransform, projective: true })
-        return ["auto", "canvas2d"].map(renderer => {
+        const frame = (draws, skinTransform, projective = true) => ({ draws, skinTransform, projective })
+        return ["auto", "webgl1", "canvas2d"].map(renderer => {
             const canvas = document.createElement("canvas")
             canvas.width = canvas.height = 32
-            const context = graphicsContext(canvas, renderer)
+            const context = renderer === "webgl1"
+                ? { gl: canvas.getContext("webgl", { alpha: false }), modern: false }
+                : graphicsContext(canvas, renderer)
             const graphics = new Graphics(context, skin, null, null)
             const center = () => {
                 if (!("gl" in context)) return context.getImageData(16, 16, 1, 1).data[0]
@@ -791,9 +793,31 @@ test("clips offscreen draws after transforming quads and resets the vertex batch
             const visible = center()
             graphics.frame(frame([draw(4)], translated), 32, 32, 1)
             const offscreen = center()
+            const warped = { ...draw(0), quad: [-.8, -.6, -.6, .6, .4, .8, .85, -.1] }
+            graphics.frame(frame([warped], identity, false), 32, 32, 1)
+            const bilinear = center()
+            const batches = []
+            let final = null
+            if (renderer === "webgl1") {
+                const gl = context.gl
+                const drawElements = gl.drawElements.bind(gl)
+                gl.drawElements = (mode, count, type, offset) => {
+                    batches.push(count)
+                    drawElements(mode, count, type, offset)
+                }
+                const empty = { ...draw(0), quad: Array(8).fill(0) }
+                const draws = Array(16383).fill(empty)
+                draws.push(draw(-.5))
+                graphics.frame(frame(draws, identity), 32, 32, 1)
+                final = center()
+            }
             graphics.dispose()
-            return [visible, offscreen]
+            return { visible, offscreen, bilinear, batches, final }
         })
     })
-    expect(results).toEqual([[255, 0], [255, 0]])
+    expect(results).toEqual([
+        { visible: 255, offscreen: 0, bilinear: 255, batches: [], final: null },
+        { visible: 255, offscreen: 0, bilinear: 255, batches: [98298, 6], final: 255 },
+        { visible: 255, offscreen: 0, bilinear: 255, batches: [], final: null },
+    ])
 })
