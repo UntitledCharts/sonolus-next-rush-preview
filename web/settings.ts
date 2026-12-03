@@ -1,6 +1,7 @@
 import type { WatchPreview } from "./index.js"
-import type { EngineOption } from "./types.js"
+import type { EngineOption, TapIndicators } from "./types.js"
 import type { Translate } from "./localization.js"
+import { tapIndicatorChoices } from "./touches.js"
 
 function field(option: EngineOption, available = true) {
     const row = document.createElement("label")
@@ -49,6 +50,110 @@ function field(option: EngineOption, available = true) {
     input.addEventListener("input", readout)
     row.append(value)
     return { row, value: () => input.valueAsNumber, update: (value: number) => { input.value = String(value); readout() }, localize: setText }
+}
+
+interface TapInput {
+    row: HTMLLabelElement
+    input: HTMLInputElement | HTMLSelectElement
+    render(settings: TapIndicators, translate: Translate): void
+}
+
+function tapInput(label: string, input: HTMLInputElement | HTMLSelectElement, part: string,
+    show: (settings: TapIndicators, translate: Translate) => string | void): TapInput {
+    const row = document.createElement("label")
+    row.setAttribute("part", "settings-row")
+    const name = document.createElement("span")
+    name.setAttribute("part", "settings-label")
+    input.setAttribute("part", `settings-input ${part}`)
+    const value = document.createElement("span")
+    value.setAttribute("aria-hidden", "true")
+    value.setAttribute("part", "settings-value")
+    row.append(name, input)
+    return {
+        row,
+        input,
+        render(settings, translate) {
+            name.textContent = translate(label)
+            const text = show(settings, translate)
+            if (typeof text !== "string") return
+            value.textContent = text
+            if (!value.isConnected) row.append(value)
+        },
+    }
+}
+
+function tapIndicatorGroup(player: WatchPreview, report: (error: unknown) => void) {
+    const group = document.createElement("fieldset")
+    group.setAttribute("part", "settings-group tap-indicators")
+    const heading = document.createElement("legend")
+    heading.setAttribute("part", "settings-heading")
+    group.append(heading)
+    let translate: Translate = text => text
+    const apply = (changes: Partial<TapIndicators>) => { void player.setTapIndicators(changes).catch(report) }
+    const toggle = () => {
+        const input = document.createElement("input")
+        input.type = "checkbox"
+        input.addEventListener("change", () => apply({ enabled: input.checked }))
+        return tapInput("tapShow", input, "settings-checkbox", settings => { input.checked = settings.enabled })
+    }
+    const select = (key: keyof typeof tapIndicatorChoices, label: string) => {
+        const input = document.createElement("select")
+        input.append(...tapIndicatorChoices[key].map(value => new Option("", value)))
+        input.addEventListener("change", () => apply({ [key]: input.value }))
+        return tapInput(label, input, "settings-select", (settings, translate) => {
+            for (let i = 0; i < input.options.length; i++) input.options[i].text = translate(`${key}:${input.options[i].value}`)
+            input.value = settings[key]
+        })
+    }
+    const slider = (key: "size" | "opacity" | "trail", label: string, [min, max, step]: number[],
+        readout: (value: number, translate: Translate) => string) => {
+        const input = document.createElement("input")
+        input.type = "range"
+        input.min = String(min)
+        input.max = String(max)
+        input.step = String(step)
+        input.addEventListener("input", () => apply({ [key]: input.valueAsNumber }))
+        return tapInput(label, input, "settings-slider", (settings, translate) => {
+            input.value = String(settings[key])
+            return readout(settings[key], translate)
+        })
+    }
+    const color = (key: "color" | "outline", label: string) => {
+        const input = document.createElement("input")
+        input.type = "color"
+        input.addEventListener("input", () => apply({ [key]: input.value }))
+        return tapInput(label, input, "settings-color", settings => { input.value = settings[key] })
+    }
+    const enabled = toggle()
+    const inputs = [
+        enabled,
+        select("skin", "tapStyle"),
+        slider("size", "tapSize", [0.5, 2, 0.05], value => `${value.toFixed(2)}×`),
+        slider("opacity", "tapOpacity", [0.1, 1, 0.05], value => `${Math.round(value * 100)}%`),
+        color("color", "tapColor"),
+        color("outline", "tapOutline"),
+        select("motion", "tapMotion"),
+        slider("trail", "tapTrail", [0, 0.6, 0.01], (value, translate) => value ? `${value.toFixed(2)} s` : translate("tapLastStep")),
+        select("trailStyle", "tapTrailStyle"),
+        select("release", "tapRelease"),
+    ]
+    group.append(...inputs.map(input => input.row))
+    const render = () => {
+        const settings = player.tapIndicators
+        heading.textContent = translate("tapIndicators")
+        for (const item of inputs) {
+            item.render(settings, translate)
+            if (item !== enabled) item.input.disabled = !settings.enabled
+        }
+    }
+    player.addEventListener("tapindicatorschange", render)
+    return {
+        element: group,
+        localize(next: Translate) {
+            translate = next
+            render()
+        },
+    }
 }
 
 export function createSettings(player: WatchPreview, translate: Translate) {
@@ -109,7 +214,12 @@ export function createSettings(player: WatchPreview, translate: Translate) {
     const apply = document.createElement("button")
     apply.type = "submit"
     apply.setAttribute("part", "settings-apply")
+    const taps = player.hasTouches ? tapIndicatorGroup(player, reason => {
+        error.textContent = reason instanceof Error ? reason.message : String(reason)
+    }) : null
+    if (taps) mixer.after(taps.element)
     if (fields.length) form.append(error, apply)
+    else if (taps) form.append(error)
 
     const initial = new Map<string, number>()
     const refresh = () => {
@@ -148,6 +258,7 @@ export function createSettings(player: WatchPreview, translate: Translate) {
         apply.textContent = translate(apply.disabled ? "applying" : "apply")
         mixerHeading.textContent = translate("mixer")
         for (const input of volumes) input.localize(translate)
+        taps?.localize(translate)
         for (const [key, legend] of legends) legend.textContent = translate(categories.get(key) ?? key, key)
         for (const input of fields) input.localize(translate)
     }

@@ -7,9 +7,11 @@ import { Graphics, graphicsContext } from "./graphics.js"
 import { languageOf, observeLanguage, translator } from "./localization.js"
 import type { Translate } from "./localization.js"
 import { createSettings } from "./settings.js"
-import type { BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ReplaySource, ResourceSource, WatchFrame } from "./types.js"
+import { defaultTapIndicators, resolveTapIndicators } from "./touches.js"
+import type { BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ReplaySource, ResourceSource, TapIndicators, WatchFrame } from "./types.js"
 
-export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ReplaySource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
+export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
+export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
 
 const startTime = -2
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
@@ -45,14 +47,16 @@ function volume(value: number): number {
 }
 
 export class WatchPreview extends EventTarget {
-    static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1 }: CreateOptions = {}) {
+    static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators }: CreateOptions = {}) {
         const bgmGain = volume(bgmVolume)
         const sfxGain = volume(sfxVolume)
+        const indicators = resolveTapIndicators(defaultTapIndicators, tapIndicators)
         const context = graphicsContext(canvas, renderer)
         const instance = previewWorker(worker)
         const engine = instance ? workerEngine(instance) : inlineEngine()
         const fixed = source.runtime?.duration
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
+        player.indicators = indicators
         const background = backgroundResources(source.background)
         const images = [image(source.skin?.texture), image(source.particle?.texture), image(background?.image)] as const
         let loading = true
@@ -104,6 +108,8 @@ export class WatchPreview extends EventTarget {
                 option.name, loaded.metadata.replayOptions?.[i] ?? source.runtime?.options?.[option.name] ?? option.def,
             ]))
             player.configure(loaded.metadata)
+            player.touchesRecorded = loaded.metadata.touches === true
+            if (player.touchesRecorded) await engine.setTouches(indicators)
             await player.draw(true)
             loading = false
             onProgress?.(1)
@@ -146,6 +152,8 @@ export class WatchPreview extends EventTarget {
     private seekWaiters: Array<() => void> = []
     private screenLock?: Promise<WakeLockSentinel | null>
     private lastFrame: WatchFrame | null = null
+    private indicators: TapIndicators = { ...defaultTapIndicators }
+    private touchesRecorded = false
 
     private constructor(
         readonly canvas: HTMLCanvasElement,
@@ -193,6 +201,28 @@ export class WatchPreview extends EventTarget {
     }
     getOptions(): Record<string, number> {
         return { ...this.optionValues }
+    }
+    get hasTouches() {
+        return this.touchesRecorded
+    }
+    get tapIndicators(): TapIndicators {
+        return { ...this.indicators }
+    }
+    async setTapIndicators(changes: Partial<TapIndicators>): Promise<void> {
+        const next = resolveTapIndicators(this.indicators, changes)
+        const current = this.indicators
+        if ((Object.keys(next) as (keyof TapIndicators)[]).every(key => next[key] === current[key])) return
+        this.indicators = next
+        this.dispatchEvent(new Event("tapindicatorschange"))
+        if (!this.engine || !this.touchesRecorded) return
+        const touches = await this.engine.setTouches(next)
+        if (this.disposed || this.indicators !== next || !this.graphics || !this.lastFrame) return
+        this.lastFrame = { ...this.lastFrame, touches }
+        try {
+            this.graphics.frame(this.lastFrame, this.canvas.width, this.canvas.height, this.aspect, next)
+        } catch (error) {
+            reportError(this, error)
+        }
     }
     isOptionAvailable(name: string): boolean {
         if (this.engineOptionReads.has(name)) return true
@@ -267,7 +297,7 @@ export class WatchPreview extends EventTarget {
     private resize() {
         if (!this.measure() || !this.graphics || !this.lastFrame) return
         try {
-            this.graphics.frame(this.lastFrame, this.canvas.width, this.canvas.height, this.aspect)
+            this.graphics.frame(this.lastFrame, this.canvas.width, this.canvas.height, this.aspect, this.indicators)
         } catch (error) {
             reportError(this, error)
         }
@@ -292,7 +322,7 @@ export class WatchPreview extends EventTarget {
                     const frame = await this.engine.frame(this.position, seeking)
                     if (this.disposed || !this.graphics) return
                     this.lastFrame = frame
-                    this.graphics.frame(frame, this.canvas.width, this.canvas.height, this.aspect)
+                    this.graphics.frame(frame, this.canvas.width, this.canvas.height, this.aspect, this.indicators)
                     this.audio?.update(frame.audio)
                     this.dispatchEvent(new CustomEvent("frame", { detail: frame }))
                     if (seeking) this.dispatchEvent(new Event("seeked"))

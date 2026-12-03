@@ -3,6 +3,7 @@ use crate::{
     particle::{ParticleDraw, ParticleSystem},
     replay::{Replay, ReplayArchive, ReplayConfiguration, ReplaySource},
     timing::Timing,
+    touch::{TouchDraw, TouchSettings},
     vm::Program,
 };
 use serde::Serialize;
@@ -17,6 +18,8 @@ const MAX_ENTITY_MEMORY: usize = 128_000_000;
 const MAX_JSON: usize = 160 * 1024 * 1024;
 const BASE_INSTRUCTIONS: usize = 25_000_000;
 const INSTRUCTIONS_PER_ENTITY: usize = 5_000;
+const ASPECT_LOCK: &str = "#STAGE_ASPECTRATIO_LOCK";
+const STAGE_TRANSFORM: &str = "StageTransformChange";
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -90,6 +93,7 @@ pub struct Frame<'a> {
     pub particle_transform: &'a [f32],
     pub background: &'a [f32],
     pub projective: bool,
+    pub touches: &'a [TouchDraw],
 }
 
 struct Entity {
@@ -494,6 +498,9 @@ pub struct Runtime {
     spawn_ranges: Vec<SpawnRange>,
     active_entities: Vec<usize>,
     particle_system: Option<ParticleSystem>,
+    touch_settings: TouchSettings,
+    touch_scale: [f32; 2],
+    touch_draws: Vec<TouchDraw>,
 }
 
 #[derive(Serialize)]
@@ -506,6 +513,7 @@ pub struct Metadata<'a> {
     pub audio: &'a [Audio],
     pub haptic_times: &'a [f32],
     pub option_usage: &'a [bool],
+    pub touches: bool,
 }
 
 fn resource_ids(resources: &[Resource], provided: &[String]) -> IdMap<usize> {
@@ -692,6 +700,9 @@ impl Runtime {
             spawn_ranges: Vec::new(),
             active_entities: Vec::new(),
             particle_system: None,
+            touch_settings: TouchSettings::default(),
+            touch_scale: [1.0, 1.0],
+            touch_draws: Vec::new(),
         };
         runtime.prepare(runtime.options.aspect.unwrap_or(16.0 / 9.0), &ids)?;
         Ok(runtime)
@@ -748,6 +759,24 @@ impl Runtime {
             .iter()
             .map(|o| *self.options.options.get(&o.name).unwrap_or(&o.def))
             .collect();
+        if let Some(touches) = state
+            .replay
+            .as_ref()
+            .and_then(|replay| replay.touches.as_ref())
+        {
+            let locked = self
+                .configuration
+                .options
+                .iter()
+                .zip(&state.level_options)
+                .any(|(option, &value)| option.name == ASPECT_LOCK && value != 0.0)
+                || self
+                    .level
+                    .entities
+                    .iter()
+                    .any(|entity| entity.archetype == STAGE_TRANSFORM);
+            self.touch_scale = touches.scale(aspect, locked);
+        }
         for (i, ui) in self.configuration.ui.entries().into_iter().enumerate() {
             if let Some(ui) = ui {
                 let config = state.globals.get_mut(&1006).unwrap();
@@ -991,7 +1020,41 @@ impl Runtime {
             audio: &self.prep_audio,
             haptic_times: &self.haptic_times,
             option_usage: &self.option_usage,
+            touches: self.has_touches(),
         }
+    }
+
+    fn has_touches(&self) -> bool {
+        self.state
+            .replay
+            .as_ref()
+            .is_some_and(|replay| replay.touches.is_some())
+    }
+
+    fn draw_touches(&mut self, time: Option<f32>) {
+        self.touch_draws.clear();
+        let touches = self
+            .state
+            .replay
+            .as_ref()
+            .and_then(|replay| replay.touches.as_ref());
+        if let (Some(touches), Some(time)) = (touches, time)
+            && self.touch_settings.enabled
+        {
+            touches.draw(
+                time,
+                &self.touch_settings,
+                self.touch_scale,
+                &mut self.touch_draws,
+            );
+        }
+    }
+
+    // redraws the touches of the last frame so a paused player can show the change
+    pub fn set_touches(&mut self, settings: TouchSettings) -> &[TouchDraw] {
+        self.touch_settings = settings;
+        self.draw_touches(self.last_time);
+        &self.touch_draws
     }
 
     pub fn frame(&mut self, time: f32, seek: bool) -> Result<Frame<'_>> {
@@ -1060,6 +1123,7 @@ impl Runtime {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.entity.cmp(&b.entity))
         });
+        self.draw_touches(Some(time));
         let particle_draws = self.particle_system.as_mut().map_or(&[][..], |system| {
             system.frame(time, skip, &self.state.particles)
         });
@@ -1072,6 +1136,7 @@ impl Runtime {
             particle_transform: self.state.block(1003),
             background: self.state.block(1004),
             projective: self.projective,
+            touches: &self.touch_draws,
         })
     }
 }

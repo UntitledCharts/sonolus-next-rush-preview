@@ -51,6 +51,8 @@ scope.addEventListener("message", event => {
         )
     } else if (request.type === "setOptions") {
         answer(request.id, () => loaded().setOptions(request.options))
+    } else if (request.type === "setTouches") {
+        answer(request.id, () => loaded().setTouches(request.settings))
     } else if (request.transferFrame) {
         answer(request.id, () => loaded().frameBytes(request.time, request.seek))
     } else {

@@ -790,6 +790,152 @@ test("replays recorded inputs, custom data and streams from JSON or a collection
     expect(result.mismatch).toContain("belongs to a different level")
 })
 
+test("draws recorded replay touches as tap indicators with their settings", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview, mountWatchPreview, defaultTapIndicators } = await import("/index.js")
+        const json = data => new Blob([JSON.stringify(data)])
+        const watch = json({
+            nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [],
+            skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+        })
+        const lock = def => json({ options: [{ name: "#STAGE_ASPECTRATIO_LOCK", type: "toggle", def }] })
+        function source({ playArea = { width: 1600, height: 900 }, locked = 1, entities = [] } = {}) {
+            return {
+                watch, configuration: lock(locked), level: json({ entities }),
+                replay: json({
+                    duration: 4, inputOffset: 0, entities: entities.map(() => ({ data: [] })),
+                    inputs: { entityIndex: [], judgment: [], accuracy: [] }, playArea,
+                    touches: { l: [3, 1], t: [1000, 500, 500, 1200], x: [0, 450, 0, 0], y: [0, 0, 0, 0] },
+                }),
+            }
+        }
+        async function open(options = {}, from = source()) {
+            const canvas = document.createElement("canvas")
+            canvas.style.cssText = "display:block;width:320px;height:180px"
+            document.body.append(canvas)
+            const player = await WatchPreview.create(canvas, from, options)
+            let frame
+            player.addEventListener("frame", ({ detail }) => { frame = detail })
+            const context = canvas.getContext(options.renderer === "canvas2d" ? "2d" : "webgl2")
+            return {
+                player,
+                async at(time) {
+                    await player.seek(time)
+                    return frame.touches
+                },
+                pixel(x, y) {
+                    const px = Math.round((x / (16 / 9) + 1) / 2 * canvas.width), py = Math.round((1 - y) / 2 * canvas.height)
+                    if (!context.readPixels) return [...context.getImageData(px, py, 1, 1).data].slice(0, 3)
+                    const out = new Uint8Array(4)
+                    context.readPixels(px, canvas.height - 1 - py, 1, 1, context.RGBA, context.UNSIGNED_BYTE, out)
+                    return [...out].slice(0, 3)
+                },
+                dispose() {
+                    player.dispose()
+                    canvas.remove()
+                },
+            }
+        }
+        const ring = 29.7 * 0.225 / 90
+        const webgl = await open()
+        const { player } = webgl
+        let changes = 0
+        player.addEventListener("tapindicatorschange", () => changes++)
+        const sonolus = {
+            hasTouches: player.hasTouches,
+            settings: player.tapIndicators,
+            before: await webgl.at(0.9),
+            held: await webgl.at(1.2),
+            ring: webgl.pixel(1, ring),
+            empty: webgl.pixel(-1, 0.5),
+        }
+        await player.setTapIndicators({ motion: "smooth" })
+        const smooth = await webgl.at(1.25)
+        await player.setTapIndicators({ enabled: false })
+        const disabled = { touches: await webgl.at(1.2), ring: webgl.pixel(1, ring) }
+        await player.setTapIndicators({ enabled: true, skin: "solid", color: "#FF0000", opacity: 1, motion: "recorded" })
+        const solid = { settings: player.tapIndicators, center: webgl.pixel(1, 0) }
+        await player.setTapIndicators({ trail: 0.3, release: "fade" })
+        const fade = await webgl.at(2.1)
+        await player.setTapIndicators({ release: "shrink" })
+        const shrink = (await webgl.at(2.1))[0].scale
+        await player.setTapIndicators({ release: "expand" })
+        const expand = (await webgl.at(2.1))[0].scale
+        const gone = await webgl.at(2.25)
+        const invalid = await player.setTapIndicators({ skin: "target" }).catch(error => error.message)
+        await player.setTapIndicators({ ...defaultTapIndicators })
+        webgl.dispose()
+
+        const x = async from => {
+            const preview = await open({}, source(from))
+            const [touch] = await preview.at(1.2)
+            preview.dispose()
+            return touch.x
+        }
+        const mapping = {
+            wide: await x({ playArea: { width: 1800, height: 900 } }),
+            stretched: await x({ playArea: { width: 1800, height: 900 }, locked: 0 }),
+            tablet: await x({ playArea: { width: 1200, height: 900 } }),
+            transformed: await x({ playArea: { width: 1800, height: 900 }, locked: 0, entities: [{ archetype: "StageTransformChange" }] }),
+        }
+
+        const canvas2d = await open({ renderer: "canvas2d", worker: false })
+        await canvas2d.at(1.2)
+        const flat = canvas2d.pixel(1, ring)
+        canvas2d.dispose()
+
+        const dot = await open({ tapIndicators: { skin: "dot", color: "#00ff00", opacity: 1 } })
+        await dot.at(1.2)
+        const initial = { skin: dot.player.tapIndicators.skin, center: dot.pixel(1, 0) }
+        dot.dispose()
+
+        const container = document.createElement("div")
+        container.style.cssText = "width:320px;height:240px"
+        document.body.append(container)
+        const mounted = await mountWatchPreview(container, source())
+        const group = container.firstElementChild.shadowRoot.querySelector('[part~="tap-indicators"]')
+        const select = [...group.querySelectorAll("select")].find(input => [...input.options].some(option => option.value === "glow"))
+        select.value = "glow"
+        select.dispatchEvent(new Event("change"))
+        const panel = { rows: group.querySelectorAll('[part~="settings-row"]').length, skin: mounted.tapIndicators.skin, heading: group.querySelector("legend").textContent }
+        mounted.dispose()
+        container.remove()
+        return { sonolus, smooth, disabled, solid, fade, shrink, expand, gone, invalid, changes, mapping, flat, initial, panel }
+    })
+    const { sonolus } = result
+    expect(sonolus.hasTouches).toBe(true)
+    expect(sonolus.settings).toEqual({
+        enabled: true, skin: "sonolus", size: 1, opacity: 0.5, color: "#ffffff", outline: "#000000",
+        motion: "recorded", trail: 0, trailStyle: "even", release: "none",
+    })
+    expect(sonolus.before).toEqual([])
+    expect(sonolus.held).toEqual([{ x: 1, y: 0, alpha: 1, scale: 1, trail: [[0, 0, 1], [1, 0, 0]] }])
+    for (const channel of sonolus.ring) expect(channel).toBeCloseTo(128, -1)
+    expect(sonolus.empty).toEqual([0, 0, 0])
+    expect(result.smooth[0].x).toBeCloseTo(0.5, 5)
+    expect(result.disabled).toEqual({ touches: [], ring: [0, 0, 0] })
+    expect(result.solid.settings.color).toBe("#ff0000")
+    expect(result.solid.center).toEqual([255, 0, 0])
+    expect(result.fade).toHaveLength(1)
+    expect(result.fade[0].alpha).toBeCloseTo(0.5, 5)
+    expect(result.fade[0].trail.map(([x, y]) => [x, y])).toEqual([[1, 0], [1, 0]])
+    expect(result.fade[0].trail[0][2]).toBeCloseTo(1, 5)
+    expect(result.fade[0].trail[1][2]).toBeCloseTo(1 / 3, 5)
+    expect(result.shrink).toBeCloseTo(0.7, 5)
+    expect(result.expand).toBeCloseTo(1.25, 5)
+    expect(result.gone).toEqual([])
+    expect(result.invalid).toBe("Invalid tap indicator skin: target")
+    expect(result.changes).toBe(7)
+    expect(result.mapping.wide).toBeCloseTo(1, 5)
+    expect(result.mapping.stretched).toBeCloseTo(8 / 9, 5)
+    expect(result.mapping.tablet).toBeCloseTo(4 / 3, 5)
+    expect(result.mapping.transformed).toBeCloseTo(1, 5)
+    for (const channel of result.flat) expect(channel).toBeCloseTo(128, -1)
+    expect(result.initial).toEqual({ skin: "dot", center: [0, 255, 0] })
+    expect(result.panel).toEqual({ rows: 10, skin: "glow", heading: "Tap indicators" })
+})
+
 test("preserves Watch expression evaluation, nested breaks, and callback failures", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {

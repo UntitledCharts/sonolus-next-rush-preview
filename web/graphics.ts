@@ -2,7 +2,8 @@ import { composeBackground } from "./background.js"
 import type { BackgroundTexture } from "./background.js"
 import { CanvasSurface, QUAD_VERTICES, VERTEX_COMPONENTS } from "./canvas.js"
 import type { BatchKind, Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
-import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, TextureImage, WatchDraw, WatchFrame } from "./types.js"
+import { TouchLayer } from "./touches.js"
+import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, TapIndicators, TextureImage, WatchDraw, WatchFrame } from "./types.js"
 
 type Mapping = "projective" | "bilinear" | "affine"
 type TextureRegion = readonly [left: number, bottom: number, right: number, top: number]
@@ -24,6 +25,7 @@ function quadStride(layout: BatchLayout, kind: BatchKind) {
 }
 const MAX_INDEXED_QUADS = Math.floor(0xffff / QUAD_VERTICES)
 const backgroundUv: TextureRegion = [0, 1, 1, 0]
+const viewportQuad = [-1, -1, -1, 1, 1, 1, 1, -1]
 const vertexInstanced = (kind: BatchKind, modern: boolean) => `#version 300 es
 ${modern ? "" : "in float cornerId;"}
 in vec4 firstPositions;
@@ -470,6 +472,9 @@ class WebGLSurface implements Surface {
     private readonly arrays: Pick<WebGL2RenderingContext, "createVertexArray" | "bindVertexArray" | "deleteVertexArray"> | null
     private activePipeline: Pipeline | null = null
     private indexCapacity = 0
+    private overlayTexture: WebGLTexture | null = null
+    private overlaySize = ""
+    private readonly overlayBatch: VertexBatch
 
     constructor({ gl, modern }: WebGLContext) {
         this.gl = gl
@@ -483,6 +488,7 @@ class WebGLSurface implements Surface {
         })
         this.bilinear = modern || Boolean(gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision)
         this.layout = this.modern || this.angle ? "instanced" : "indexed"
+        this.overlayBatch = new VertexBatch(this.layout)
         this.maxSize = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)
         const buffer = gl.createBuffer()
         const indexBuffer = gl.createBuffer()
@@ -619,6 +625,36 @@ class WebGLSurface implements Surface {
         }
     }
 
+    // the layer comes premultiplied from Canvas 2D and covers the viewport pixel for pixel
+    overlay(image: HTMLCanvasElement, _viewport: Viewport, additive: boolean) {
+        const gl = this.gl
+        if (!this.overlayTexture) {
+            const texture = gl.createTexture()
+            if (!texture) throw new Error("Could not create WebGL texture")
+            gl.bindTexture(gl.TEXTURE_2D, texture)
+            for (const direction of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, direction, gl.CLAMP_TO_EDGE)
+            for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, filter, gl.NEAREST)
+            this.overlayTexture = texture
+        }
+        const texture = this.overlayTexture
+        const size = `${image.width}x${image.height}`
+        gl.bindTexture(gl.TEXTURE_2D, texture)
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+        if (size === this.overlaySize) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image)
+        else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+        this.overlaySize = size
+        const batch = this.overlayBatch
+        batch.reset("projective")
+        batch.quad(viewportQuad, backgroundUv, [1, 1, 1, 1], unitWeights, false)
+        gl.blendFunc(gl.ONE, additive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA)
+        try {
+            this.draw(texture, batch.vertices(), "projective")
+        } finally {
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+        }
+    }
+
     begin(_width: number, height: number, viewport: Viewport) {
         const gl = this.gl
         gl.clear(gl.COLOR_BUFFER_BIT)
@@ -629,6 +665,7 @@ class WebGLSurface implements Surface {
         this.gl.deleteBuffer(this.buffer)
         this.gl.deleteBuffer(this.indexBuffer)
         this.gl.deleteBuffer(this.cornerBuffer)
+        this.gl.deleteTexture(this.overlayTexture)
         for (const pipeline of Object.values(this.pipelines)) {
             if (!pipeline) continue
             this.arrays?.deleteVertexArray(pipeline.array)
@@ -646,6 +683,7 @@ export class Graphics {
     private readonly background: TextureLayer | null
     private readonly backgroundAspect: number
     private readonly composedBackground: boolean
+    private touchLayer: TouchLayer | null = null
 
     constructor(context: GraphicsContext, skin: Atlas | null, particle: Atlas | null, background: BackgroundTexture | null) {
         if ("gl" in context) {
@@ -672,19 +710,19 @@ export class Graphics {
         return this.surface.maxSize
     }
 
-    frame(frame: WatchFrame, width: number, height: number, aspect: number) {
+    frame(frame: WatchFrame, width: number, height: number, aspect: number, indicators?: TapIndicators) {
         const fit = Math.min(width, height * aspect)
         const w = Math.max(1, Math.round(fit)), h = Math.max(1, Math.round(fit / aspect))
         const viewport = { left: Math.floor((width - w) / 2), top: Math.ceil((height - h) / 2), width: w, height: h }
         this.surface.begin(width, height, viewport)
         try {
-            this.paint(frame, viewport, aspect)
+            this.paint(frame, viewport, aspect, indicators)
         } finally {
             this.surface.finish?.()
         }
     }
 
-    private paint(frame: WatchFrame, viewport: Viewport, aspect: number) {
+    private paint(frame: WatchFrame, viewport: Viewport, aspect: number, indicators?: TapIndicators) {
         const vertices = this.batch
         if (this.background) {
             vertices.reset()
@@ -706,9 +744,15 @@ export class Graphics {
             for (const draw of frame.particleDraws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.particleTransform, aspect, "affine", draw.color)
             texture.draw(vertices.vertices(), viewport, "particle")
         }
+        if (indicators?.enabled && frame.touches.length) {
+            const layer = this.touchLayer ??= new TouchLayer()
+            const additive = layer.draw(frame.touches, indicators, viewport.width, viewport.height, aspect)
+            this.surface.overlay(layer.canvas, viewport, additive)
+        }
     }
     dispose() {
         for (const texture of [this.skin?.texture, this.particle?.texture, this.background]) texture?.dispose()
+        this.touchLayer?.dispose()
         this.surface.dispose?.()
     }
 }

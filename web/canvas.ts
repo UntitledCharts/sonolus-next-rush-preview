@@ -20,6 +20,7 @@ export interface Surface {
     readonly maxSize: number
     begin(width: number, height: number, viewport: Viewport): void
     texture(image: TextureImage, smooth?: boolean): TextureLayer
+    overlay(image: HTMLCanvasElement, viewport: Viewport, additive: boolean): void
     finish?(): void
     dispose?(): void
 }
@@ -160,6 +161,16 @@ export class CanvasSurface implements Surface {
 
     finish() {
         this.ctx.restore()
+    }
+
+    overlay(image: HTMLCanvasElement, viewport: Viewport, additive: boolean) {
+        const ctx = this.ctx
+        ctx.save()
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.globalAlpha = 1
+        ctx.globalCompositeOperation = additive ? "lighter" : "source-over"
+        ctx.drawImage(image, viewport.left, viewport.top)
+        ctx.restore()
     }
 
     texture(image: TextureImage, smooth = false): TextureLayer {

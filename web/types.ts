@@ -10,6 +10,22 @@ export interface CreateOptions {
     renderer?: "auto" | "canvas2d"
     bgmVolume?: number
     sfxVolume?: number
+    tapIndicators?: Partial<TapIndicators>
+}
+
+export type TapIndicatorSkin = "sonolus" | "thin" | "glow" | "filled" | "dot" | "solid"
+
+export interface TapIndicators {
+    enabled: boolean
+    skin: TapIndicatorSkin
+    size: number
+    opacity: number
+    color: string
+    outline: string
+    motion: "recorded" | "smooth"
+    trail: number
+    trailStyle: "even" | "taper" | "fade" | "taperFade" | "off"
+    release: "none" | "fade" | "shrink" | "expand"
 }
 
 export interface MountOptions extends CreateOptions {
@@ -76,6 +92,14 @@ export interface AudioEvent {
     distance: number
 }
 
+export interface WatchTouch {
+    x: number
+    y: number
+    alpha: number
+    scale: number
+    trail: [x: number, y: number, age: number][]
+}
+
 export interface WatchFrame {
     draws: WatchDraw[]
     particles: Array<{ op: "spawn" | "move" | "destroy"; handle: number; effect: number; quad: number[]; duration: number; looped: boolean }>
@@ -85,6 +109,7 @@ export interface WatchFrame {
     skinTransform: number[]
     particleTransform: number[]
     projective: boolean
+    touches: WatchTouch[]
 }
 
 export interface EngineOptions extends NonNullable<PreviewSource["runtime"]> {
@@ -119,6 +144,7 @@ export interface EngineMetadata {
     hapticTimes?: number[]
     optionUsage?: boolean[]
     replayOptions?: number[]
+    touches?: boolean
 }
 
 type Corner = `${"x" | "y"}${1 | 2 | 3 | 4}`

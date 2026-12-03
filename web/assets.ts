@@ -1,6 +1,6 @@
-import type { EngineMetadata, EngineOptions, ResourceSource, TextureImage, WatchFrame } from "./types.js"
+import type { EngineMetadata, EngineOptions, ResourceSource, TapIndicators, TextureImage, WatchFrame, WatchTouch } from "./types.js"
 
-type Operation = "load" | "load_replay" | "set_options" | "frame" | "decode_json" | "zip_file"
+type Operation = "load" | "load_replay" | "set_options" | "set_touches" | "frame" | "decode_json" | "zip_file"
 
 type WasmExports = WebAssembly.Exports & Record<Operation, (...args: number[]) => number> & {
     memory: WebAssembly.Memory
@@ -94,6 +94,8 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
         },
         setOptions: (options: Record<string, number>) =>
             call("set_options", [], [encoder.encode(JSON.stringify(options))], parse<EngineMetadata>),
+        setTouches: (settings: TapIndicators) =>
+            call("set_touches", [], [encoder.encode(JSON.stringify(settings))], parse<WatchTouch[]>),
         frame: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], decodeWatchFrame),
         frameBytes: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], bytes => bytes.slice()),
         json: <T>(data: Uint8Array) => call("decode_json", [], [data], parse<T>),

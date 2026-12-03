@@ -81,12 +81,32 @@ The controls follow the nearest HTML `lang` attribute, including changes while m
 
 Use `source.runtime.options` for initial overrides. A custom settings UI can read `preview.engineOptions`, `preview.optionCategories`, `preview.getOptions()`, and `preview.isOptionAvailable(name)`. Call `await preview.setOptions({ "#NOTE_SPEED": 7 })` to apply changes by engine option name. The player emits `optionschange` after applying the settings. Pass `{ settings: false }` to `mountWatchPreview()` to hide the built-in panel.
 
-Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-unavailable)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-value)`, `::part(settings-apply)`, and `::part(settings-error)`. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`.
+Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-unavailable)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-color)`, `::part(settings-value)`, `::part(settings-apply)`, and `::part(settings-error)`. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`, and the tap indicator group exposes `::part(tap-indicators)`.
 
 ```css
 .sonolus-next-rush-preview::part(settings-panel) { background: #262642; }
 .sonolus-next-rush-preview::part(bgm-volume) { accent-color: #f46c91; }
 ```
+
+### Tap indicators
+
+A replay shows the player's recorded touches. By default they look the way they do in the Sonolus app: a ring at each finger, with a line back to the previous recorded position. `preview.hasTouches` tells you whether the replay recorded any touches. For replays with touches, the built-in settings panel has a **Tap indicators** group, and these settings apply immediately.
+
+Read the current settings from `preview.tapIndicators`. To change some of them, call `await preview.setTapIndicators({ skin: "glow", trail: 0.3 })`. The player emits `tapindicatorschange` after each change. To start with your own settings, pass `tapIndicators` to `WatchPreview.create()` or `mountWatchPreview()`. `defaultTapIndicators` contains the Sonolus defaults, and `tapIndicatorChoices` lists the values each choice setting accepts.
+
+| Setting | Values | Default |
+| --- | --- | --- |
+| `enabled` | `true` or `false` | `true` |
+| `skin` | `sonolus`, `thin` (thin ring with a soft shadow), `glow` (glowing ring added as light), `filled` (translucent disc), `dot` (small dot), `solid` (opaque disc that hides the trail under it) | `sonolus` |
+| `size` | Scale of the ring and trail, from `0.1` to `4` | `1` |
+| `opacity` | `0` to `1` | `0.5` |
+| `color`, `outline` | `#rrggbb` | `#ffffff`, `#000000` |
+| `motion` | `recorded` jumps between recorded positions as Sonolus does. `smooth` interpolates between them. | `recorded` |
+| `trail` | Seconds of movement drawn behind the finger, up to `10`. `0` draws only the last recorded step. | `0` |
+| `trailStyle` | `even`, `taper`, `fade`, `taperFade`, or `off` | `even` |
+| `release` | What the indicator does for 0.2 seconds after the finger lifts: `none`, `fade`, `shrink`, or `expand` | `none` |
+
+Touches are mapped from the recording device's screen to the player. If Next RUSH locks the stage to 16:9, which is the default and always the case for charts with stage transforms, touches follow the locked stage. Otherwise, they stretch with the screen as in the Sonolus app.
 
 ### Resource sources
 

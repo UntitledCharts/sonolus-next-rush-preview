@@ -4,11 +4,13 @@ mod particle;
 mod replay;
 mod runtime;
 mod timing;
+mod touch;
 mod vm;
 
 pub use particle::ParticleDraw;
 pub use replay::ReplaySource;
 pub use runtime::{Audio, Draw, Frame, Metadata, Particle, Runtime};
+pub use touch::{TouchDraw, TouchSettings};
 
 pub(crate) fn report_progress(value: f64) {
     #[cfg(target_arch = "wasm32")]
@@ -167,6 +169,13 @@ mod web {
         output(runtime(|r| {
             r.set_options(data::json(bytes(ptr, len), 1024 * 1024)?)?;
             json(r.metadata())
+        }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_touches(ptr: *const u8, len: usize) -> i32 {
+        output(runtime(|r| {
+            json(r.set_touches(data::json(bytes(ptr, len), 64 * 1024)?))
         }))
     }
 
