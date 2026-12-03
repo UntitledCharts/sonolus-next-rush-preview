@@ -6,6 +6,10 @@ interface SoundClip {
     buffer: AudioBuffer
 }
 
+// hidden tabs get no frames and timers as slow as once a second, so sounds are scheduled ahead from a timer
+const scheduleAhead = 2
+const schedulePeriod = 250
+
 let context: AudioContext | undefined
 function audioContext() {
     const Audio = globalThis.AudioContext ?? (globalThis as typeof globalThis & {
@@ -47,6 +51,7 @@ export class Sound {
     private anchor = 0
     private rate = 1
     private holdsSession = false
+    private timer?: ReturnType<typeof setInterval>
 
     constructor(
         private readonly context: AudioContext,
@@ -113,6 +118,7 @@ export class Sound {
         }
         for (const event of currentLoops.values()) this.schedule(event)
         this.update()
+        this.timer = setInterval(() => this.update(), schedulePeriod)
     }
     setEvents(events: AudioEvent[]) {
         this.events = [...events].sort((a, b) => a.time - b.time)
@@ -148,13 +154,14 @@ export class Sound {
     }
     update(events: AudioEvent[] = []) {
         if (!this.active) return
-        const until = this.time + 0.15 * this.rate
+        const until = this.time + scheduleAhead * this.rate
         while (this.index < this.events.length && this.events[this.index].time <= until) {
             this.schedule(this.events[this.index++])
         }
         for (const event of events) this.schedule(event)
     }
     stop() {
+        clearInterval(this.timer)
         this.active = false
         for (const source of this.playing) source.stop()
         this.playing.clear()

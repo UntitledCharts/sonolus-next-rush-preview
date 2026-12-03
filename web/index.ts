@@ -144,6 +144,7 @@ export class WatchPreview extends EventTarget {
     private wanted = false
     private wantedSeek = false
     private seekWaiters: Array<() => void> = []
+    private screenLock?: Promise<WakeLockSentinel | null>
     private lastFrame: WatchFrame | null = null
 
     private constructor(
@@ -316,8 +317,28 @@ export class WatchPreview extends EventTarget {
         if (this.position >= this.duration) this.seek(startTime)
         this.playing = true
         this.rebase()
+        this.holdScreen()
+        document.addEventListener("visibilitychange", this.holdScreen)
         this.dispatchEvent(new Event("play"))
         this.request = requestAnimationFrame(this.tick)
+    }
+    // keeps a phone's screen on while playing, the browser drops the lock whenever the page is hidden
+    private holdScreen = () => {
+        if (!this.playing || this.screenLock || document.visibilityState !== "visible" || !("wakeLock" in navigator)) return
+        const lock = navigator.wakeLock.request("screen").catch(() => null)
+        this.screenLock = lock
+        void lock.then(sentinel => {
+            if (this.screenLock !== lock) return
+            if (!sentinel) this.screenLock = undefined
+            else sentinel.addEventListener("release", () => {
+                if (this.screenLock === lock) this.screenLock = undefined
+            }, { once: true })
+        })
+    }
+    private releaseScreen() {
+        const lock = this.screenLock
+        this.screenLock = undefined
+        void lock?.then(sentinel => sentinel?.release())
     }
     private tick = (now: number) => {
         if (!this.playing || this.disposed) return
@@ -363,6 +384,8 @@ export class WatchPreview extends EventTarget {
         if (!this.playing) return
         this.playing = false
         cancelAnimationFrame(this.request)
+        document.removeEventListener("visibilitychange", this.holdScreen)
+        this.releaseScreen()
         this.audio?.stop()
         this.dispatchEvent(new Event("pause"))
     }

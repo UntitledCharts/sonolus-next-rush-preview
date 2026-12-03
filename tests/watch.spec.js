@@ -151,6 +151,9 @@ test.beforeAll(async () => {
         if (path === "/effect") return send("application/json", JSON.stringify({
             clips: [{ name: "#PERFECT", filename: "hit.wav" }, { name: "#PERFECT_ALTERNATIVE", filename: "hit.wav" }],
         }))
+        if (path === "/effect-hold") return send("application/json", JSON.stringify({
+            clips: [{ name: "#PERFECT", filename: "hit.wav" }, { name: "#HOLD", filename: "hit.wav" }],
+        }))
         if (path === "/audio.zip") return send("application/zip", zip({ "hit.wav": wav() }))
         if (path === "/bgm.wav") return send("audio/wav", wav(8))
         try {
@@ -324,6 +327,97 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
     await expect(slider).toHaveAttribute("aria-valuetext", "-0:02 / 0:07")
     await page.evaluate(() => player.dispose())
     await expect(slider).toHaveCount(0)
+})
+
+test("schedules sound effects and stops hold loops without frames, as in a hidden tab", async ({ page }) => {
+    await page.goto(base)
+    await page.evaluate(async () => {
+        window.sounds = []
+        const start = AudioBufferSourceNode.prototype.start
+        AudioBufferSourceNode.prototype.start = function (when, offset) {
+            this.sound = { loop: this.loop, start: when }
+            window.sounds.push(this.sound)
+            return start.call(this, when, offset)
+        }
+        const stop = AudioBufferSourceNode.prototype.stop
+        AudioBufferSourceNode.prototype.stop = function (when) {
+            if (this.sound && when !== undefined) this.sound.stop = when
+            return stop.call(this, when)
+        }
+        const { WatchPreview } = await import("/index.js")
+        const player = await WatchPreview.create(document.querySelector("canvas"), {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+            effect: { data: "/effect-hold", audio: "/audio.zip" },
+        })
+        window.hiddenPlayer = player
+        await player.seek(1)
+        window.requestAnimationFrame = () => 0
+        const button = document.createElement("button")
+        button.textContent = "Start preview"
+        button.onclick = () => player.play()
+        document.body.append(button)
+    })
+    await page.getByRole("button", { name: "Start preview" }).click()
+    await expect.poll(() => page.evaluate(() => window.sounds.some(sound => sound.loop && sound.stop !== undefined))).toBe(true)
+    const state = await page.evaluate(() => ({
+        hold: window.sounds.find(sound => sound.loop),
+        effects: window.sounds.filter(sound => !sound.loop).length,
+        time: window.hiddenPlayer.currentTime,
+    }))
+    expect(state.hold.stop - state.hold.start).toBeCloseTo(1, 2)
+    expect(state.effects).toBeGreaterThan(0)
+    expect(state.time).toBe(1)
+    await page.evaluate(() => window.hiddenPlayer.dispose())
+})
+
+test("keeps the screen awake while playing and takes the lock back when the page returns", async ({ page }) => {
+    await page.addInitScript(() => {
+        window.locks = []
+        Object.defineProperty(navigator, "wakeLock", {
+            value: {
+                request: async type => {
+                    const lock = new EventTarget()
+                    lock.type = type
+                    lock.released = false
+                    lock.release = async () => {
+                        if (lock.released) return
+                        lock.released = true
+                        lock.dispatchEvent(new Event("release"))
+                    }
+                    window.locks.push(lock)
+                    return lock
+                },
+            },
+        })
+    })
+    await page.goto(base)
+    await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        window.awakePlayer = await WatchPreview.create(document.querySelector("canvas"), {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        })
+        const button = document.createElement("button")
+        button.textContent = "Start preview"
+        button.onclick = () => window.awakePlayer.play()
+        document.body.append(button)
+    })
+    const locks = () => page.evaluate(() => window.locks.map(lock => ({ type: lock.type, released: lock.released })))
+    await page.getByRole("button", { name: "Start preview" }).click()
+    await expect.poll(locks).toEqual([{ type: "screen", released: false }])
+    await page.evaluate(async () => {
+        await window.locks[0].release()
+        document.dispatchEvent(new Event("visibilitychange"))
+    })
+    await expect.poll(locks).toEqual([{ type: "screen", released: true }, { type: "screen", released: false }])
+    await page.evaluate(() => window.awakePlayer.pause())
+    await expect.poll(locks).toEqual([{ type: "screen", released: true }, { type: "screen", released: true }])
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+    await page.getByRole("button", { name: "Start preview" }).click()
+    await expect.poll(() => page.evaluate(() => window.locks.length)).toBe(3)
+    await page.evaluate(() => window.awakePlayer.dispose())
+    await expect.poll(() => page.evaluate(() => window.locks.every(lock => lock.released))).toBe(true)
 })
 
 test("loads cross-origin signed URLs and authenticated requests alongside supplied resources", async ({ page }) => {
