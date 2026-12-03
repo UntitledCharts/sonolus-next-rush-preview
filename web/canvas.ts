@@ -111,13 +111,34 @@ function paintQuad(ctx: CanvasRenderingContext2D, tile: ImageTile, quad: Vertex[
         return
     }
     const divisions = bilinear || perspective ? Math.max(2, Math.min(4, Math.ceil(Math.sqrt(warp) / 2))) : 1
-    const at = (u: number, v: number) => place(vertexAt(quad, u / divisions, v / divisions))
-    for (let y = 0; y < divisions; y++) {
+    if (divisions === 1) {
+        drawPolygon(ctx, tile.image, [a, b, c])
+        drawPolygon(ctx, tile.image, [a, c, d])
+        return
+    }
+
+    const { left, top, width: viewWidth, height: viewHeight } = viewport
+    const right = left + viewWidth, bottom = top + viewHeight
+    const clipped = corners.some(({ x, y }) => x < left || x > right || y < top || y > bottom)
+    const drawTriangle = (a: Point, b: Point, c: Point) => {
+        if (clipped && (
+            Math.max(a.x, b.x, c.x) < left || Math.min(a.x, b.x, c.x) > right
+            || Math.max(a.y, b.y, c.y) < top || Math.min(a.y, b.y, c.y) > bottom
+        )) return
+        drawPolygon(ctx, tile.image, [a, b, c])
+    }
+
+    const row = (y: number) => Array.from({ length: divisions + 1 },
+        (_, x) => place(vertexAt(quad, x / divisions, y / divisions)))
+    let current = row(0)
+    for (let y = 1; y <= divisions; y++) {
+        const next = row(y)
         for (let x = 0; x < divisions; x++) {
-            const a = at(x, y), b = at(x, y + 1), c = at(x + 1, y + 1), d = at(x + 1, y)
-            drawPolygon(ctx, tile.image, [a, b, c])
-            drawPolygon(ctx, tile.image, [a, c, d])
+            const a = current[x], b = next[x], c = next[x + 1], d = current[x + 1]
+            drawTriangle(a, b, c)
+            drawTriangle(a, c, d)
         }
+        current = next
     }
 }
 
