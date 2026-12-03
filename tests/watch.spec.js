@@ -903,6 +903,12 @@ test("clips offscreen draws and preserves WebGL 1 batches at the index limit", a
             const warped = { ...draw(0), quad: [-.8, -.6, -.6, .6, .4, .8, .85, -.1] }
             graphics.frame(frame([warped], identity, false), 32, 32, 1)
             const bilinear = center()
+            const curve = { ...draw(0), quad: [-3, -.4, -3, .4, -2.5, .4, -2.5, -.4], curve: ["BT", 16, [19, -1, 19, 1]] }
+            graphics.frame(frame([curve], identity), 32, 32, 1)
+            const pixel = new Uint8Array(4)
+            if ("gl" in context) context.gl.readPixels(6, 16, 1, 1, context.gl.RGBA, context.gl.UNSIGNED_BYTE, pixel)
+            else pixel.set(context.getImageData(6, 16, 1, 1).data)
+            const curveVisible = pixel[0] > 0
             const batches = []
             let final = null
             if (renderer === "webgl1") {
@@ -919,13 +925,13 @@ test("clips offscreen draws and preserves WebGL 1 batches at the index limit", a
                 final = center()
             }
             graphics.dispose()
-            return { visible, offscreen, bilinear, batches, final }
+            return { visible, offscreen, bilinear, curveVisible, batches, final }
         })
     })
     expect(results).toEqual([
-        { visible: 255, offscreen: 0, bilinear: 255, batches: [], final: null },
-        { visible: 255, offscreen: 0, bilinear: 255, batches: [98298, 6], final: 255 },
-        { visible: 255, offscreen: 0, bilinear: 255, batches: [], final: null },
+        { visible: 255, offscreen: 0, bilinear: 255, curveVisible: true, batches: [], final: null },
+        { visible: 255, offscreen: 0, bilinear: 255, curveVisible: true, batches: [98298, 6], final: 255 },
+        { visible: 255, offscreen: 0, bilinear: 255, curveVisible: true, batches: [], final: null },
     ])
 })
 
