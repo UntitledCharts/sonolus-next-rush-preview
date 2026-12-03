@@ -5,6 +5,7 @@ import type { BatchKind, Surface, TextureLayer, VertexArray, Viewport } from "./
 import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, TextureImage, WatchDraw, WatchFrame } from "./types.js"
 
 type Mapping = "projective" | "bilinear" | "affine"
+type TextureRegion = readonly [left: number, bottom: number, right: number, top: number]
 
 interface TextureAtlas {
     data: AtlasData
@@ -22,7 +23,7 @@ function quadStride(layout: BatchLayout, kind: BatchKind) {
     return QUAD_VERTICES * (layout === "indexed" ? indexedComponents[kind] : VERTEX_COMPONENTS)
 }
 const MAX_INDEXED_QUADS = Math.floor(0xffff / QUAD_VERTICES)
-const backgroundUv = [[0, 1], [0, 0], [1, 0], [1, 1]]
+const backgroundUv: TextureRegion = [0, 1, 1, 0]
 const vertexInstanced = (kind: BatchKind, modern: boolean) => `#version 300 es
 ${modern ? "" : "in float cornerId;"}
 in vec4 firstPositions;
@@ -100,13 +101,19 @@ function sample(quad: number[], u: number, v: number) {
     return [0, 1].map(i => blend(blend(quad[i], quad[2 + i], v), blend(quad[6 + i], quad[4 + i], v), u))
 }
 
+function transformPoint(x: number, y: number, matrix: number[]) {
+    return [x * matrix[0] + y * matrix[1] + matrix[3], x * matrix[4] + y * matrix[5] + matrix[7]]
+}
+
 function transform(quad: number[], matrix: number[]) {
-    return corners.map((_, index) => {
-        const x = quad[index & ~1]
-        const y = quad[(index & ~1) + 1]
-        const row = (index % 2) * 4
-        return x * matrix[row] + y * matrix[row + 1] + matrix[row + 3]
-    })
+    const [x1, y1, x2, y2, x3, y3, x4, y4] = quad
+    const [xx, xy, , tx, yx, yy, , ty] = matrix
+    return [
+        x1 * xx + y1 * xy + tx, x1 * yx + y1 * yy + ty,
+        x2 * xx + y2 * xy + tx, x2 * yx + y2 * yy + ty,
+        x3 * xx + y3 * xy + tx, x3 * yx + y3 * yy + ty,
+        x4 * xx + y4 * xy + tx, x4 * yx + y4 * yy + ty,
+    ]
 }
 
 function skinTransform(quad: number[], matrix?: SpriteTransform) {
@@ -150,7 +157,7 @@ class VertexBatch {
         return this.data.subarray(0, this.length)
     }
 
-    quad(screen: number[], uv: number[][], color: number[], weights: number[], bilinear: boolean) {
+    quad(screen: number[], [left, bottom, right, top]: TextureRegion, color: number[], weights: number[], bilinear: boolean) {
         const end = this.length + this.stride
         if (end > this.data.length) {
             const size = Math.max(end, this.data.length * 2)
@@ -161,7 +168,6 @@ class VertexBatch {
 
         const data = this.data
         const [x0, y0, x1, y1, x2, y2, x3, y3] = screen
-        const [[left, bottom], , [right, top]] = uv
         const [r, g, b, a] = color
         let offset = this.length
         if (this.layout === "instanced") {
@@ -208,14 +214,14 @@ class VertexBatch {
                     data[offset] = x * w
                     data[offset + 1] = y * w
                     data[offset + 2] = w
-                    data[offset + 3] = uv[i][0]
-                    data[offset + 4] = uv[i][1]
+                    data[offset + 3] = i < 2 ? left : right
+                    data[offset + 4] = i === 1 || i === 2 ? top : bottom
                     data[offset + 5] = a
                 } else {
                     data[offset] = x
                     data[offset + 1] = y
-                    data[offset + 2] = uv[i][0]
-                    data[offset + 3] = uv[i][1]
+                    data[offset + 2] = i < 2 ? left : right
+                    data[offset + 3] = i === 1 || i === 2 ? top : bottom
                     data[offset + 4] = a
                     data[offset + 5] = r
                     data[offset + 6] = g
@@ -231,8 +237,8 @@ class VertexBatch {
             data[offset + 1] = screen[i * 2 + 1] * w
             data[offset + 2] = 0
             data[offset + 3] = w
-            data[offset + 4] = uv[i][0]
-            data[offset + 5] = uv[i][1]
+            data[offset + 4] = i < 2 ? left : right
+            data[offset + 5] = i === 1 || i === 2 ? top : bottom
             data[offset + 6] = r
             data[offset + 7] = g
             data[offset + 8] = b
@@ -257,10 +263,9 @@ class VertexBatch {
 }
 
 const unitWeights = [1, 1, 1, 1]
-const fullQuad = [[0, 0], [0, 1], [1, 1], [1, 0]]
 const whiteTint = [1, 1, 1]
 
-function quadVertices(out: VertexBatch, quad: number[], uv: number[][], color: number[], aspect: number, mapping: Mapping) {
+function quadVertices(out: VertexBatch, quad: number[], uv: TextureRegion, color: number[], aspect: number, mapping: Mapping) {
     if (!quad.every(Number.isFinite)) return
     const [x0, y0, x1, y1, x2, y2, x3, y3] = quad
     if (Math.min(x0, x1, x2, x3) > aspect || Math.max(x0, x1, x2, x3) < -aspect
@@ -270,59 +275,85 @@ function quadVertices(out: VertexBatch, quad: number[], uv: number[][], color: n
     out.quad(screen, uv, color, weights, mapping === "bilinear")
 }
 
-function cover(quad: number[], image: number) {
+function cover(quad: number[], image: number): TextureRegion {
     const width = Math.hypot(quad[6] - quad[0], quad[7] - quad[1])
     const height = Math.hypot(quad[2] - quad[0], quad[3] - quad[1])
     const target = height > 0 ? width / height : image
     const u = image > target ? (1 - target / image) / 2 : 0
     const v = image < target ? (1 - image / target) / 2 : 0
-    return [[u, 1 - v], [u, v], [1 - u, v], [1 - u, 1 - v]]
+    return [u, 1 - v, 1 - u, v]
+}
+
+function curveOutside(quad: number[], controls: (number[] | undefined)[], matrix: number[], aspect: number) {
+    const [x1, y1, x2, y2, x3, y3, x4, y4] = quad
+    let left = Math.min(x1, x2, x3, x4), right = Math.max(x1, x2, x3, x4)
+    let bottom = Math.min(y1, y2, y3, y4), top = Math.max(y1, y2, y3, y4)
+    for (const control of controls) {
+        if (!control) continue
+        left = Math.min(left, control[0])
+        right = Math.max(right, control[0])
+        bottom = Math.min(bottom, control[1])
+        top = Math.max(top, control[1])
+    }
+    function outside(x: number, y: number, offset: number, limit: number) {
+        const x0 = left * x, x1 = right * x, y0 = bottom * y, y1 = top * y
+        const min = Math.min(x0, x1) + Math.min(y0, y1) + offset
+        const max = Math.max(x0, x1) + Math.max(y0, y1) + offset
+        // Use the magnitude before cancellation to cover rounding in the curve and affine transform.
+        const margin = 64 * Number.EPSILON * Math.max(1, Math.abs(x0), Math.abs(x1), Math.abs(y0), Math.abs(y1), Math.abs(offset))
+        return Number.isFinite(min) && Number.isFinite(max) && (min - margin > limit || max + margin < -limit)
+    }
+    return outside(matrix[0], matrix[1], matrix[3], aspect) || outside(matrix[4], matrix[5], matrix[7], 1)
 }
 
 function drawSprite(
     out: VertexBatch, command: Pick<WatchDraw, "quad" | "alpha" | "curve">, sprite: AtlasSprite | undefined,
     atlas: AtlasData, matrix: number[], aspect: number, mapping: Mapping, tint = whiteTint,
 ) {
-    if (!sprite) return
+    if (!sprite || !(command.alpha > 0)) return
     const quad = skinTransform(command.quad, sprite.transform)
     const x = sprite.x / atlas.width, y = sprite.y / atlas.height
     const w = sprite.w / atlas.width, h = sprite.h / atlas.height
-    const uv = (u: number, v: number) => [x + w * u, y + h * (1 - v)]
     const color = [...tint, command.alpha]
-    const emit = (q: number[], coords: number[][]) => quadVertices(out, transform(q, matrix), coords.map(([u, v]) => uv(u, v)), color, aspect, mapping)
     if (!command.curve) {
-        emit(quad, fullQuad)
+        quadVertices(out, transform(quad, matrix), [x, y + h, x + w, y], color, aspect, mapping)
         return
     }
+
     const [edges, segments, cp] = command.curve
     const vertical = edges.includes("L") || edges.includes("R")
-    const offsets = [0, 1].map(which => {
+    const controls = [0, 1].map(which => {
         const name = (vertical ? "LR" : "BT")[which]
         const at = edges.indexOf(name) * 2
-        if (at < 0) return
-        const control = sample(quad, (cp[at] + 1) / 2, (cp[at + 1] + 1) / 2)
+        if (at >= 0) return sample(quad, (cp[at] + 1) / 2, (cp[at + 1] + 1) / 2)
+    })
+    if (Number.isInteger(segments) && curveOutside(quad, controls, matrix, aspect)) return
+    const offsets = controls.map((control, which) => {
+        if (!control) return
         const middle = vertical ? sample(quad, which, 0.5) : sample(quad, 0.5, which)
         return [control[0] - middle[0], control[1] - middle[1]]
     })
     function edge(which: 0 | 1, t: number) {
-        const straight = vertical ? sample(quad, which, t) : sample(quad, t, which)
+        const [x, y] = vertical ? sample(quad, which, t) : sample(quad, t, which)
         const offset = offsets[which]
-        if (!offset) return straight
+        if (!offset) return transformPoint(x, y, matrix)
         const scale = 2 * t * (1 - t)
-        return [straight[0] + scale * offset[0], straight[1] + scale * offset[1]]
+        return transformPoint(x + scale * offset[0], y + scale * offset[1], matrix)
     }
+
     let first = edge(0, 0)
     let second = edge(1, 0)
+    let previous = vertical ? y + h : x
     for (let i = 0; i < segments; i++) {
-        const a = i / segments, b = (i + 1) / segments
-        const nextFirst = edge(0, b), nextSecond = edge(1, b)
-        if (vertical) {
-            emit([...first, ...nextFirst, ...nextSecond, ...second], [[0, a], [0, b], [1, b], [1, a]])
-        } else {
-            emit([...first, ...second, ...nextSecond, ...nextFirst], [[a, 0], [a, 1], [b, 1], [b, 0]])
-        }
+        const t = (i + 1) / segments
+        const nextFirst = edge(0, t), nextSecond = edge(1, t)
+        const next = vertical ? y + h * (1 - t) : x + w * t
+        const quad = vertical ? [...first, ...nextFirst, ...nextSecond, ...second] : [...first, ...second, ...nextSecond, ...nextFirst]
+        const uv: TextureRegion = vertical ? [x, previous, x + w, next] : [previous, y + h, next, y]
+        quadVertices(out, quad, uv, color, aspect, mapping)
         first = nextFirst
         second = nextSecond
+        previous = next
     }
 }
 
