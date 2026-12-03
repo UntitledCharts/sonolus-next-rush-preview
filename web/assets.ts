@@ -1,6 +1,6 @@
 import type { EngineMetadata, EngineOptions, ResourceSource, TextureImage, WatchFrame } from "./types.js"
 
-type Operation = "load" | "set_options" | "frame" | "decode_json" | "zip_file"
+type Operation = "load" | "load_replay" | "set_options" | "frame" | "decode_json" | "zip_file"
 
 type WasmExports = WebAssembly.Exports & Record<Operation, (...args: number[]) => number> & {
     memory: WebAssembly.Memory
@@ -84,8 +84,14 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
         }
     }
     return {
-        load: (watch: Uint8Array, level: Uint8Array, config: Uint8Array, rom: Uint8Array, options: EngineOptions & { aspect: number }, particle: Uint8Array = empty) =>
-            call("load", [], [watch, level, config, rom, encoder.encode(JSON.stringify(options)), particle], parse<EngineMetadata>),
+        load(watch: Uint8Array, level: Uint8Array, config: Uint8Array, rom: Uint8Array, options: EngineOptions & { aspect: number },
+            particle: Uint8Array = empty, replay?: { data: Uint8Array; configuration: Uint8Array; name?: string }) {
+            const buffers = [watch, level, config, rom, encoder.encode(JSON.stringify(options)), particle]
+            if (!replay) return call("load", [], buffers, parse<EngineMetadata>)
+            if (typeof exports.load_replay !== "function") throw new Error("The preview WASM does not support replays")
+            buffers.push(replay.data, replay.configuration, encoder.encode(replay.name ?? ""))
+            return call("load_replay", [], buffers, parse<EngineMetadata>)
+        },
         setOptions: (options: Record<string, number>) =>
             call("set_options", [], [encoder.encode(JSON.stringify(options))], parse<EngineMetadata>),
         frame: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], decodeWatchFrame),

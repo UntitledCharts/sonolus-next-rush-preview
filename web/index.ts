@@ -7,10 +7,11 @@ import { Graphics, graphicsContext } from "./graphics.js"
 import { languageOf, observeLanguage, translator } from "./localization.js"
 import type { Translate } from "./localization.js"
 import { createSettings } from "./settings.js"
-import type { BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ResourceSource, WatchFrame } from "./types.js"
+import type { BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ReplaySource, ResourceSource, WatchFrame } from "./types.js"
 
-export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
+export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ReplaySource, ResourceSource, WatchDraw, WatchFrame } from "./types.js"
 
+const startTime = -2
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
 
 function previewWorker(worker?: Worker | false) {
@@ -25,6 +26,13 @@ function previewWorker(worker?: Worker | false) {
 function backgroundResources(source: PreviewSource["background"]): BackgroundSource | undefined {
     if (source && typeof source === "object" && "image" in source) return source
     return source === undefined ? undefined : { image: source }
+}
+
+async function replayResources(source: PreviewSource["replay"], transfer: boolean) {
+    if (source == null) return undefined
+    const replay: ReplaySource = typeof source === "object" && "data" in source ? source : { data: source }
+    const [data, configuration] = await Promise.all([read(replay.data, transfer), read(replay.configuration)])
+    return { data, configuration, name: replay.name }
 }
 
 function image(source?: ResourceSource) {
@@ -60,11 +68,12 @@ export class WatchPreview extends EventTarget {
                 source.effect ? read(source.effect.audio) : null,
                 background?.data === undefined ? null : read(background.data),
                 background?.configuration === undefined ? null : read(background.configuration),
+                replayResources(source.replay, instance !== null),
             ]).then(([wasm, watch, level, configuration, rom, skin, particle, effectData, effectAudio,
-                backgroundData, backgroundConfiguration]) => {
+                backgroundData, backgroundConfiguration, replay]) => {
                 if (player.disposed) throw new Error("The preview was disposed")
                 return engine.load({
-                    wasm, watch, level, configuration, rom, skin, particle,
+                    wasm, watch, level, configuration, rom, skin, particle, replay,
                     effect: effectData && effectAudio ? { data: effectData, audio: effectAudio } : null,
                     background: backgroundData || backgroundConfiguration
                         ? { data: backgroundData, configuration: backgroundConfiguration } : undefined,
@@ -91,8 +100,8 @@ export class WatchPreview extends EventTarget {
                 },
             )
             player.engineConfiguration = loaded.configuration
-            player.optionValues = Object.fromEntries(player.engineOptions.map(option => [
-                option.name, source.runtime?.options?.[option.name] ?? option.def,
+            player.optionValues = Object.fromEntries(player.engineOptions.map((option, i) => [
+                option.name, loaded.metadata.replayOptions?.[i] ?? source.runtime?.options?.[option.name] ?? option.def,
             ]))
             player.configure(loaded.metadata)
             await player.draw(true)
@@ -122,7 +131,7 @@ export class WatchPreview extends EventTarget {
     private bgmLevel = 1
     private sfxLevel = 1
     private observer?: ResizeObserver
-    private position = 0
+    private position = startTime
     private since = 0
     private playing = false
     private disposed = false
@@ -304,7 +313,7 @@ export class WatchPreview extends EventTarget {
         const transition = ++this.transition
         await this.audio?.ready()
         if (this.disposed || transition !== this.transition) return
-        if (this.position >= this.duration) this.seek(0)
+        if (this.position >= this.duration) this.seek(startTime)
         this.playing = true
         this.rebase()
         this.dispatchEvent(new Event("play"))
@@ -360,7 +369,7 @@ export class WatchPreview extends EventTarget {
     seek(seconds: number) {
         if (this.disposed) return Promise.resolve()
         if (!Number.isFinite(seconds)) throw new TypeError("Seek time must be finite")
-        this.position = Math.min(this.duration, Math.max(0, seconds))
+        this.position = Math.min(this.duration, Math.max(startTime, seconds))
         if (this.playing) this.rebase()
         this.dispatchEvent(new Event("timeupdate"))
         const seeked = new Promise<void>(resolve => this.seekWaiters.push(resolve))
@@ -460,8 +469,8 @@ function createControls(translate: Translate) {
     button.setAttribute("part", "play-toggle")
     const timeline = document.createElement("input")
     timeline.type = "range"
-    timeline.min = "0"
-    timeline.value = "0"
+    timeline.min = String(startTime)
+    timeline.value = String(startTime)
     timeline.step = "0.01"
     timeline.disabled = true
     timeline.setAttribute("aria-label", translate("playbackPosition"))
@@ -473,8 +482,8 @@ function createControls(translate: Translate) {
 
     function connect(player: WatchPreview) {
         const time = (value: number) => {
-            const seconds = Math.floor(value)
-            return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
+            const seconds = value < 0 ? Math.ceil(-value) : Math.floor(value)
+            return `${value < 0 ? "-" : ""}${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
         }
         const update = () => {
             timeline.max = String(player.duration)

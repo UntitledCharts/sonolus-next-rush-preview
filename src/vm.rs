@@ -820,8 +820,20 @@ impl Program {
             Trunc => x.trunc(),
             Unlerp => unlerp(),
             UnlerpClamped => clamp(unlerp(), 0.0, 1.0),
-            StreamGetNextKey | StreamGetPreviousKey => y,
-            StreamGetValue | StreamHas | AddLifeScheduled | DebugLog | DebugPause => 0.0,
+            StreamGetNextKey | StreamGetPreviousKey | StreamGetValue | StreamHas => {
+                let stream = state
+                    .replay
+                    .as_ref()
+                    .and_then(|replay| replay.streams.get(&(x as i32)));
+                match op {
+                    StreamGetNextKey => stream.map_or(y, |stream| stream.next(y)),
+                    StreamGetPreviousKey => stream.map_or(y, |stream| stream.previous(y)),
+                    StreamGetValue => stream.map_or(0.0, |stream| stream.value(y)),
+                    StreamHas => u8::from(stream.is_some_and(|stream| stream.has(y))) as f32,
+                    _ => unreachable!(),
+                }
+            }
+            AddLifeScheduled | DebugLog | DebugPause => 0.0,
             Judge | JudgeSimple => {
                 let d = x - y;
                 if matches!(op, JudgeSimple) {
