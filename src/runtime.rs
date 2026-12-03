@@ -20,6 +20,7 @@ const BASE_INSTRUCTIONS: usize = 25_000_000;
 const INSTRUCTIONS_PER_ENTITY: usize = 5_000;
 const ASPECT_LOCK: &str = "#STAGE_ASPECTRATIO_LOCK";
 const STAGE_TRANSFORM: &str = "StageTransformChange";
+const SPEED: &str = "#SPEED";
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -614,13 +615,18 @@ impl Runtime {
                 };
                 if let Some(config) = config {
                     let mut recorded = ReplayConfiguration::read(config)?.options(&configuration);
+                    let speed = recorded.get(SPEED).copied();
                     recorded.extend(std::mem::take(&mut options.options));
+                    // the recorded times only line up at the recorded speed
+                    if let Some(speed) = speed {
+                        recorded.insert(SPEED.into(), speed);
+                    }
                     options.options = recorded;
                 }
                 Ok(replay)
             })
             .transpose()?;
-        let mut state = State {
+        let state = State {
             timing: Timing::default(),
             replay,
             globals: IdMap::from_iter([
@@ -679,9 +685,11 @@ impl Runtime {
         if ids.contains(&inactive) {
             watch.archetypes.push(Archetype::default());
         }
-        state.timing = Timing::new(&level, &watch.archetypes, &ids)?;
         let program = Program::new(watch.nodes)?;
-        let option_usage = program.option_usage(configuration.options.len());
+        let mut option_usage = program.option_usage(configuration.options.len());
+        if let Some(speed) = configuration.options.iter().position(|o| o.name == SPEED) {
+            option_usage[speed] = true;
+        }
         let mut runtime = Self {
             program,
             state,
@@ -759,6 +767,17 @@ impl Runtime {
             .iter()
             .map(|o| *self.options.options.get(&o.name).unwrap_or(&o.def))
             .collect();
+        let speed = self
+            .configuration
+            .options
+            .iter()
+            .zip(&state.level_options)
+            .find_map(|(option, &value)| (option.name == SPEED).then_some(value))
+            .unwrap_or(1.0);
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err("#SPEED must be finite and positive".into());
+        }
+        state.timing = Timing::new(&self.level, &self.archetypes, ids, speed)?;
         if let Some(touches) = state
             .replay
             .as_ref()

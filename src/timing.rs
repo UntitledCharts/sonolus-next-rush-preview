@@ -13,7 +13,8 @@ struct Section {
 }
 
 impl Timing {
-    pub fn new(level: &Level, archetypes: &[Archetype], ids: &[usize]) -> Result<Self> {
+    // sonolus plays a level faster by scaling every bpm, so level time is real time
+    pub fn new(level: &Level, archetypes: &[Archetype], ids: &[usize], speed: f32) -> Result<Self> {
         let mut bpm = Vec::new();
         let mut scale = Vec::new();
         for (entity, &id) in level.entities.iter().zip(ids) {
@@ -38,7 +39,7 @@ impl Timing {
                     if value <= 0.0 {
                         return Err("A BPM change must have positive BPM".into());
                     }
-                    bpm.push((get("#BEAT")?, value));
+                    bpm.push((get("#BEAT")?, value * speed));
                 }
                 "#TIMESCALE_CHANGE" => scale.push((get("#BEAT")?, get("#TIMESCALE")?)),
                 _ => {}

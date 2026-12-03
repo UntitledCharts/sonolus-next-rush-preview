@@ -12,6 +12,7 @@ import type { BackgroundSource, CreateOptions, EngineConfiguration, EngineMetada
 
 export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
 export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
+export { translateEngineText } from "./localization.js"
 
 const startTime = -2
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
@@ -108,6 +109,7 @@ export class WatchPreview extends EventTarget {
                 option.name, loaded.metadata.replayOptions?.[i] ?? source.runtime?.options?.[option.name] ?? option.def,
             ]))
             player.configure(loaded.metadata)
+            player.replayed = loaded.metadata.replayOptions !== undefined
             player.touchesRecorded = loaded.metadata.touches === true
             if (player.touchesRecorded) await engine.setTouches(indicators)
             await player.draw(true)
@@ -154,6 +156,7 @@ export class WatchPreview extends EventTarget {
     private lastFrame: WatchFrame | null = null
     private indicators: TapIndicators = { ...defaultTapIndicators }
     private touchesRecorded = false
+    private replayed = false
 
     private constructor(
         readonly canvas: HTMLCanvasElement,
@@ -225,14 +228,15 @@ export class WatchPreview extends EventTarget {
         }
     }
     isOptionAvailable(name: string): boolean {
+        if (name === "#SPEED" && this.replayed) return false
         if (this.engineOptionReads.has(name)) return true
-        if (name === "#SPEED") return Object.hasOwn(this.optionValues, name)
         if (name === "#HAPTIC") return this.hapticTimes.length > 0 && typeof navigator.vibrate === "function"
         return false
     }
-    private get playbackRate(): number {
-        const rate = this.optionValues["#SPEED"]
-        return Number.isFinite(rate) && rate > 0 ? rate : 1
+    // level time is real time, only the music plays faster
+    private get levelSpeed(): number {
+        const speed = this.optionValues["#SPEED"]
+        return Number.isFinite(speed) && speed > 0 ? speed : 1
     }
     async setOptions(options: Record<string, number>): Promise<void> {
         if (!this.engine) throw new Error("The preview was disposed")
@@ -242,16 +246,16 @@ export class WatchPreview extends EventTarget {
             if (!Number.isFinite(value) || (name === "#SPEED" && value <= 0)) {
                 throw new Error(`Invalid value for engine option: ${name}`)
             }
-            return this.optionValues[name] !== value
+            const changed = this.optionValues[name] !== value
+            if (changed && name === "#SPEED" && this.replayed) throw new Error("A replay plays at its recorded speed")
+            return changed
         })
         if (!changes.length) return
         const values = { ...this.optionValues, ...Object.fromEntries(changes) }
         if (!changes.some(([name]) => this.engineOptionReads.has(name))) {
-            const rate = this.playbackRate
             const haptic = this.optionValues["#HAPTIC"]
             this.optionValues = values
-            if (this.playing && rate !== this.playbackRate) this.rebase()
-            else if (haptic !== values["#HAPTIC"]) this.resetHaptics()
+            if (haptic !== values["#HAPTIC"]) this.resetHaptics()
             this.dispatchEvent(new Event("optionschange"))
             return
         }
@@ -262,9 +266,10 @@ export class WatchPreview extends EventTarget {
         try {
             const metadata = await this.engine.setOptions(values)
             if (this.disposed) return
+            const speed = this.levelSpeed
             this.optionValues = values
             this.configure(metadata)
-            await this.seek(this.position)
+            await this.seek(this.position * speed / this.levelSpeed)
             this.dispatchEvent(new Event("optionschange"))
         } finally {
             this.updatingOptions = false
@@ -278,7 +283,7 @@ export class WatchPreview extends EventTarget {
         this.hapticTimes = metadata.hapticTimes ?? []
         this.resetHaptics()
         this.bgmOffset = metadata.bgmOffset
-        const music = this.audio?.end === undefined ? 0 : this.audio.end - metadata.bgmOffset
+        const music = this.audio?.end === undefined ? 0 : (this.audio.end - metadata.bgmOffset) / this.levelSpeed
         this.durationSeconds = this.fixedDuration ? metadata.duration : Math.max(metadata.duration, music)
         this.audio?.setEvents(metadata.audio)
     }
@@ -335,8 +340,8 @@ export class WatchPreview extends EventTarget {
         }
     }
     private rebase() {
-        this.since = performance.now() - this.position * 1000 / this.playbackRate
-        this.audio?.start(this.position, this.bgmOffset, this.playbackRate)
+        this.since = performance.now() - this.position * 1000
+        this.audio?.start(this.position, this.bgmOffset, this.levelSpeed)
         this.resetHaptics()
     }
     async play() {
@@ -373,7 +378,7 @@ export class WatchPreview extends EventTarget {
     private tick = (now: number) => {
         if (!this.playing || this.disposed) return
         try {
-            const time = this.audio?.time ?? (now - this.since) * this.playbackRate / 1000
+            const time = this.audio?.time ?? (now - this.since) / 1000
             this.position = Math.min(this.duration, Math.max(this.position, time))
             this.tickHaptics()
             this.render(false)
@@ -404,7 +409,7 @@ export class WatchPreview extends EventTarget {
         while (this.nextHaptic < this.hapticTimes.length && this.hapticTimes[this.nextHaptic] <= this.position) {
             last = this.hapticTimes[this.nextHaptic++]
         }
-        if (document.visibilityState === "visible" && this.position - last <= 0.1 * this.playbackRate) {
+        if (document.visibilityState === "visible" && this.position - last <= 0.1) {
             navigator.vibrate(15)
         }
     }

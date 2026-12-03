@@ -49,7 +49,6 @@ export class Sound {
     private active = false
     private startTime = 0
     private anchor = 0
-    private rate = 1
     private holdsSession = false
     private timer?: ReturnType<typeof setInterval>
 
@@ -69,7 +68,7 @@ export class Sound {
         return this.music?.duration
     }
     get time() {
-        return this.startTime + (this.context.currentTime - this.anchor) * this.rate
+        return this.startTime + this.context.currentTime - this.anchor
     }
     async ready() {
         if (!this.holdsSession) {
@@ -98,16 +97,16 @@ export class Sound {
         source.start(when, at)
         return source
     }
-    start(time: number, bgmOffset: number, rate: number) {
+    // the music runs at the level speed from bgmOffset, everything else in real time
+    start(time: number, bgmOffset: number, speed: number) {
         this.stop()
         this.startTime = time
-        this.rate = rate
         this.anchor = this.context.currentTime
         this.active = true
         this.counter.clear()
-        const offset = time + bgmOffset
+        const offset = time * speed + bgmOffset
         if (this.music) {
-            this.source(this.music, this.anchor + Math.max(0, -offset) / rate, Math.max(0, offset), false, rate, this.bgmGain)
+            this.source(this.music, this.anchor + Math.max(0, -offset) / speed, Math.max(0, offset), false, speed, this.bgmGain)
         }
         const currentLoops = new Map<number, AudioEvent>()
         this.index = 0
@@ -125,7 +124,7 @@ export class Sound {
     }
     private schedule(event: AudioEvent) {
         const { handle, time, clip, op, distance } = event
-        const when = this.anchor + (time - this.startTime) / this.rate
+        const when = this.anchor + time - this.startTime
         const now = this.context.currentTime
         switch (op) {
             case "stop": {
@@ -154,7 +153,7 @@ export class Sound {
     }
     update(events: AudioEvent[] = []) {
         if (!this.active) return
-        const until = this.time + scheduleAhead * this.rate
+        const until = this.time + scheduleAhead
         while (this.index < this.events.length && this.events[this.index].time <= until) {
             this.schedule(this.events[this.index++])
         }

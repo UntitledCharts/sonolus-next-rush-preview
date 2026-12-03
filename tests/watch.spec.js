@@ -551,7 +551,7 @@ test("loads chart and textures concurrently and applies settings from the Next R
     await page.evaluate(() => window.settingsPlayer.dispose())
 })
 
-test("applies playback speed and note haptics without pausing or reloading resources", async ({ page }) => {
+test("plays at the level speed like Sonolus and applies note haptics without reloading resources", async ({ page }) => {
     await page.addInitScript(() => {
         window.pulses = []
         Object.defineProperty(navigator, "vibrate", {
@@ -586,21 +586,28 @@ test("applies playback speed and note haptics without pausing or reloading resou
         const player = window.speedPlayer
         let pauses = 0
         player.addEventListener("pause", () => pauses++)
+        const resumed = new Promise(resolve => player.addEventListener("play", resolve, { once: true }))
         const position = player.currentTime
         await player.setOptions({ "#SPEED": 2, "#HAPTIC": 1 })
+        const at = player.currentTime
+        await resumed
         return {
             available: player.isOptionAvailable("#HAPTIC"),
             pauses,
             paused: player.paused,
             position,
+            at,
+            duration: player.duration,
             musicStarts: window.musicStarts,
         }
     })
     expect(state.available).toBe(true)
-    expect(state.pauses).toBe(0)
+    expect(state.pauses).toBe(1)
     expect(state.paused).toBe(false)
+    expect(state.at).toBeCloseTo(state.position / 2, 1)
+    expect(state.duration).toBeCloseTo(3.75)
     expect(state.musicStarts.map(start => start.rate)).toEqual([1, 2])
-    expect(state.musicStarts[1].offset).toBeCloseTo(state.position + 0.5, 3)
+    expect(state.musicStarts[1].offset).toBeCloseTo(state.at * 2 + 0.5, 3)
     await expect.poll(() => page.evaluate(() => window.pulses.length)).toBeGreaterThan(0)
     const rebuild = await page.evaluate(async () => {
         const player = window.speedPlayer
@@ -709,6 +716,63 @@ test("renders with Canvas 2D and keeps settings available when an engine reads d
     const settings = page.getByRole("form", { name: "Engine settings" })
     await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeEnabled()
     await page.evaluate(() => window.canvasPlayer.dispose())
+})
+
+test("scales beat timing by the level speed and keeps a replay at its recorded speed", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const nodes = []
+        const value = value => nodes.push({ value }) - 1
+        const call = (func, ...args) => nodes.push({ func, args }) - 1
+        const set = (offset, result) => call("Set", value(1004), value(offset), result)
+        const preprocess = call("Execute", set(0, call("BeatToTime", value(4))), set(1, call("BeatToBPM", value(4))))
+        const json = data => new Blob([JSON.stringify(data)])
+        const source = {
+            watch: json({
+                nodes, updateSpawn: value(0), archetypes: [{ name: "Note", preprocess: { index: preprocess }, imports: [] }],
+                skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+            }),
+            configuration: json({ options: [{ name: "#SPEED", type: "slider", def: 1, min: 0.5, max: 2, step: 0.1 }] }),
+            level: json({ entities: [
+                { archetype: "#BPM_CHANGE", data: [{ name: "#BEAT", value: 0 }, { name: "#BPM", value: 120 }] },
+                { archetype: "Note" },
+            ] }),
+            runtime: { options: { "#SPEED": 1 } },
+        }
+        async function open(replay) {
+            const player = await WatchPreview.create(document.querySelector("canvas"), { ...source, replay }, { worker: false })
+            let frame
+            player.addEventListener("frame", ({ detail }) => { frame = detail })
+            await player.seek(0)
+            return { player, timing: () => frame.background.slice(0, 2) }
+        }
+        const preview = await open(null)
+        const normal = preview.timing()
+        await preview.player.setOptions({ "#SPEED": 2 })
+        const fast = preview.timing()
+        preview.player.dispose()
+        const recorded = await open({
+            data: json({
+                duration: 3, inputOffset: 0, entities: [{ data: [] }, { data: [] }],
+                inputs: { entityIndex: [], judgment: [], accuracy: [] },
+            }),
+            configuration: json({ options: [2], optionNames: ["#SPEED"] }),
+        })
+        const { player } = recorded
+        const rejected = await player.setOptions({ "#SPEED": 1 }).then(() => "", error => error.message)
+        const replay = {
+            timing: recorded.timing(), speed: player.getOptions()["#SPEED"], available: player.isOptionAvailable("#SPEED"),
+            duration: player.duration, rejected,
+        }
+        player.dispose()
+        return { normal, fast, replay }
+    })
+    expect(result.normal).toEqual([2, 120])
+    expect(result.fast).toEqual([1, 240])
+    expect(result.replay).toEqual({
+        timing: [1, 240], speed: 2, available: false, duration: 3, rejected: "A replay plays at its recorded speed",
+    })
 })
 
 test("replays recorded inputs, custom data and streams from JSON or a collection", async ({ page }) => {

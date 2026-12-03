@@ -87,6 +87,11 @@ export function observeLanguage(container: HTMLElement, update: (language: strin
     return observer
 }
 
+// localizes engine option titles, values and categories the way the built-in settings panel does
+export function translateEngineText(text: string, language: string, fallback?: string): string {
+    return translator(language)(text, fallback)
+}
+
 export function translator(language: string): Translate {
     const locale = language.toLowerCase().replaceAll("_", "-")
     const base = locale.split("-")[0]
