@@ -9,8 +9,10 @@ export interface Viewport {
 
 export type VertexArray = Float32Array<ArrayBuffer> | Float64Array<ArrayBuffer>
 
+export type BatchKind = "bilinear" | "projective" | "particle"
+
 export interface TextureLayer {
-    draw(vertices: VertexArray, viewport: Viewport, bilinear?: boolean): void
+    draw(vertices: VertexArray, viewport: Viewport, kind?: BatchKind): void
     dispose(): void
 }
 
