@@ -1,11 +1,13 @@
 mod data;
 mod math;
 mod particle;
+mod replay;
 mod runtime;
 mod timing;
 mod vm;
 
 pub use particle::ParticleDraw;
+pub use replay::ReplaySource;
 pub use runtime::{Audio, Draw, Frame, Metadata, Particle, Runtime};
 
 pub(crate) fn report_progress(value: f64) {
@@ -23,7 +25,7 @@ pub(crate) fn report_progress(value: f64) {
 
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use super::{Runtime, data};
+    use super::{ReplaySource, Runtime, data};
     use serde::Serialize;
     use std::{
         cell::RefCell,
@@ -96,21 +98,68 @@ mod web {
         pp: *const u8,
         pn: usize,
     ) -> i32 {
-        output(
+        install(
             Runtime::new(
                 bytes(wp, wn),
                 bytes(lp, ln),
                 bytes(cp, cn),
                 bytes(rp, rn),
                 bytes(op, on),
-            )
-            .and_then(|mut r| {
-                r.load_particles(bytes(pp, pn))?;
-                let metadata = json(r.metadata())?;
-                RUNTIME.set(Some(r));
-                Ok(metadata)
-            }),
+            ),
+            bytes(pp, pn),
         )
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn load_replay(
+        wp: *const u8,
+        wn: usize,
+        lp: *const u8,
+        ln: usize,
+        cp: *const u8,
+        cn: usize,
+        rp: *const u8,
+        rn: usize,
+        op: *const u8,
+        on: usize,
+        pp: *const u8,
+        pn: usize,
+        dp: *const u8,
+        dn: usize,
+        fp: *const u8,
+        fl: usize,
+        np: *const u8,
+        nl: usize,
+    ) -> i32 {
+        let runtime = (|| {
+            let name = if nl == 0 {
+                None
+            } else {
+                Some(std::str::from_utf8(bytes(np, nl)).map_err(|e| e.to_string())?)
+            };
+            Runtime::open(
+                bytes(wp, wn),
+                bytes(lp, ln),
+                bytes(cp, cn),
+                bytes(rp, rn),
+                bytes(op, on),
+                Some(ReplaySource {
+                    data: bytes(dp, dn),
+                    configuration: bytes(fp, fl),
+                    name,
+                }),
+            )
+        })();
+        install(runtime, bytes(pp, pn))
+    }
+
+    fn install(runtime: data::Result<Runtime>, particles: &[u8]) -> i32 {
+        output(runtime.and_then(|mut r| {
+            r.load_particles(particles)?;
+            let metadata = json(r.metadata())?;
+            RUNTIME.set(Some(r));
+            Ok(metadata)
+        }))
     }
 
     #[unsafe(no_mangle)]

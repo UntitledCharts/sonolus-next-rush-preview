@@ -34,9 +34,16 @@ export interface BackgroundSource {
     configuration?: ResourceSource
 }
 
+export interface ReplaySource {
+    data: ResourceSource
+    configuration?: ResourceSource
+    name?: string
+}
+
 export interface PreviewSource {
     watch: ResourceSource
     level: ResourceSource
+    replay?: ResourceSource | ReplaySource | null
     configuration: ResourceSource
     rom?: ResourceSource
     skin?: AtlasSource
@@ -111,6 +118,7 @@ export interface EngineMetadata {
     audio: AudioEvent[]
     hapticTimes?: number[]
     optionUsage?: boolean[]
+    replayOptions?: number[]
 }
 
 type Corner = `${"x" | "y"}${1 | 2 | 3 | 4}`

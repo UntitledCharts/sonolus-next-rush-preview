@@ -39,26 +39,35 @@ function wav(seconds = 0.1) {
     return data
 }
 
-function zip(name, data) {
-    const filename = Buffer.from(name)
-    const entry = Buffer.alloc(30)
-    entry.writeUInt32LE(0x04034b50)
-    entry.writeUInt16LE(20, 4)
-    entry.writeUInt32LE(crc32(data), 14)
-    entry.writeUInt32LE(data.length, 18)
-    entry.writeUInt32LE(data.length, 22)
-    entry.writeUInt16LE(filename.length, 26)
-    const directory = Buffer.alloc(46)
-    directory.writeUInt32LE(0x02014b50)
-    directory.writeUInt16LE(20, 4)
-    entry.copy(directory, 6, 4, 28)
+function zip(files) {
+    const entries = [], directory = []
+    let offset = 0
+    for (const [name, data] of Object.entries(files)) {
+        const filename = Buffer.from(name)
+        const entry = Buffer.alloc(30)
+        entry.writeUInt32LE(0x04034b50)
+        entry.writeUInt16LE(20, 4)
+        entry.writeUInt32LE(crc32(data), 14)
+        entry.writeUInt32LE(data.length, 18)
+        entry.writeUInt32LE(data.length, 22)
+        entry.writeUInt16LE(filename.length, 26)
+        const record = Buffer.alloc(46)
+        record.writeUInt32LE(0x02014b50)
+        record.writeUInt16LE(20, 4)
+        entry.copy(record, 6, 4, 28)
+        record.writeUInt32LE(offset, 42)
+        entries.push(entry, filename, data)
+        directory.push(record, filename)
+        offset += entry.length + filename.length + data.length
+    }
+    const records = Buffer.concat(directory)
     const end = Buffer.alloc(22)
     end.writeUInt32LE(0x06054b50)
-    end.writeUInt16LE(1, 8)
-    end.writeUInt16LE(1, 10)
-    end.writeUInt32LE(directory.length + filename.length, 12)
-    end.writeUInt32LE(entry.length + filename.length + data.length, 16)
-    return Buffer.concat([entry, filename, data, directory, filename, end])
+    end.writeUInt16LE(directory.length / 2, 8)
+    end.writeUInt16LE(directory.length / 2, 10)
+    end.writeUInt32LE(records.length, 12)
+    end.writeUInt32LE(offset, 16)
+    return Buffer.concat([...entries, records, end])
 }
 
 const root = fileURLToPath(new URL("../dist/", import.meta.url))
@@ -142,7 +151,7 @@ test.beforeAll(async () => {
         if (path === "/effect") return send("application/json", JSON.stringify({
             clips: [{ name: "#PERFECT", filename: "hit.wav" }, { name: "#PERFECT_ALTERNATIVE", filename: "hit.wav" }],
         }))
-        if (path === "/audio.zip") return send("application/zip", zip("hit.wav", wav()))
+        if (path === "/audio.zip") return send("application/zip", zip({ "hit.wav": wav() }))
         if (path === "/bgm.wav") return send("audio/wav", wav(8))
         try {
             const file = resolve(root, `.${path}`)
@@ -251,8 +260,9 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
         window.outputsByStart = []
         const start = AudioBufferSourceNode.prototype.start
         AudioBufferSourceNode.prototype.start = function (...args) {
-            starts.push(args)
-            window.outputsByStart.push(outputs.get(this))
+            const output = outputs.get(this)
+            starts.push([...args, output.context.currentTime])
+            window.outputsByStart.push(output)
             return start.apply(this, args)
         }
         const { mountWatchPreview } = await import("/index.js")
@@ -269,6 +279,19 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
         window.starts = starts
         window.maxParticles = 0
         player.addEventListener("frame", ({ detail }) => window.maxParticles = Math.max(window.maxParticles, detail.particleDraws.length))
+    })
+    const slider = page.getByRole("slider", { name: "Playback position" })
+    await expect(slider).toHaveAttribute("aria-valuetext", "-0:02 / 0:07")
+    expect(await page.evaluate(() => player.currentTime)).toBe(-2)
+    await page.evaluate(() => player.seek(player.duration))
+    await page.getByRole("button", { name: "Play", exact: true }).click()
+    const [when, offset, now] = await page.evaluate(() => window.starts[0])
+    expect(when - now).toBeCloseTo(1.5, 1)
+    expect(offset).toBe(0)
+    await page.evaluate(async () => {
+        player.pause()
+        window.starts.length = 0
+        window.outputsByStart.length = 0
         await player.seek(1.75)
     })
     await page.getByRole("button", { name: "Play", exact: true }).click()
@@ -293,12 +316,12 @@ test("applies the chart offset to BGM and plays ZIP sound effects with particles
     expect(mix.paused).toBe(false)
     await page.getByText("Settings", { exact: true }).click()
     await page.getByRole("button", { name: "Pause", exact: true }).click()
-    const slider = page.getByRole("slider", { name: "Playback position" })
     await page.addStyleTag({ content: ".sonolus-next-rush-preview::part(timeline) { accent-color: rgb(255, 96, 128) }" })
     await expect(slider).toHaveCSS("accent-color", "rgb(255, 96, 128)")
     await slider.focus()
     await page.keyboard.press("Home")
-    await expect.poll(() => page.evaluate(() => player.currentTime)).toBe(0)
+    await expect.poll(() => page.evaluate(() => player.currentTime)).toBe(-2)
+    await expect(slider).toHaveAttribute("aria-valuetext", "-0:02 / 0:07")
     await page.evaluate(() => player.dispose())
     await expect(slider).toHaveCount(0)
 })
@@ -592,6 +615,85 @@ test("renders with Canvas 2D and keeps settings available when an engine reads d
     const settings = page.getByRole("form", { name: "Engine settings" })
     await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeEnabled()
     await page.evaluate(() => window.canvasPlayer.dispose())
+})
+
+test("replays recorded inputs, custom data and streams from JSON or a collection", async ({ page }) => {
+    await page.goto(base)
+    const level = JSON.stringify({ entities: [{ archetype: "Note" }, { archetype: "Note" }] })
+    const data = {
+        duration: 6, inputOffset: 0.125,
+        entities: [{ data: [{ name: "release", value: 5 }] }, { data: [] }],
+        inputs: { entityIndex: [1, -1], judgment: [1, 3], accuracy: [0, 0.125] },
+        streams: [{ id: 1, keys: [-1, 2, 3], values: [2, 4, -1] }],
+    }
+    const archive = zip({
+        "sonolus/replays/list": Buffer.from(JSON.stringify({ items: [{
+            name: "test", data: { url: "/replay" }, configuration: { url: "/options" },
+            level: { data: { url: "/level" } },
+        }] })),
+        replay: gzipSync(JSON.stringify(data)),
+        options: gzipSync(JSON.stringify({ options: [0.5], optionNames: ["Speed"] })),
+        level: gzipSync(level),
+    })
+    const result = await page.evaluate(async ({ data, level, archive }) => {
+        const { WatchPreview } = await import("/index.js")
+        const nodes = []
+        const value = value => nodes.push({ value }) - 1
+        const call = (func, ...args) => nodes.push({ func, args }) - 1
+        const get = (block, offset) => call("Get", value(block), value(offset))
+        const set = (offset, result) => call("Set", value(1004), value(offset), result)
+        const stream = (op, key) => call(op, value(1), value(key))
+        const preprocess = call("If", call("Equal", get(4003, 0), value(0)), call("Execute",
+            set(0, get(1000, 4)), set(1, get(4001, 0)), set(2, get(4001, 1)), set(3, get(4001, 2)),
+            set(4, stream("StreamGetValue", 0)), set(5, stream("StreamGetPreviousKey", 1)),
+            set(6, stream("StreamGetNextKey", 1)), set(7, stream("StreamHas", 1)),
+        ), value(0))
+        const watch = {
+            nodes,
+            updateSpawn: get(1001, 0),
+            archetypes: [{ name: "Note", preprocess: { index: preprocess },
+                imports: [{ name: "#JUDGMENT", index: 0 }, { name: "#ACCURACY", index: 1 }, { name: "release", index: 2 }],
+            }],
+            skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+        }
+        const configuration = JSON.stringify({ options: [{ name: "Speed", def: 1 }] })
+        const source = { watch: new Blob([JSON.stringify(watch)]), configuration: new Blob([configuration]), level: new Blob([` ${level}`]) }
+        async function run(replay, worker, selectedLevel = source.level) {
+            const canvas = document.createElement("canvas")
+            document.body.append(canvas)
+            try {
+                const player = await WatchPreview.create(canvas, { ...source, level: selectedLevel, replay }, { worker })
+                let frame
+                player.addEventListener("frame", ({ detail }) => { frame = detail })
+                await player.seek(2)
+                const forward = frame.background
+                await player.seek(-10)
+                const result = { forward, backward: frame.background, time: player.currentTime, duration: player.duration, options: player.getOptions() }
+                player.dispose()
+                return result
+            } catch (error) {
+                return error.message
+            } finally {
+                canvas.remove()
+            }
+        }
+        const raw = new Blob([JSON.stringify(data)])
+        const collection = new File([new Uint8Array(archive)], "replay.scp")
+        return {
+            normal: await run(null, false),
+            raw: await run(raw, false),
+            collection: await run({ data: collection, name: "test" }),
+            mismatch: await run(collection, false, new Blob([level.replaceAll("Note", "Other")])),
+        }
+    }, { data, level, archive: [...archive] })
+    expect(result.normal.forward).toEqual([0, 0, 0, 0, 0, 1, 1, 0])
+    expect(result.raw.forward).toEqual([1, 3, 0.125, 5, 4, -1, 4, 1])
+    expect(result.raw.backward).toEqual(result.raw.forward)
+    expect(result.raw.time).toBe(-2)
+    expect(result.raw.duration).toBe(6)
+    expect(result.collection.forward).toEqual(result.raw.forward)
+    expect(result.collection.options).toEqual({ Speed: 0.5 })
+    expect(result.mismatch).toContain("belongs to a different level")
 })
 
 test("preserves Watch expression evaluation, nested breaks, and callback failures", async ({ page }) => {

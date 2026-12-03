@@ -1,6 +1,7 @@
 use crate::{
     data::{self, Archetype, Callback, Configuration, Level, Options, Resource, Result, Watch},
     particle::{ParticleDraw, ParticleSystem},
+    replay::{Replay, ReplayArchive, ReplayConfiguration, ReplaySource},
     timing::Timing,
     vm::Program,
 };
@@ -170,6 +171,7 @@ type IdMap<V> = HashMap<i32, V, BuildHasherDefault<IdHasher>>;
 
 pub(crate) struct State {
     pub timing: Timing,
+    pub replay: Option<Replay>,
     globals: IdMap<Vec<f32>>,
     level_options: Vec<f32>,
     update_values: [f32; 4],
@@ -498,6 +500,8 @@ pub struct Runtime {
 #[serde(rename_all = "camelCase")]
 pub struct Metadata<'a> {
     pub duration: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_options: Option<&'a [f32]>,
     pub bgm_offset: f32,
     pub audio: &'a [Audio],
     pub haptic_times: &'a [f32],
@@ -530,15 +534,33 @@ impl Runtime {
         rom: &[u8],
         options: &[u8],
     ) -> Result<Self> {
+        Self::open(watch, level, configuration, rom, options, None)
+    }
+
+    pub fn open(
+        watch: &[u8],
+        level_bytes: &[u8],
+        configuration: &[u8],
+        rom: &[u8],
+        options: &[u8],
+        replay: Option<ReplaySource<'_>>,
+    ) -> Result<Self> {
         let mut watch: Watch =
             data::json(watch, MAX_JSON).map_err(|e| format!("EngineWatchData: {e}"))?;
-        let level: Level = data::json(level, MAX_JSON).map_err(|e| format!("LevelData: {e}"))?;
+        let level: Level =
+            data::json(level_bytes, MAX_JSON).map_err(|e| format!("LevelData: {e}"))?;
+        let archive = replay
+            .as_ref()
+            .filter(|source| source.data.starts_with(b"PK"))
+            .map(|source| ReplayArchive::read(source.data, source.name, level_bytes, &level))
+            .transpose()
+            .map_err(|e| format!("Replay collection: {e}"))?;
         let configuration: Configuration = if configuration.is_empty() {
             Configuration::default()
         } else {
             data::json(configuration, MAX_JSON).map_err(|e| format!("EngineConfiguration: {e}"))?
         };
-        let options: Options = if options.is_empty() {
+        let mut options: Options = if options.is_empty() {
             Options::default()
         } else {
             data::json(options, MAX_JSON).map_err(|e| format!("Preview options: {e}"))?
@@ -567,8 +589,32 @@ impl Runtime {
             return Err("Watch memory limit exceeded".into());
         }
         let count = level.entities.len();
+        let replay = replay
+            .map(|source| -> Result<Replay> {
+                if archive.is_none() && source.name.is_some() {
+                    return Err("Replay names can only select items from a collection".into());
+                }
+                let replay =
+                    Replay::read(archive.as_ref().map_or(source.data, |zip| &zip.data), count)
+                        .map_err(|e| format!("ReplayData: {e}"))?;
+                let config = if source.configuration.is_empty() {
+                    archive
+                        .as_ref()
+                        .and_then(|zip| zip.configuration.as_deref())
+                } else {
+                    Some(source.configuration)
+                };
+                if let Some(config) = config {
+                    let mut recorded = ReplayConfiguration::read(config)?.options(&configuration);
+                    recorded.extend(std::mem::take(&mut options.options));
+                    options.options = recorded;
+                }
+                Ok(replay)
+            })
+            .transpose()?;
         let mut state = State {
             timing: Timing::default(),
+            replay,
             globals: IdMap::from_iter([
                 (2003, vec![0.0; watch.buckets.len() * 6]),
                 (5000, vec![0.0; watch.archetypes.len() * 4]),
@@ -670,8 +716,11 @@ impl Runtime {
                     0.0,
                     aspect,
                     self.options.audio_offset,
-                    self.options.input_offset,
-                    0.0,
+                    state
+                        .replay
+                        .as_ref()
+                        .map_or(self.options.input_offset, |replay| replay.input_offset),
+                    if state.replay.is_some() { 1.0 } else { 0.0 },
                     -aspect,
                     aspect,
                     -1.0,
@@ -743,6 +792,14 @@ impl Runtime {
                 if import.index >= block.stride {
                     return Err(format!("Import {} is outside EntityData", import.name));
                 }
+                if let Some(value) = state
+                    .replay
+                    .as_ref()
+                    .and_then(|replay| replay.import(i, &import.name))
+                {
+                    block.values[i * block.stride + import.index] = value;
+                    continue;
+                }
                 let datum = entity.data.iter().find(|datum| datum.name == import.name);
                 let value = match datum {
                     Some(datum) if datum.reference.is_some() => {
@@ -813,7 +870,12 @@ impl Runtime {
             .options
             .duration
             .filter(|t| t.is_finite() && *t > 0.0)
-            .unwrap_or(last.max(0.0) + 1.0);
+            .unwrap_or_else(|| {
+                self.state
+                    .replay
+                    .as_ref()
+                    .map_or(last.max(0.0) + 1.0, |replay| replay.duration)
+            });
         Ok(())
     }
 
@@ -920,6 +982,11 @@ impl Runtime {
     pub fn metadata(&self) -> Metadata<'_> {
         Metadata {
             duration: self.duration,
+            replay_options: self
+                .state
+                .replay
+                .as_ref()
+                .map(|_| self.state.level_options.as_slice()),
             bgm_offset: self.level.bgm_offset,
             audio: &self.prep_audio,
             haptic_times: &self.haptic_times,

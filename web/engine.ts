@@ -7,6 +7,7 @@ export interface EngineFiles {
     wasm: WebAssembly.Module
     watch: Uint8Array
     level: Uint8Array<ArrayBuffer>
+    replay?: { data: Uint8Array<ArrayBuffer>; configuration: Uint8Array; name?: string }
     configuration: Uint8Array
     rom: Uint8Array
     skin: Uint8Array | null
@@ -81,7 +82,7 @@ export async function startEngine(files: EngineFiles, progress: (value: number) 
         effect: clips.map(clip => clip.name),
         aspect: files.aspect,
     }
-    const metadata = bridge.load(files.watch, files.level, files.configuration, files.rom, options, files.particle ?? undefined)
+    const metadata = bridge.load(files.watch, files.level, files.configuration, files.rom, options, files.particle ?? undefined, files.replay)
     const configuration = files.configuration.length ? bridge.json<EngineConfiguration>(files.configuration) : {}
     const result: EngineLoad = { metadata, configuration, skin, particle, background, clips }
     return { bridge, result }
@@ -174,7 +175,9 @@ export function workerEngine(worker: Worker): Engine {
                 } finally {
                     clearTimeout(timer)
                 }
-                return await call<EngineLoad>({ type: "load", files: resources }, [files.level.buffer])
+                const transfer: Transferable[] = [files.level.buffer]
+                if (files.replay) transfer.push(files.replay.data.buffer)
+                return await call<EngineLoad>({ type: "load", files: resources }, transfer)
             } catch (error) {
                 if (disposed || files.level.buffer.byteLength === 0) throw error
                 worker.terminate()

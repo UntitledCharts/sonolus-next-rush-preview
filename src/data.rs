@@ -139,7 +139,7 @@ pub struct Ui {
     pub alpha: f32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Level {
     #[serde(default)]
@@ -147,7 +147,7 @@ pub struct Level {
     pub entities: Vec<LevelEntity>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 pub struct LevelEntity {
     pub name: Option<String>,
     pub archetype: String,
@@ -155,7 +155,7 @@ pub struct LevelEntity {
     pub data: Vec<Datum>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 pub struct Datum {
     pub name: String,
     pub value: Option<f32>,
