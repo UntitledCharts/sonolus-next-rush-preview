@@ -923,3 +923,48 @@ test("clips offscreen draws and preserves WebGL 1 batches at the index limit", a
         { visible: 255, offscreen: 0, bilinear: 255, batches: [], final: null },
     ])
 })
+
+test("preserves WebGL 2 texture mapping and particle tint across compact batches", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { Graphics, graphicsContext } = await import("/graphics.js")
+        const canvas = document.createElement("canvas")
+        canvas.width = canvas.height = 32
+        const context = graphicsContext(canvas)
+        const { gl } = context
+        const image = document.createElement("canvas")
+        image.width = image.height = 1
+        const paint = image.getContext("2d")
+        paint.fillStyle = "white"
+        paint.fillRect(0, 0, 1, 1)
+        const skin = { image, data: { width: 1, height: 1, sprites: [{ x: 0, y: 0, w: 1, h: 1 }] } }
+        const graphics = new Graphics(context, skin, skin, null)
+        const identity = [1, 0, 0, 0, 0, 1, 0, 0]
+        const frame = {
+            draws: [{ sprite: 0, quad: [-.9, -.8, -.75, .7, -.15, .85, -.2, -.65], alpha: 1 }],
+            particleDraws: [{ sprite: 0, quad: [.1, -.9, .1, .9, .9, .9, .9, -.9], color: [1, 0, 0], alpha: 1 }],
+            skinTransform: identity, particleTransform: identity,
+        }
+        const uploads = []
+        const bufferData = gl.bufferData.bind(gl)
+        gl.bufferData = (target, data, usage) => {
+            if (target === gl.ARRAY_BUFFER) uploads.push(data.byteLength)
+            bufferData(target, data, usage)
+        }
+        const pixel = x => {
+            const bytes = new Uint8Array(4)
+            gl.readPixels(x, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes)
+            return [...bytes]
+        }
+        const pixels = [false, true, false].map(projective => {
+            graphics.frame({ ...frame, projective }, 32, 32, 1)
+            return [pixel(8), pixel(24)]
+        })
+        const error = gl.getError()
+        graphics.dispose()
+        return { pixels, uploads, error }
+    })
+    expect(result.pixels).toEqual(Array(3).fill([[255, 255, 255, 255], [255, 0, 0, 255]]))
+    expect(result.uploads).toEqual([52, 64, 68, 64, 52, 64])
+    expect(result.error).toBe(0)
+})
