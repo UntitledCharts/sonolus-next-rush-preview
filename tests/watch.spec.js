@@ -821,3 +821,36 @@ test("clips offscreen draws and preserves WebGL 1 batches at the index limit", a
         { visible: 255, offscreen: 0, bilinear: 255, batches: [], final: null },
     ])
 })
+
+test("skips Canvas 2D triangles outside the viewport in a warped sprite", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { Graphics, graphicsContext } = await import("/graphics.js")
+        const canvas = document.createElement("canvas")
+        canvas.width = canvas.height = 64
+        const context = graphicsContext(canvas, "canvas2d")
+        const image = document.createElement("canvas")
+        image.width = image.height = 1
+        const source = image.getContext("2d")
+        source.fillStyle = "white"
+        source.fillRect(0, 0, 1, 1)
+        const graphics = new Graphics(context, {
+            image, data: { width: 1, height: 1, sprites: [{ x: 0, y: 0, w: 1, h: 1 }] },
+        }, null, null)
+        const drawImage = context.drawImage.bind(context)
+        let calls = 0
+        context.drawImage = (...args) => { calls++; drawImage(...args) }
+        graphics.frame({
+            draws: [{ sprite: 0, quad: [-6, -.9, -10, .8, .8, .85, .9, -.85], alpha: 1 }],
+            skinTransform: [1, 0, 0, 0, 0, 1, 0, 0],
+            projective: false,
+        }, 64, 64, 1)
+        const center = [...context.getImageData(32, 32, 1, 1).data]
+        const top = [...context.getImageData(32, 0, 1, 1).data]
+        graphics.dispose()
+        return { calls, center, top }
+    })
+    expect(result.calls).toBe(9)
+    expect(result.center[0]).toBeGreaterThan(200)
+    expect(result.top).toEqual([0, 0, 0, 255])
+})
