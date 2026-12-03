@@ -884,6 +884,11 @@ test("clips offscreen draws and preserves WebGL 1 batches at the index limit", a
             const context = renderer === "webgl1"
                 ? { gl: canvas.getContext("webgl", { alpha: false }), modern: false }
                 : graphicsContext(canvas, renderer)
+            if (renderer === "webgl1") {
+                const gl = context.gl
+                const getExtension = gl.getExtension.bind(gl)
+                gl.getExtension = name => name === "ANGLE_instanced_arrays" ? null : getExtension(name)
+            }
             const graphics = new Graphics(context, skin, null, null)
             const center = () => {
                 if (!("gl" in context)) return context.getImageData(16, 16, 1, 1).data[0]
@@ -924,47 +929,66 @@ test("clips offscreen draws and preserves WebGL 1 batches at the index limit", a
     ])
 })
 
-test("preserves WebGL 2 texture mapping and particle tint across compact batches", async ({ page }) => {
+test("preserves WebGL texture mapping and particle tint across compact batches", async ({ page }) => {
     await page.goto(base)
-    const result = await page.evaluate(async () => {
+    const results = await page.evaluate(async () => {
         const { Graphics, graphicsContext } = await import("/graphics.js")
-        const canvas = document.createElement("canvas")
-        canvas.width = canvas.height = 32
-        const context = graphicsContext(canvas)
-        const { gl } = context
         const image = document.createElement("canvas")
         image.width = image.height = 1
         const paint = image.getContext("2d")
         paint.fillStyle = "white"
         paint.fillRect(0, 0, 1, 1)
         const skin = { image, data: { width: 1, height: 1, sprites: [{ x: 0, y: 0, w: 1, h: 1 }] } }
-        const graphics = new Graphics(context, skin, skin, null)
         const identity = [1, 0, 0, 0, 0, 1, 0, 0]
         const frame = {
             draws: [{ sprite: 0, quad: [-.9, -.8, -.75, .7, -.15, .85, -.2, -.65], alpha: 1 }],
             particleDraws: [{ sprite: 0, quad: [.1, -.9, .1, .9, .9, .9, .9, -.9], color: [1, 0, 0], alpha: 1 }],
             skinTransform: identity, particleTransform: identity,
         }
-        const uploads = []
-        const bufferData = gl.bufferData.bind(gl)
-        gl.bufferData = (target, data, usage) => {
-            if (target === gl.ARRAY_BUFFER) uploads.push(data.byteLength)
-            bufferData(target, data, usage)
-        }
-        const pixel = x => {
-            const bytes = new Uint8Array(4)
-            gl.readPixels(x, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes)
-            return [...bytes]
-        }
-        const pixels = [false, true, false].map(projective => {
-            graphics.frame({ ...frame, projective }, 32, 32, 1)
-            return [pixel(8), pixel(24)]
+        return ["modern", "angle", "angle-no-vao", "indexed", "indexed-low-precision"].map(mode => {
+            const canvas = document.createElement("canvas")
+            canvas.width = canvas.height = 32
+            const context = mode === "modern" ? graphicsContext(canvas)
+                : { gl: canvas.getContext("webgl", { alpha: false }), modern: false }
+            const { gl } = context
+            if (mode !== "modern" && mode !== "angle") {
+                const getExtension = gl.getExtension.bind(gl)
+                gl.getExtension = name => {
+                    if (name === "OES_vertex_array_object") return null
+                    if (name === "ANGLE_instanced_arrays" && mode.startsWith("indexed")) return null
+                    return getExtension(name)
+                }
+            }
+            if (mode === "indexed-low-precision") gl.getShaderPrecisionFormat = () => null
+            const graphics = new Graphics(context, skin, skin, null)
+            const uploads = []
+            const bufferData = gl.bufferData.bind(gl)
+            gl.bufferData = (target, data, usage) => {
+                if (target === gl.ARRAY_BUFFER) uploads.push(data.byteLength)
+                bufferData(target, data, usage)
+            }
+            const pixel = x => {
+                const bytes = new Uint8Array(4)
+                gl.readPixels(x, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes)
+                return [...bytes]
+            }
+            const pixels = [false, true, false].map(projective => {
+                graphics.frame({ ...frame, projective }, 32, 32, 1)
+                return [pixel(8), pixel(24)]
+            })
+            const error = gl.getError()
+            graphics.dispose()
+            return { pixels, uploads, error }
         })
-        const error = gl.getError()
-        graphics.dispose()
-        return { pixels, uploads, error }
     })
-    expect(result.pixels).toEqual(Array(3).fill([[255, 255, 255, 255], [255, 0, 0, 255]]))
-    expect(result.uploads).toEqual([52, 64, 68, 64, 52, 64])
-    expect(result.error).toBe(0)
+    for (const result of results) {
+        expect(result.pixels).toEqual(Array(3).fill([[255, 255, 255, 255], [255, 0, 0, 255]]))
+        expect(result.error).toBe(0)
+    }
+    const instanced = [52, 64, 68, 64, 52, 64]
+    expect(results.map(({ uploads }) => uploads)).toEqual([
+        instanced, instanced, instanced,
+        [240, 128, 96, 128, 240, 128],
+        [96, 128, 96, 128, 96, 128],
+    ])
 })
