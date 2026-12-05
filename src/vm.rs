@@ -3,6 +3,7 @@ use crate::{
     math::{Ease, clamp, lerp},
     runtime::{OPTION_BLOCK, State, TEMPORARY_BLOCK},
 };
+use std::collections::HashMap;
 
 const MAX_DEPTH: usize = 256;
 pub(crate) const PROGRESS_STEP: usize = 1 << 22;
@@ -246,6 +247,8 @@ fn modulo(a: f32, b: f32) -> f32 {
 impl Program {
     pub fn new(nodes: Vec<RawNode>) -> Result<Self> {
         let count = nodes.len();
+        // Engines use about a hundred instructions across many nodes, so match each name once.
+        let mut opcodes: HashMap<String, Option<(Op, usize, usize)>> = HashMap::new();
         let mut nodes = nodes
             .into_iter()
             .enumerate()
@@ -253,7 +256,11 @@ impl Program {
                 Ok(match node {
                     RawNode::Value { value } => Node::Value(value),
                     RawNode::Call { func, args } => {
-                        let (op, min, max) = opcode(&func).ok_or_else(|| {
+                        let found = match opcodes.get(func.as_str()) {
+                            Some(&found) => found,
+                            None => *opcodes.entry(func.clone()).or_insert(opcode(&func)),
+                        };
+                        let (op, min, max) = found.ok_or_else(|| {
                             format!("Unsupported Watch instruction {func} at node {i}")
                         })?;
                         if !(min..=max).contains(&args.len()) || args.iter().any(|&x| x >= count) {
