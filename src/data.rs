@@ -1,6 +1,9 @@
 use flate2::read::GzDecoder;
-use serde::{Deserialize, de::DeserializeOwned};
-use std::{collections::HashMap, io::Read};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+};
+use std::{collections::HashMap, fmt, io::Read};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -56,15 +59,90 @@ pub struct Watch {
     pub skin: Skin,
     pub effect: Effect,
     pub particle: Particle,
+    // Only the bucket count is used.
     #[serde(default)]
-    pub buckets: Vec<serde_json::Value>,
+    pub buckets: Vec<IgnoredAny>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 pub enum RawNode {
     Value { value: f32 },
     Call { func: String, args: Vec<usize> },
+}
+
+// Watch data holds many nodes, so read each one in a single pass. An untagged enum would
+// buffer every node and then try each variant against the buffer.
+impl<'de> Deserialize<'de> for RawNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        enum Key {
+            Value,
+            Func,
+            Args,
+            Other,
+        }
+
+        impl<'de> Deserialize<'de> for Key {
+            fn deserialize<D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                struct KeyVisitor;
+
+                impl Visitor<'_> for KeyVisitor {
+                    type Value = Key;
+
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a Watch node field")
+                    }
+
+                    fn visit_str<E: de::Error>(self, key: &str) -> std::result::Result<Key, E> {
+                        Ok(match key {
+                            "value" => Key::Value,
+                            "func" => Key::Func,
+                            "args" => Key::Args,
+                            _ => Key::Other,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_identifier(KeyVisitor)
+            }
+        }
+
+        struct NodeVisitor;
+
+        impl<'de> Visitor<'de> for NodeVisitor {
+            type Value = RawNode;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a Watch node")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<RawNode, A::Error> {
+                let (mut value, mut func, mut args) = (None, None, None);
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        Key::Value => value = Some(map.next_value()?),
+                        Key::Func => func = Some(map.next_value()?),
+                        Key::Args => args = Some(map.next_value()?),
+                        Key::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                match (value, func, args) {
+                    (Some(value), _, _) => Ok(RawNode::Value { value }),
+                    (None, Some(func), Some(args)) => Ok(RawNode::Call { func, args }),
+                    _ => Err(de::Error::custom(
+                        "Watch node needs a value or a func with args",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(NodeVisitor)
+    }
 }
 
 #[derive(Deserialize)]
