@@ -96,7 +96,11 @@ Some options only matter in one mode. The panel lists an option only when it app
 
 #### Replay settings
 
-A replay with recorded options plays with them, and the panel shows them with its engine settings disabled. To watch the replay with the viewer's own Watch settings instead, turn on **Use my settings** in the panel, or call `await preview.setOverrideReplayOptions(true)`. The replay then uses the options the viewer set for Watch, except the recorded speed. The recorded options are never copied into the viewer's settings, so turning the override off goes back to the recorded options, and saving the viewer's settings never stores a replay's options. To start with the override on, pass `overrideReplayOptions: true` when creating the player.
+A replay with recorded options plays with them, and the panel shows them with its engine settings disabled. To watch the replay with the viewer's own Watch settings instead, turn on **Use my settings** in the panel, or call `await preview.setOverrideReplayOptions(true)`. The replay then uses the options the viewer set for Watch, except the recorded speed. The recorded options are never copied into the viewer's settings, so turning the override off goes back to the recorded options, and saving the viewer's settings never stores a replay's options.
+
+The viewer's choice is remembered in this browser (`localStorage`), so replays opened later start with the override on or off as they last chose. Pass `overrideReplayOptions` to decide it for a player yourself. To keep the choice in your own user settings instead, pass `rememberReplayOverride: false`, then read `preview.overrideReplayOptions` after `optionschange` and pass it back as `overrideReplayOptions`. `getReplayOverridePreference()` and `setReplayOverridePreference(enabled)` read and change the remembered choice.
+
+The panel describes the option as: *Watch replays with your own settings instead of the ones recorded in them. The replay keeps its recorded speed, and this choice is remembered for other replays.*
 
 | API | Description |
 | --- | --- |

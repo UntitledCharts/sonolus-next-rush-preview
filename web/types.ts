@@ -13,9 +13,15 @@ export interface CreateOptions {
     tapIndicators?: Partial<TapIndicators>
     /**
      * In a replay with recorded options, play it with the viewer's Watch options instead,
-     * apart from the recorded speed. Defaults to false: the replay plays as recorded.
+     * apart from the recorded speed. Defaults to the viewer's last choice, which is false until
+     * they turn it on: the replay plays as recorded.
      */
     overrideReplayOptions?: boolean
+    /**
+     * Remember the viewer's override choice in this browser, so later replays start the same way.
+     * Defaults to true. Pass false when the site stores it itself.
+     */
+    rememberReplayOverride?: boolean
     /** Marks engine options that only apply in Watch or only in replays, merged over `defaultOptionModes`. */
     optionModes?: Record<string, OptionMode>
 }

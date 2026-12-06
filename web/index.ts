@@ -9,6 +9,7 @@ import type { Translate } from "./localization.js"
 import { encodeVideo, exportHeights, exportSize, exportSupported } from "./export.js"
 import type { ExportedVideo, ExportVideoOptions } from "./export.js"
 import type { FrameData } from "./frame.js"
+import { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
 import { createSettings } from "./settings.js"
 import { defaultTapIndicators, resolveTapIndicators } from "./touches.js"
 import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators } from "./types.js"
@@ -18,6 +19,7 @@ export type { ExportedVideo, ExportVideoOptions } from "./export.js"
 export { exportHeights, exportSize, exportSupported } from "./export.js"
 export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
 export { translateEngineText } from "./localization.js"
+export { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
 
 const startTime = -2
 
@@ -64,7 +66,8 @@ function volume(value: number): number {
 
 export class WatchPreview extends EventTarget {
     static async create(canvas: HTMLCanvasElement, source: PreviewSource, {
-        worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators, overrideReplayOptions = false, optionModes,
+        worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators, overrideReplayOptions, optionModes,
+        rememberReplayOverride = true,
     }: CreateOptions = {}) {
         const bgmGain = volume(bgmVolume)
         const sfxGain = volume(sfxVolume)
@@ -75,7 +78,9 @@ export class WatchPreview extends EventTarget {
         const fixed = source.runtime?.duration
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
         player.indicators = indicators
-        player.overrideReplay = overrideReplayOptions
+        player.rememberOverride = rememberReplayOverride
+        // a replay starts the way the viewer last chose, unless the site decides
+        player.overrideReplay = overrideReplayOptions ?? (rememberReplayOverride && getReplayOverridePreference())
         player.modes = { ...defaultOptionModes, ...optionModes }
         const background = backgroundResources(source.background)
         const images = [image(source.skin?.texture), image(source.particle?.texture), image(background?.image)] as const
@@ -101,7 +106,7 @@ export class WatchPreview extends EventTarget {
                     effect: effectData && effectAudio ? { data: effectData, audio: effectAudio } : null,
                     background: backgroundData || backgroundConfiguration
                         ? { data: backgroundData, configuration: backgroundConfiguration } : undefined,
-                    runtime: { ...source.runtime, overrideReplay: overrideReplayOptions },
+                    runtime: { ...source.runtime, overrideReplay: player.overrideReplay },
                     aspect: player.aspect,
                 }, value => { if (loading) onProgress?.(Math.min(0.99, value)) })
             })
@@ -162,6 +167,7 @@ export class WatchPreview extends EventTarget {
     private userOptions: Record<string, number> = {}
     private recorded: Record<string, number> | null = null
     private overrideReplay = false
+    private rememberOverride = true
     private modes: Record<string, OptionMode> = { ...defaultOptionModes }
     private prepAudio: AudioEvent[] = []
     private exporting: AbortController | null = null
@@ -266,19 +272,23 @@ export class WatchPreview extends EventTarget {
     }
     /**
      * Plays a replay with the viewer's Watch options, apart from the recorded speed, or goes back to
-     * its recorded options. This never changes `getWatchOptions()`.
+     * its recorded options. This never changes `getWatchOptions()`. The choice is remembered for
+     * replays opened later unless the player was created with `rememberReplayOverride: false`.
      */
     async setOverrideReplayOptions(enabled: boolean): Promise<void> {
         if (!this.engine) throw new Error("The preview was disposed")
-        if (!this.recorded || enabled === this.overrideReplay) return
+        if (enabled === this.overrideReplay) return
         if (this.updatingOptions) throw new Error("Engine settings are being applied")
         this.overrideReplay = enabled
-        try {
-            await this.apply(this.effectiveOptions())
-        } catch (error) {
-            this.overrideReplay = !enabled
-            throw error
+        if (this.recorded) {
+            try {
+                await this.apply(this.effectiveOptions())
+            } catch (error) {
+                this.overrideReplay = !enabled
+                throw error
+            }
         }
+        if (this.rememberOverride) setReplayOverridePreference(enabled)
         this.dispatchEvent(new Event("optionschange"))
     }
     /** Where an option has an effect: in Watch autoplay, in replays, or both. */

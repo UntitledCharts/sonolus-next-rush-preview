@@ -1573,3 +1573,63 @@ test("exports the chart as an MP4 video with its sound track and restores the pl
     }
     await page.evaluate(() => window.player.dispose())
 })
+
+test("remembers the viewer's replay override for replays opened later", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview, getReplayOverridePreference, setReplayOverridePreference } = await import("/index.js")
+        const nodes = []
+        const value = value => nodes.push({ value }) - 1
+        const call = (func, ...args) => nodes.push({ func, args }) - 1
+        const preprocess = call("Set", value(1004), value(2), call("Get", value(2002), value(1)))
+        const json = data => new Blob([JSON.stringify(data)])
+        const source = () => ({
+            watch: json({
+                nodes, updateSpawn: value(0), archetypes: [{ name: "Note", preprocess: { index: preprocess }, imports: [] }],
+                skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+            }),
+            configuration: json({ options: [
+                { name: "#SPEED", type: "slider", def: 1, min: 0.5, max: 2, step: 0.1 },
+                { name: "Lane Count", type: "slider", def: 3, min: 1, max: 12, step: 1 },
+            ] }),
+            level: json({ entities: [{ archetype: "Note" }] }),
+            runtime: { options: { "Lane Count": 4 } },
+            replay: {
+                data: json({ duration: 3, inputOffset: 0, entities: [{ data: [] }], inputs: { entityIndex: [], judgment: [], accuracy: [] } }),
+                configuration: json({ options: [9], optionNames: ["Lane Count"] }),
+            },
+        })
+        async function open(options) {
+            const player = await WatchPreview.create(document.querySelector("canvas"), source(), { worker: false, ...options })
+            let lanes
+            player.addEventListener("frame", ({ detail }) => { lanes = detail.background[2] })
+            await player.seek(0)
+            const state = { override: player.overrideReplayOptions, lanes }
+            return { player, state }
+        }
+        const first = await open()
+        const initial = { ...first.state, stored: getReplayOverridePreference() }
+        await first.player.setOverrideReplayOptions(true)
+        first.player.dispose()
+        const second = await open()
+        const remembered = { ...second.state, stored: localStorage.getItem("sonolus-next-rush-preview:override-replay") }
+        second.player.dispose()
+        const explicit = await open({ overrideReplayOptions: false })
+        const site = explicit.state
+        explicit.player.dispose()
+        const local = await open({ rememberReplayOverride: false })
+        await local.player.setOverrideReplayOptions(false)
+        local.player.dispose()
+        const kept = getReplayOverridePreference()
+        setReplayOverridePreference(false)
+        const third = await open()
+        const off = third.state
+        third.player.dispose()
+        return { initial, remembered, site, kept, off }
+    })
+    expect(result.initial).toEqual({ override: false, lanes: 9, stored: false })
+    expect(result.remembered).toEqual({ override: true, lanes: 4, stored: "1" })
+    expect(result.site).toEqual({ override: false, lanes: 9 })
+    expect(result.kept).toBe(true)
+    expect(result.off).toEqual({ override: false, lanes: 9 })
+})

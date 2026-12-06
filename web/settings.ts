@@ -272,8 +272,14 @@ export function createSettings(player: WatchPreview, translate: Translate) {
         const input = document.createElement("input")
         input.type = "checkbox"
         input.setAttribute("part", "settings-input settings-checkbox settings-override-toggle")
+        // the description stays visible, as phones cannot show a hover title
         const note = document.createElement("div")
         note.setAttribute("part", "settings-note")
+        note.id = `sonolus-preview-override-${Math.random().toString(36).slice(2)}`
+        input.setAttribute("aria-describedby", note.id)
+        const status = document.createElement("span")
+        const hint = document.createElement("span")
+        note.append(status, hint)
         row.append(name, input)
         group.append(row, note)
         input.addEventListener("change", async () => {
@@ -294,7 +300,8 @@ export function createSettings(player: WatchPreview, translate: Translate) {
             localize(translate: Translate) {
                 name.textContent = translate("overrideReplay")
                 row.title = translate("overrideReplayHint")
-                note.textContent = translate(player.optionsLocked ? "replaySettingsLocked" : "overrideReplayHint")
+                status.textContent = player.optionsLocked ? `${translate("replaySettingsLocked")} ` : ""
+                hint.textContent = translate("overrideReplayHint")
             },
             update() { input.checked = player.overrideReplayOptions },
         }
