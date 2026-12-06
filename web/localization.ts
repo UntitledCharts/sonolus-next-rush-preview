@@ -94,7 +94,11 @@ export function translateEngineText(text: string, language: string, fallback?: s
 
 export function translator(language: string): Translate {
     const locale = language.toLowerCase().replaceAll("_", "-")
-    const base = locale.split("-")[0]
+    const [base, ...subtags] = locale.split("-")
+    // Sonolus keys Chinese text by script: zhs (Simplified) and zht (Traditional)
+    const sonolus = base === "zh"
+        ? subtags.some(tag => tag === "hant" || tag === "tw" || tag === "hk" || tag === "mo") ? "zht" : "zhs"
+        : base
     const index = languages.indexOf(base)
     const translate: Translate = (text, fallback = "") => {
         if (Object.hasOwn(terms, text)) return terms[text][index] ?? terms[text][0]
@@ -103,10 +107,13 @@ export function translator(language: string): Translate {
             try {
                 const entries = JSON.parse(text.slice(prefix.length)) as Record<string, string>
                 const translations = new Map(Object.entries(entries).map(([key, value]) => [key.toLowerCase(), value]))
-                for (const key of [locale, base, "en", "en-us", "en-gb"]) {
+                for (const key of [locale, sonolus, base, "en", "en-us", "en-gb"]) {
                     const value = translations.get(key)
                     if (typeof value === "string" && value) return value
                 }
+                // like Sonolus, any translation rather than none
+                const first = [...translations.values()].find(value => typeof value === "string" && value)
+                if (first) return first
             } catch {
                 return fallback && fallback !== text ? translate(fallback) : ""
             }
