@@ -97,6 +97,118 @@ pub struct Frame<'a> {
     pub touches: &'a [TouchDraw],
 }
 
+/// Floats before the variable sections of an encoded frame.
+pub const FRAME_HEADER: usize = 16;
+pub const DRAW_STRIDE: usize = 20;
+pub const PARTICLE_DRAW_STRIDE: usize = 13;
+pub const AUDIO_STRIDE: usize = 5;
+pub const PARTICLE_STRIDE: usize = 13;
+const EDGES: [&str; 6] = ["B", "BT", "L", "LR", "R", "T"];
+
+impl Frame<'_> {
+    /// Writes the frame as little-endian float32 values, so the page can read it without parsing
+    /// JSON or allocating objects per draw. `web/frame.ts` reads this layout.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let touch_len: usize = self.touches.iter().map(|t| 5 + t.trail.len() * 3).sum();
+        let header = [
+            1.0,
+            if self.projective { 1.0 } else { 0.0 },
+            self.draws.len() as f32,
+            self.particle_draws.len() as f32,
+            self.audio.len() as f32,
+            self.particles.len() as f32,
+            self.touches.len() as f32,
+            touch_len as f32,
+            self.background.len() as f32,
+            self.skin_transform.len() as f32,
+            self.particle_transform.len() as f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let count = FRAME_HEADER
+            + self.background.len()
+            + self.skin_transform.len()
+            + self.particle_transform.len()
+            + self.draws.len() * DRAW_STRIDE
+            + self.particle_draws.len() * PARTICLE_DRAW_STRIDE
+            + self.audio.len() * AUDIO_STRIDE
+            + self.particles.len() * PARTICLE_STRIDE
+            + touch_len;
+        out.clear();
+        out.reserve(count * 4);
+        let mut push = |values: &[f32]| {
+            for value in values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        };
+        push(&header);
+        push(self.background);
+        push(self.skin_transform);
+        push(self.particle_transform);
+        for draw in self.draws {
+            let (edge, segments, control) =
+                draw.curve
+                    .map_or((0.0, 0.0, [0.0; 4]), |(edge, segments, control)| {
+                        let code = EDGES
+                            .iter()
+                            .position(|&name| name == edge)
+                            .map_or(0, |i| i + 1);
+                        (code as f32, f32::from(segments), control)
+                    });
+            push(&[draw.sprite as f32, draw.alpha]);
+            push(&draw.quad);
+            push(&draw.z);
+            push(&[edge, segments]);
+            push(&control);
+        }
+        for draw in self.particle_draws {
+            push(&[draw.sprite as f32]);
+            push(&draw.quad);
+            push(&draw.color);
+            push(&[draw.alpha]);
+        }
+        for audio in self.audio {
+            let op = match audio.op {
+                "play" => 0.0,
+                "loop" => 1.0,
+                _ => 2.0,
+            };
+            push(&[
+                op,
+                audio.clip as f32,
+                audio.time,
+                audio.distance,
+                audio.handle,
+            ]);
+        }
+        for particle in self.particles {
+            let op = match particle.op {
+                "spawn" => 0.0,
+                "move" => 1.0,
+                _ => 2.0,
+            };
+            push(&[op, particle.effect as f32, particle.handle]);
+            push(&particle.quad);
+            push(&[particle.duration, if particle.looped { 1.0 } else { 0.0 }]);
+        }
+        for touch in self.touches {
+            push(&[
+                touch.x,
+                touch.y,
+                touch.alpha,
+                touch.scale,
+                touch.trail.len() as f32,
+            ]);
+            for point in &touch.trail {
+                push(point);
+            }
+        }
+    }
+}
+
 struct Entity {
     archetype: usize,
     memory: Vec<f32>,
@@ -496,6 +608,7 @@ pub struct Runtime {
     prep_audio: Vec<Audio>,
     haptic_times: Vec<f32>,
     option_usage: Vec<bool>,
+    recorded_options: Option<Vec<f32>>,
     spawn_ranges: Vec<SpawnRange>,
     active_entities: Vec<usize>,
     particle_system: Option<ParticleSystem>,
@@ -514,6 +627,8 @@ pub struct Metadata<'a> {
     pub audio: &'a [Audio],
     pub haptic_times: &'a [f32],
     pub option_usage: &'a [bool],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_options: Option<&'a [f32]>,
     pub touches: bool,
 }
 
@@ -598,6 +713,7 @@ impl Runtime {
             return Err("Watch memory limit exceeded".into());
         }
         let count = level.entities.len();
+        let mut recorded_options = None;
         let replay = replay
             .map(|source| -> Result<Replay> {
                 if archive.is_none() && source.name.is_some() {
@@ -614,14 +730,28 @@ impl Runtime {
                     Some(source.configuration)
                 };
                 if let Some(config) = config {
-                    let mut recorded = ReplayConfiguration::read(config)?.options(&configuration);
-                    let speed = recorded.get(SPEED).copied();
-                    recorded.extend(std::mem::take(&mut options.options));
-                    // the recorded times only line up at the recorded speed
-                    if let Some(speed) = speed {
-                        recorded.insert(SPEED.into(), speed);
+                    let recorded = ReplayConfiguration::read(config)?.options(&configuration);
+                    recorded_options = Some(
+                        configuration
+                            .options
+                            .iter()
+                            .map(|option| {
+                                recorded
+                                    .get(&option.name)
+                                    .or_else(|| options.options.get(&option.name))
+                                    .copied()
+                                    .unwrap_or(option.def)
+                            })
+                            .collect(),
+                    );
+                    if options.override_replay {
+                        // the recorded times only line up at the recorded speed
+                        if let Some(&speed) = recorded.get(SPEED) {
+                            options.options.insert(SPEED.into(), speed);
+                        }
+                    } else {
+                        options.options.extend(recorded);
                     }
-                    options.options = recorded;
                 }
                 Ok(replay)
             })
@@ -705,6 +835,7 @@ impl Runtime {
             prep_audio: Vec::new(),
             haptic_times: Vec::new(),
             option_usage,
+            recorded_options,
             spawn_ranges: Vec::new(),
             active_entities: Vec::new(),
             particle_system: None,
@@ -1027,6 +1158,28 @@ impl Runtime {
         result
     }
 
+    /// Lays the stage out again for another screen aspect ratio, as for a video export.
+    pub fn set_aspect(&mut self, aspect: f32) -> Result<()> {
+        if !aspect.is_finite() || aspect <= 0.0 {
+            return Err("Aspect ratio must be finite and positive".into());
+        }
+        let previous = self.options.aspect;
+        self.options.aspect = Some(aspect);
+        let ids: Vec<_> = self.state.entities[..self.state.level_count]
+            .iter()
+            .map(|entity| entity.archetype)
+            .collect();
+        let result = self.prepare(aspect, &ids);
+        if result.is_err() {
+            self.options.aspect = previous;
+            self.prepare(previous.unwrap_or(16.0 / 9.0), &ids)?;
+        }
+        if let Some(system) = &mut self.particle_system {
+            system.clear();
+        }
+        result
+    }
+
     pub fn metadata(&self) -> Metadata<'_> {
         Metadata {
             duration: self.duration,
@@ -1039,6 +1192,7 @@ impl Runtime {
             audio: &self.prep_audio,
             haptic_times: &self.haptic_times,
             option_usage: &self.option_usage,
+            recorded_options: self.recorded_options.as_deref(),
             touches: self.has_touches(),
         }
     }

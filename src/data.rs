@@ -45,6 +45,8 @@ pub struct Options {
     pub effect: Vec<String>,
     pub particle: Vec<String>,
     pub duration: Option<f32>,
+    // Play a replay with these options instead of its recorded ones, apart from its speed.
+    pub override_replay: bool,
 }
 
 #[derive(Deserialize)]

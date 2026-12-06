@@ -46,7 +46,7 @@ The engine lays out the stage for the canvas’s aspect ratio when the player lo
 
 Playback and the seek range start at −2 seconds. Times are in level time, as in Sonolus, where the `#SPEED` option scales every BPM, so a level at speed 2 takes half as long. The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At time `t`, the BGM plays from `t × speed + bgmOffset` at that speed. A negative BGM position delays playback until it reaches zero. The preview ends after both the BGM and chart have finished. Chart playback ends one second after its last note in autoplay and uses the recorded duration in replay mode. Set `source.runtime.duration` to use a fixed length instead. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
 
-Set `source.replay` to a Sonolus ReplayData resource or a collection package (`.scp`) to play the recorded gameplay. Use the matching Watch engine and LevelData. For a collection, supply the same LevelData as the replay's level. If the collection contains multiple replays, select one by its item name with `replay: { data: collectionFile, name: "replay-item-name" }`. A collection supplies its recorded engine options. With standalone ReplayData, you can supply those options as `replay: { data: replayData, configuration: replayConfiguration }`. Values in `source.runtime.options` take precedence, except `#SPEED`: a replay with recorded options always plays at its recorded speed, because its recorded times only line up at that speed.
+Set `source.replay` to a Sonolus ReplayData resource or a collection package (`.scp`) to play the recorded gameplay. Use the matching Watch engine and LevelData. For a collection, supply the same LevelData as the replay's level. If the collection contains multiple replays, select one by its item name with `replay: { data: collectionFile, name: "replay-item-name" }`. A collection supplies its recorded engine options. With standalone ReplayData, you can supply those options as `replay: { data: replayData, configuration: replayConfiguration }`. A replay with recorded options plays with them, and its engine settings are locked, until the viewer chooses to override them (see [Replay settings](#replay-settings)). A replay always plays at its recorded speed, because its recorded times only line up at that speed.
 
 Use `WatchPreview.create(canvas, source)` to connect your own controls. The player provides `play()`, `pause()`, and `seek(seconds)` and emits `timeupdate`, `seeked`, and `ended` events. `seek()` returns a promise that resolves once the frame at the new time is drawn, when `seeked` fires. Set engine options by name in `source.runtime.options`.
 
@@ -58,7 +58,7 @@ The player starts the worker from `worker.js` next to `index.js`. If your bundle
 
 ### Customize playback controls
 
-Style the built-in controls with CSS `::part()`. The available parts are `player`, `canvas`, `controls`, `play-toggle`, `timeline`, and `time-display`.
+Style the built-in controls with CSS `::part()`. The available parts are `player`, `canvas`, `controls`, `play-toggle`, `timeline`, `time-display`, and `time-input`. Tap the time display to type a time to jump to, as `m:ss` or in seconds.
 
 ```css
 .sonolus-next-rush-preview::part(timeline) {
@@ -87,6 +87,61 @@ Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, 
 .sonolus-next-rush-preview::part(settings-panel) { background: #262642; }
 .sonolus-next-rush-preview::part(bgm-volume) { accent-color: #f46c91; }
 ```
+
+Tap the number beside a slider to type a value instead of dragging. **Enter** or leaving the field sets it, rounded to the slider's step and range, and **Escape** cancels. The field is `::part(settings-value-input)`.
+
+#### Watch and replay options
+
+Some options only matter in one mode. The panel lists an option only when it applies to what is playing, and `preview.isOptionShown(name)` tells a custom panel the same. `preview.optionMode(name)` returns `"watch"`, `"replay"`, or `"both"`. By default, `defaultOptionModes` marks the Next RUSH options that depend on judgments, **Auto SFX** and **Vibration Mode**, as replay options, and **Auto Judgment Display** as a Watch option. Pass `optionModes` to `WatchPreview.create()` or `mountWatchPreview()` to change or add modes, for example `{ optionModes: { "My Option": "replay" } }`. Your values are merged over the defaults.
+
+#### Replay settings
+
+A replay with recorded options plays with them, and the panel shows them with its engine settings disabled. To watch the replay with the viewer's own Watch settings instead, turn on **Use my settings** in the panel, or call `await preview.setOverrideReplayOptions(true)`. The replay then uses the options the viewer set for Watch, except the recorded speed. The recorded options are never copied into the viewer's settings, so turning the override off goes back to the recorded options, and saving the viewer's settings never stores a replay's options. To start with the override on, pass `overrideReplayOptions: true` when creating the player.
+
+| API | Description |
+| --- | --- |
+| `preview.getOptions()` | The options the chart plays with now. In a locked replay, these are the recorded options. |
+| `preview.getWatchOptions()` | The viewer's own Watch options. `setOptions()` changes these, and a replay never writes to them. Save these as the viewer's settings. |
+| `preview.getRecordedOptions()` | The replay's recorded options, or `null`. |
+| `preview.isReplay` | Whether a replay is playing. |
+| `preview.optionsLocked` | `true` while a replay plays with its recorded options. `setOptions()` then stores the values and applies them once the override is on. |
+| `preview.overrideReplayOptions`, `preview.setOverrideReplayOptions(enabled)` | Read or change the override. `optionschange` fires after a change. |
+
+The override checkbox is `::part(settings-override-toggle)` inside `::part(replay-options)`.
+
+#### Theme variables
+
+Sites can restyle the built-in UI with CSS custom properties on the container or any ancestor. Each one defaults to the built-in look, so a site that sets none looks exactly as before. Existing `::part()` rules still take precedence.
+
+| Variable | Used for | Default |
+| --- | --- | --- |
+| `--sonolus-preview-accent` | Sliders, progress, links | `#93abff` |
+| `--sonolus-preview-color` | Text | `#e8eaf0` |
+| `--sonolus-preview-background` | Player background | `#12141b` |
+| `--sonolus-preview-controls-background` | Controls bar | `transparent` |
+| `--sonolus-preview-panel-background` | Settings and export panels | `#171a22` |
+| `--sonolus-preview-summary-background`, `--sonolus-preview-button-background`, `--sonolus-preview-button-color`, `--sonolus-preview-input-background` | Buttons and fields | built-in colors |
+| `--sonolus-preview-border`, `--sonolus-preview-radius`, `--sonolus-preview-panel-radius` | Borders and corners | `#525c72`, `4px`, `6px` |
+| `--sonolus-preview-font`, `--sonolus-preview-gap`, `--sonolus-preview-controls-padding`, `--sonolus-preview-error`, `--sonolus-preview-color-scheme` | Font, spacing, error text, form control scheme | built-in values |
+
+```css
+.my-site .sonolus-next-rush-preview {
+    --sonolus-preview-accent: var(--site-primary);
+    --sonolus-preview-panel-background: var(--site-surface);
+}
+```
+
+### Export video
+
+`await preview.exportVideo({ height: 1080 })` renders the whole chart with the current settings into an MP4 file at 16:9 and resolves with `{ blob, width, height, fps, codec, audio }`. Choose `height` from 480 to 2160 (`exportHeights` lists 480, 720, 1080, 1440, and 2160), and `fps` of 30 or 60. The defaults are 1080p at 60 fps. The export uses WebCodecs with the device's hardware encoder where it has one, trying H.264, HEVC, VP9, then AV1. It mixes the music and sound effects offline at 48 kHz in AAC or Opus. Frames are drawn on the player's own canvas and encoded as they are drawn, so memory stays low on phones even for 4K. The runtime works out the next frame while the current one is encoded.
+
+Playback pauses during the export, and the player returns to its position and size afterwards. Pass `onProgress` to follow progress from 0 to 1, and an `AbortSignal` as `signal`, or call `preview.cancelExport()`, to stop. The promise then rejects with an `AbortError`. `exportstart` and `exportend` fire around it, and `preview.isExporting` is true in between. `exportSupported()` tells you whether the browser can export. `audio: false` leaves out the sound track, and `bitrate` sets the video bit rate.
+
+`mountWatchPreview(container, source, { exportVideo: true })` adds an export button with a resolution and frame rate picker, progress, cancel, and download link. It is off by default so existing layouts do not change. Its parts are `export-toggle`, `export-panel`, `export-resolution`, `export-fps`, `export-progress`, `export-status`, `export-start`, `export-cancel`, and `export-download`. When an export finishes, the player dispatches `videoexport` with the result as its `detail`.
+
+### Frame events
+
+The `frame` event's `detail` reads the draws, particles, audio, and touches of the drawn frame. The runtime sends frames as packed float32 data, and these fields are built only when read, so the event costs nothing unless a listener uses it. Call `detail.toJSON()` for a plain copy to keep or send elsewhere.
 
 ### Tap indicators
 

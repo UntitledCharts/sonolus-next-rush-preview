@@ -1,7 +1,8 @@
-import { decodeWatchFrame, vm } from "./assets.js"
+import { vm } from "./assets.js"
+import { FrameData } from "./frame.js"
 import type { BackgroundConfiguration, BackgroundData, BackgroundLayout } from "./background.js"
 import type { Bridge } from "./assets.js"
-import type { AtlasData, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, TapIndicators, WatchFrame, WatchTouch } from "./types.js"
+import type { AtlasData, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, TapIndicators, WatchTouch } from "./types.js"
 
 export interface EngineFiles {
     wasm: WebAssembly.Module
@@ -35,8 +36,9 @@ export interface EngineLoad {
 export interface Engine {
     load(files: EngineFiles, progress: (value: number) => void): Promise<EngineLoad>
     setOptions(options: Record<string, number>): Promise<EngineMetadata>
+    setAspect(aspect: number): Promise<EngineMetadata>
     setTouches(settings: TapIndicators): Promise<WatchTouch[]>
-    frame(time: number, seek: boolean): Promise<WatchFrame>
+    frame(time: number, seek: boolean): Promise<FrameData>
     dispose(): void
 }
 
@@ -44,8 +46,9 @@ type Request =
     | { id: number; type: "probe"; wasm: WebAssembly.Module }
     | { id: number; type: "load"; files: Omit<EngineFiles, "wasm"> }
     | { id: number; type: "setOptions"; options: Record<string, number> }
+    | { id: number; type: "setAspect"; aspect: number }
     | { id: number; type: "setTouches"; settings: TapIndicators }
-    | { id: number; type: "frame"; time: number; seek: boolean; transferFrame?: boolean }
+    | { id: number; type: "frame"; time: number; seek: boolean }
 
 export type WorkerRequest = Request
 
@@ -104,6 +107,9 @@ export function inlineEngine(): Engine {
         },
         async setOptions(options) {
             return loaded().setOptions(options)
+        },
+        async setAspect(aspect) {
+            return loaded().setAspect(aspect)
         },
         async setTouches(settings) {
             return loaded().setTouches(settings)
@@ -194,12 +200,15 @@ export function workerEngine(worker: Worker): Engine {
         setOptions(options) {
             return fallback?.setOptions(options) ?? call<EngineMetadata>({ type: "setOptions", options })
         },
+        setAspect(aspect) {
+            return fallback?.setAspect(aspect) ?? call<EngineMetadata>({ type: "setAspect", aspect })
+        },
         setTouches(settings) {
             return fallback?.setTouches(settings) ?? call<WatchTouch[]>({ type: "setTouches", settings })
         },
         frame(time, seek) {
-            return fallback?.frame(time, seek) ?? call<WatchFrame | Uint8Array<ArrayBuffer>>({ type: "frame", time, seek, transferFrame: true })
-                .then(frame => frame instanceof Uint8Array ? decodeWatchFrame(frame) : frame)
+            return fallback?.frame(time, seek) ?? call<Uint8Array<ArrayBuffer>>({ type: "frame", time, seek })
+                .then(FrameData.from)
         },
         dispose() {
             disposed = true

@@ -185,6 +185,30 @@ mod web {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn frame_binary(time: f32, seek: i32) -> i32 {
+        let mut out = OUTPUT.take();
+        let result = runtime(|r| {
+            r.frame(time, seek != 0)?.encode(&mut out);
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                OUTPUT.set(out);
+                1
+            }
+            Err(error) => output(Err(error)),
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_aspect(aspect: f32) -> i32 {
+        output(runtime(|r| {
+            r.set_aspect(aspect)?;
+            json(r.metadata())
+        }))
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn decode_json(ptr: *const u8, len: usize) -> i32 {
         output(data::unpack(bytes(ptr, len), 32 * 1024 * 1024))
     }

@@ -11,7 +11,17 @@ export interface CreateOptions {
     bgmVolume?: number
     sfxVolume?: number
     tapIndicators?: Partial<TapIndicators>
+    /**
+     * In a replay with recorded options, play it with the viewer's Watch options instead,
+     * apart from the recorded speed. Defaults to false: the replay plays as recorded.
+     */
+    overrideReplayOptions?: boolean
+    /** Marks engine options that only apply in Watch or only in replays, merged over `defaultOptionModes`. */
+    optionModes?: Record<string, OptionMode>
 }
+
+/** Where an engine option has an effect: `watch` for autoplay only, `replay` for replays only. */
+export type OptionMode = "watch" | "replay" | "both"
 
 export type TapIndicatorSkin = "sonolus" | "thin" | "glow" | "filled" | "dot" | "solid"
 
@@ -32,6 +42,8 @@ export interface MountOptions extends CreateOptions {
     controls?: boolean
     settings?: boolean
     locale?: string
+    /** Shows a video export button where the browser can encode video. Off by default, so the controls keep their layout. */
+    exportVideo?: boolean
 }
 
 export interface AtlasSource {
@@ -69,6 +81,7 @@ export interface PreviewSource {
     background?: ResourceSource | BackgroundSource
     wasm?: ResourceSource
     runtime?: {
+        overrideReplay?: boolean
         duration?: number
         audioOffset?: number
         inputOffset?: number
@@ -144,6 +157,7 @@ export interface EngineMetadata {
     hapticTimes?: number[]
     optionUsage?: boolean[]
     replayOptions?: number[]
+    recordedOptions?: number[]
     touches?: boolean
 }
 
