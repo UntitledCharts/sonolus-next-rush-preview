@@ -33,6 +33,17 @@ export interface CreateOptions {
      * 2 with little visible difference. Defaults to no limit, the screen's own ratio.
      */
     maxPixelRatio?: number
+    /**
+     * Smooth the edges of sprites with WebGL multisampling. Phones with dense screens draw faster
+     * without it and show little difference. Defaults to true.
+     */
+    antialias?: boolean
+    /**
+     * Draw in the engine's worker with OffscreenCanvas where the browser supports it, so a busy page
+     * does not hold up frames. The page cannot read the canvas's pixels then. Defaults to true; the
+     * player draws on the page where the browser cannot draw in a worker.
+     */
+    offscreen?: boolean
     /** Marks engine options that only apply in Watch or only in replays, merged over `defaultOptionModes`. */
     optionModes?: Record<string, OptionMode>
 }
@@ -202,7 +213,7 @@ export interface ParticleAtlasData extends AtlasData {
     effects: { name: string }[]
 }
 
-export type TextureImage = ImageBitmap | HTMLImageElement | HTMLCanvasElement
+export type TextureImage = ImageBitmap | HTMLImageElement | HTMLCanvasElement | OffscreenCanvas
 
 export interface Atlas<T extends AtlasData = AtlasData> {
     data: T

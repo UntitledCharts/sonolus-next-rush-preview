@@ -2,7 +2,8 @@ import { vm } from "./assets.js"
 import { FrameData } from "./frame.js"
 import type { BackgroundConfiguration, BackgroundData, BackgroundLayout } from "./background.js"
 import type { Bridge } from "./assets.js"
-import type { AtlasData, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, TapIndicators, WatchTouch } from "./types.js"
+import type { BackgroundTexture } from "./background.js"
+import type { Atlas, AtlasData, AudioEvent, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, TapIndicators, WatchTouch } from "./types.js"
 
 export interface EngineFiles {
     wasm: WebAssembly.Module
@@ -33,6 +34,36 @@ export interface EngineLoad {
     clips: EngineClip[]
 }
 
+/** What a frame is drawn at: the canvas size in pixels, the stage aspect ratio and tap indicators. */
+export interface View {
+    width: number
+    height: number
+    aspect: number
+    indicators: TapIndicators
+}
+
+/** What a worker needs to draw on a canvas the page handed it. */
+export interface Scene {
+    canvas: OffscreenCanvas
+    renderer: "auto" | "canvas2d"
+    antialias: boolean
+    skin: Atlas | null
+    particle: Atlas | null
+    background: BackgroundTexture | null
+}
+
+/** Which kinds of canvas context a worker can create offscreen. */
+export interface OffscreenSupport {
+    gl: boolean
+    canvas2d: boolean
+}
+
+export interface ExportedFrame {
+    bitmap: ImageBitmap
+    // the sounds the frame started or stopped, which the exported sound track needs
+    audio: AudioEvent[]
+}
+
 export interface Engine {
     load(files: EngineFiles, progress: (value: number) => void): Promise<EngineLoad>
     setOptions(options: Record<string, number>): Promise<EngineMetadata>
@@ -41,6 +72,16 @@ export interface Engine {
     frame(time: number, seek: boolean): Promise<FrameData>
     /** Whether frames are worked out off the page's thread, so asking for one ahead pays off. */
     readonly concurrent: boolean
+    /** In a worker that can draw offscreen, which contexts it can draw with. */
+    readonly offscreen?: OffscreenSupport | null
+    /** Hands the worker a canvas to draw on. Resolves with the largest size it can draw. */
+    attach?(scene: Scene): Promise<number>
+    /** Works out the frame at `time` and draws it in the worker. */
+    render?(time: number, seek: boolean, view: View): Promise<FrameData>
+    /** Draws the last frame again, at another size or with tap indicators worked out again. */
+    redraw?(view: View, touches?: WatchTouch[]): Promise<void>
+    /** Works out and draws a frame of a video export, returning its picture. */
+    exportFrame?(time: number, first: boolean, view: View): Promise<ExportedFrame>
     dispose(): void
 }
 
@@ -51,6 +92,11 @@ type Request =
     | { id: number; type: "setAspect"; aspect: number }
     | { id: number; type: "setTouches"; settings: TapIndicators }
     | { id: number; type: "frame"; time: number; seek: boolean }
+    | { id: number; type: "attach"; scene: Scene }
+    | { id: number; type: "render"; time: number; seek: boolean; view: View }
+    | { id: number; type: "redraw"; view: View; touches?: WatchTouch[] }
+    | { id: number; type: "exportFrame"; time: number; first: boolean; view: View }
+    | { id: number; type: "detach" }
 
 export type WorkerRequest = Request
 
@@ -192,6 +238,7 @@ export function workerEngine(worker: Worker, keep = false): Engine {
     let fallback: Engine | undefined
     let disposed = false
     let loaded = false
+    let offscreen: OffscreenSupport | null = null
     const fail = (error: Error) => {
         failure = error
         for (const waiter of pending.values()) waiter.reject(error)
@@ -242,8 +289,8 @@ export function workerEngine(worker: Worker, keep = false): Engine {
                 const { wasm, ...resources } = files
                 let timer: ReturnType<typeof setTimeout> | undefined
                 try {
-                    await Promise.race([
-                        call({ type: "probe", wasm, moduleId: moduleId(wasm) }),
+                    offscreen = await Promise.race([
+                        call<OffscreenSupport | null>({ type: "probe", wasm, moduleId: moduleId(wasm) }),
                         new Promise<never>((_, reject) => {
                             timer = setTimeout(() => reject(new Error("The preview worker did not start")), 5000)
                         }),
@@ -280,6 +327,23 @@ export function workerEngine(worker: Worker, keep = false): Engine {
         get concurrent() {
             return !fallback
         },
+        get offscreen() {
+            return fallback ? null : offscreen
+        },
+        attach(scene) {
+            const images = [scene.skin?.image, scene.particle?.image, scene.background?.image]
+                .filter((image): image is ImageBitmap => typeof ImageBitmap === "function" && image instanceof ImageBitmap)
+            return call<number>({ type: "attach", scene }, [scene.canvas, ...images])
+        },
+        render(time, seek, view) {
+            return call<Uint8Array<ArrayBuffer>>({ type: "render", time, seek, view }).then(FrameData.from)
+        },
+        redraw(view, touches) {
+            return call<void>({ type: "redraw", view, touches })
+        },
+        exportFrame(time, first, view) {
+            return call<ExportedFrame>({ type: "exportFrame", time, first, view })
+        },
         dispose() {
             disposed = true
             fallback?.dispose()
@@ -288,6 +352,8 @@ export function workerEngine(worker: Worker, keep = false): Engine {
             worker.removeEventListener("message", onMessage)
             worker.removeEventListener("error", onError)
             worker.removeEventListener("messageerror", onMessageError)
+            // a kept worker lets go of the disposed player's canvas and textures
+            if (healthy) worker.postMessage({ type: "detach", id: ++requestIds } satisfies Request)
             if (healthy) keepWorker(worker)
             else worker.terminate()
         },

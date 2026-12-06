@@ -1,3 +1,5 @@
+import { context2d, createCanvas } from "./canvas.js"
+import type { AnyCanvas, Region } from "./canvas.js"
 import type { TapIndicators, TapIndicatorSkin, WatchTouch } from "./types.js"
 
 export const defaultTapIndicators: Readonly<TapIndicators> = Object.freeze({
@@ -206,29 +208,72 @@ function drawTrail(pen: Pen, skin: Skin, points: TrailPoint[], style: TapIndicat
     }
 }
 
+// the layer's canvas grows in steps, so moving fingers rarely resize it
+const LAYER_STEP = 64
+
 export class TouchLayer {
-    readonly canvas = document.createElement("canvas")
+    readonly canvas: AnyCanvas = createCanvas(LAYER_STEP, LAYER_STEP)
     private readonly ctx: CanvasRenderingContext2D
 
     constructor() {
-        const ctx = this.canvas.getContext("2d")
+        const ctx = context2d(this.canvas)
         if (!ctx) throw new Error("Could not create a Canvas 2D layer for tap indicators")
         this.ctx = ctx
     }
 
-    // draws in the viewport's pixels, true when the layer adds light instead of covering
-    draw(touches: readonly WatchTouch[], settings: TapIndicators, width: number, height: number, aspect: number) {
-        const { canvas, ctx } = this
-        if (canvas.width !== width || canvas.height !== height) {
-            canvas.width = width
-            canvas.height = height
-        } else {
-            ctx.clearRect(0, 0, width, height)
-        }
+    /**
+     * Draws the indicators in the viewport's pixels into a canvas that only covers them, so a phone
+     * uploads a small texture each frame instead of one the size of the screen. Returns where the
+     * canvas sits in the viewport and whether it adds light instead of covering, or null when
+     * nothing shows.
+     */
+    draw(touches: readonly WatchTouch[], settings: TapIndicators, width: number, height: number, aspect: number):
+        (Region & { additive: boolean }) | null {
         const skin = skins[settings.skin]
         const s = height / 800 * settings.size
         const px = (x: number) => (x / aspect + 1) / 2 * width
         const py = (y: number) => (1 - y) / 2 * height
+        // everything a touch draws stays within its ring, trail width and shadow
+        const trailWidth = Math.max(0, ...skin.trail.map(([half]) => half)) * s
+        const shadow = skin.glow ? 22 * s : skin.halo ? 8 * s : 0
+        let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+        for (const touch of touches) {
+            const ring = s * touch.scale
+            const pad = shadow * 2 + 6 * Math.max(s, ring) + 2
+            const reach = skin.radius * ring + pad
+            const x = px(touch.x), y = py(touch.y)
+            left = Math.min(left, x - reach)
+            right = Math.max(right, x + reach)
+            top = Math.min(top, y - reach)
+            bottom = Math.max(bottom, y + reach)
+            if (settings.trailStyle === "off") continue
+            for (const [tx, ty] of touch.trail) {
+                const ox = px(tx), oy = py(ty), r = trailWidth + pad
+                left = Math.min(left, ox - r)
+                right = Math.max(right, ox + r)
+                top = Math.min(top, oy - r)
+                bottom = Math.max(bottom, oy + r)
+            }
+        }
+        let x0 = Math.max(0, Math.floor(left)), y0 = Math.max(0, Math.floor(top))
+        const x1 = Math.min(width, Math.ceil(right)), y1 = Math.min(height, Math.ceil(bottom))
+        if (!(x1 > x0 && y1 > y0)) return null
+        const { canvas, ctx } = this
+        const w = Math.min(width, Math.ceil((x1 - x0) / LAYER_STEP) * LAYER_STEP)
+        const h = Math.min(height, Math.ceil((y1 - y0) / LAYER_STEP) * LAYER_STEP)
+        // Canvas 2D draws a shape cut by the canvas edge differently from one it draws whole, so the
+        // layer never reaches past the viewport, where a full-size layer would end.
+        x0 = Math.max(0, Math.min(x0, width - w))
+        y0 = Math.max(0, Math.min(y0, height - h))
+        if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w
+            canvas.height = h
+        } else {
+            ctx.setTransform(1, 0, 0, 1, 0, 0)
+            ctx.clearRect(0, 0, w, h)
+        }
+        // whole-pixel offsets keep every drawn pixel where it was on a full-size layer
+        ctx.setTransform(1, 0, 0, 1, -x0, -y0)
         for (const touch of touches) {
             const pen = { ctx, s, color: settings.color, outline: settings.outline, alpha: settings.opacity * touch.alpha }
             const x = px(touch.x), y = py(touch.y), ring = s * touch.scale
@@ -249,7 +294,7 @@ export class TouchLayer {
             skin.ring({ ...pen, s: ring }, x, y, ring)
             ctx.restore()
         }
-        return Boolean(skin.glow)
+        return { left: x0, top: y0, width: w, height: h, additive: Boolean(skin.glow) }
     }
 
     dispose() {

@@ -193,9 +193,8 @@ export async function encodeAudio(encoder: AudioEncoder, mix: AudioMix, start: n
 export interface FrameSource<F> {
     /** Computes the frame at `time` (level time), the first call with `first` set. Calls come in time order. */
     prepare(time: number, first: boolean): Promise<F>
-    /** Draws a prepared frame onto `canvas`. */
-    paint(frame: F): void
-    canvas: HTMLCanvasElement
+    /** Draws a prepared frame and returns its picture, read in the same task as the draw. */
+    capture(frame: F, init: VideoFrameInit): VideoFrame
     start: number
     end: number
 }
@@ -244,9 +243,7 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
             if (failure) throw failure
             const prepared: F = await next!
             next = i + 1 < total ? source.prepare(source.start + (i + 1) / fps, false) : null
-            source.paint(prepared)
-            // the frame is read from the canvas in the same task as the draw, before the browser can clear it
-            const frame = new VideoFrame(source.canvas, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) })
+            const frame = source.capture(prepared, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) })
             try {
                 video.encode(frame, { keyFrame: i % keyInterval === 0 })
             } finally {

@@ -2,17 +2,18 @@ import { bitmap, compile, read } from "./assets.js"
 import { decodeAudio, loadAudio } from "./audio.js"
 import type { Sound } from "./audio.js"
 import { inlineEngine, takeWorker, workerEngine } from "./engine.js"
-import type { Engine } from "./engine.js"
+import type { Engine, ExportedFrame, View } from "./engine.js"
 import { Graphics, graphicsContext } from "./graphics.js"
 import { languageOf, observeLanguage, translator } from "./localization.js"
 import type { Translate } from "./localization.js"
 import { encodeVideo, exportHeights, exportSize, exportSupported } from "./export.js"
+import type { FrameSource } from "./export.js"
 import type { ExportedVideo, ExportVideoOptions } from "./export.js"
 import type { FrameData } from "./frame.js"
 import { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
 import { createSettings } from "./settings.js"
 import { defaultTapIndicators, resolveTapIndicators } from "./touches.js"
-import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators } from "./types.js"
+import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TextureImage } from "./types.js"
 
 export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
 export type { ExportedVideo, ExportVideoOptions } from "./export.js"
@@ -33,6 +34,16 @@ export const defaultOptionModes: Readonly<Record<string, OptionMode>> = {
     "Auto Judgment Display": "watch",
 }
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
+
+// Whether the engine's worker can draw on this canvas: it must have a context the worker can create
+// offscreen, and every texture must be a bitmap it can be handed.
+function drawsOffscreen(canvas: HTMLCanvasElement, engine: Engine, renderer: "auto" | "canvas2d",
+    images: readonly (TextureImage | null)[]) {
+    const support = engine.offscreen
+    if (!support || !engine.attach || !engine.render || typeof canvas.transferControlToOffscreen !== "function") return false
+    if (!(renderer === "canvas2d" ? support.canvas2d : support.gl)) return false
+    return images.every(image => image === null || (typeof ImageBitmap === "function" && image instanceof ImageBitmap))
+}
 
 function previewWorker(worker: Worker | false | undefined, reuse: boolean) {
     if (worker === false || typeof Worker === "undefined") return null
@@ -73,12 +84,11 @@ function volume(value: number): number {
 export class WatchPreview extends EventTarget {
     static async create(canvas: HTMLCanvasElement, source: PreviewSource, {
         worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators, overrideReplayOptions, optionModes,
-        rememberReplayOverride = true, reuseEngine = true, maxPixelRatio,
+        rememberReplayOverride = true, reuseEngine = true, maxPixelRatio, antialias = true, offscreen = false,
     }: CreateOptions = {}) {
         const bgmGain = volume(bgmVolume)
         const sfxGain = volume(sfxVolume)
         const indicators = resolveTapIndicators(defaultTapIndicators, tapIndicators)
-        const context = graphicsContext(canvas, renderer)
         const instance = previewWorker(worker, reuseEngine)
         const engine = instance ? workerEngine(instance, reuseEngine) : inlineEngine(reuseEngine)
         const fixed = source.runtime?.duration
@@ -97,7 +107,7 @@ export class WatchPreview extends EventTarget {
         let loading = true
         try {
             player.measure()
-            player.aspect = canvas.width / canvas.height
+            player.aspect = player.pixelWidth / player.pixelHeight
             const engineReady = Promise.all([
                 compile(source.wasm ?? defaultWasm),
                 read(source.watch), read(source.level, instance !== null), read(source.configuration), read(source.rom),
@@ -128,16 +138,25 @@ export class WatchPreview extends EventTarget {
             player.audio = await loadAudio(music, loaded.clips)
             player.bgmVolume = bgmGain
             player.sfxVolume = sfxGain
-            player.graphics = new Graphics(context,
-                loaded.skin && skin ? { data: loaded.skin, image: skin } : null,
-                loaded.particle && particle ? { data: loaded.particle, image: particle } : null,
-                backgroundImage && {
+            const atlases = {
+                skin: loaded.skin && skin ? { data: loaded.skin, image: skin } : null,
+                particle: loaded.particle && particle ? { data: loaded.particle, image: particle } : null,
+                background: backgroundImage && {
                     image: backgroundImage,
                     layout: loaded.background,
-                    width: canvas.width,
-                    height: canvas.height,
+                    width: player.pixelWidth,
+                    height: player.pixelHeight,
                 },
-            )
+            }
+            const kind = renderer ?? "auto"
+            if (offscreen && drawsOffscreen(canvas, engine, kind, [skin, particle, backgroundImage])) {
+                // the worker draws from here on; the page keeps the element and only measures it
+                const target = canvas.transferControlToOffscreen()
+                player.remote = true
+                player.remoteMaxSize = await engine.attach!({ canvas: target, renderer: kind, antialias, ...atlases })
+            } else {
+                player.graphics = new Graphics(graphicsContext(canvas, kind, antialias), atlases.skin, atlases.particle, atlases.background)
+            }
             player.engineConfiguration = loaded.configuration
             const own = source.runtime?.options
             player.userOptions = Object.fromEntries(player.engineOptions.map(option => [
@@ -178,6 +197,12 @@ export class WatchPreview extends EventTarget {
     private recorded: Record<string, number> | null = null
     private overrideReplay = false
     private rememberOverride = true
+    // whether the engine's worker draws on the canvas, and the largest size it can draw
+    private remote = false
+    private remoteMaxSize = 4096
+    // the canvas size in device pixels, which the page cannot set once a worker draws on it
+    private pixelWidth = 1
+    private pixelHeight = 1
     private prefetch: { time: number; frame: Promise<FrameData> } | null = null
     // the latest time asked of the engine during playback
     private requested = -Infinity
@@ -337,10 +362,11 @@ export class WatchPreview extends EventTarget {
         this.dispatchEvent(new Event("tapindicatorschange"))
         if (!this.engine || !this.touchesRecorded) return
         const touches = await this.engine.setTouches(next)
-        if (this.disposed || this.indicators !== next || !this.graphics || !this.lastFrame || this.exporting) return
+        if (this.disposed || this.indicators !== next || !this.drawable || !this.lastFrame || this.exporting) return
         this.lastFrame = this.lastFrame.withTouches(touches)
         try {
-            this.graphics.frame(this.lastFrame, this.canvas.width, this.canvas.height, this.aspect, next)
+            if (this.remote) await this.engine.redraw!(this.view(), touches)
+            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, next)
         } catch (error) {
             reportError(this, error)
         }
@@ -428,20 +454,36 @@ export class WatchPreview extends EventTarget {
     }
     private measure() {
         const pixel = Math.min(window.devicePixelRatio || 1, this.maxPixelRatio)
-        const max = this.graphics?.maxSize ?? 4096
+        const max = this.maxDrawSize
         const width = Math.max(1, Math.min(max, Math.round(this.canvas.clientWidth * pixel)))
         const height = Math.max(1, Math.min(max, Math.round(this.canvas.clientHeight * pixel)))
-        const changed = this.canvas.width !== width || this.canvas.height !== height
-        if (changed) {
+        const changed = this.pixelWidth !== width || this.pixelHeight !== height
+            || (!this.remote && (this.canvas.width !== width || this.canvas.height !== height))
+        this.pixelWidth = width
+        this.pixelHeight = height
+        if (changed && !this.remote) {
             this.canvas.width = width
             this.canvas.height = height
         }
         return changed
     }
+    private get drawable() {
+        return Boolean(this.graphics) || this.remote
+    }
+    private get maxDrawSize() {
+        return this.graphics?.maxSize ?? (this.remote ? this.remoteMaxSize : 4096)
+    }
+    private view(width = this.pixelWidth, height = this.pixelHeight, aspect = this.aspect): View {
+        return { width, height, aspect, indicators: this.indicators }
+    }
     private resize() {
-        if (this.exporting || !this.measure() || !this.graphics || !this.lastFrame) return
+        if (this.exporting || !this.measure() || !this.drawable || !this.lastFrame) return
+        if (this.remote) {
+            this.engine?.redraw!(this.view()).catch(error => reportError(this, error))
+            return
+        }
         try {
-            this.graphics.frame(this.lastFrame, this.canvas.width, this.canvas.height, this.aspect, this.indicators)
+            this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators)
         } catch (error) {
             reportError(this, error)
         }
@@ -457,16 +499,16 @@ export class WatchPreview extends EventTarget {
         if (this.drawing) return
         this.drawing = true
         try {
-            while (this.wanted && this.engine && this.graphics && !this.disposed && !this.exporting) {
+            while (this.wanted && this.engine && this.drawable && !this.disposed && !this.exporting) {
                 const seeking = this.wantedSeek
                 const waiters = seeking ? this.seekWaiters.splice(0) : []
                 this.wanted = false
                 this.wantedSeek = false
                 try {
                     const frame = await this.nextFrame(seeking)
-                    if (this.disposed || !this.graphics) return
+                    if (this.disposed || !this.drawable) return
                     this.lastFrame = frame
-                    this.graphics.frame(frame, this.canvas.width, this.canvas.height, this.aspect, this.indicators)
+                    this.graphics?.frame(frame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators)
                     this.audio?.update(frame.audio)
                     // the frame reads its fields from the runtime's output only when a listener asks for them
                     this.dispatchEvent(new CustomEvent("frame", { detail: frame }))
@@ -483,6 +525,8 @@ export class WatchPreview extends EventTarget {
     // frame is asked for at once, so the worker works it out while this one is drawn.
     private async nextFrame(seeking: boolean): Promise<FrameData> {
         const engine = this.engine!
+        // a worker that draws shows each frame as soon as it is worked out, so it is not asked ahead
+        if (this.remote) return engine.render!(this.position, seeking, this.view())
         const prefetched = this.prefetch
         this.prefetch = null
         let time = this.position
@@ -620,14 +664,14 @@ export class WatchPreview extends EventTarget {
      * the player returns to where it was when the export finishes or is cancelled with `signal`.
      */
     async exportVideo(options: ExportVideoOptions = {}): Promise<ExportedVideo> {
-        if (!this.engine || !this.graphics) throw new Error("The preview was disposed")
+        if (!this.engine || !this.drawable) throw new Error("The preview was disposed")
         if (!exportSupported()) throw new Error("This browser cannot export video")
         if (this.exporting) throw new Error("A video is already being exported")
         if (this.updatingOptions) throw new Error("Engine settings are being applied")
         const { width, height } = exportSize(options.height ?? 1080)
         const fps = options.fps ?? 60
         if (fps !== 30 && fps !== 60) throw new RangeError("Export frame rate must be 30 or 60")
-        if (width > this.graphics.maxSize || height > this.graphics.maxSize) {
+        if (width > this.maxDrawSize || height > this.maxDrawSize) {
             throw new Error(`This device cannot draw ${width}×${height} frames`)
         }
         const controller = new AbortController()
@@ -638,6 +682,7 @@ export class WatchPreview extends EventTarget {
         const signal = controller.signal
         const engine = this.engine
         const graphics = this.graphics
+        const remote = this.remote
         const position = this.position
         this.pause()
         // wait for any frame in flight, then keep the player from drawing until the export ends
@@ -649,19 +694,39 @@ export class WatchPreview extends EventTarget {
         const events: AudioEvent[] = [...this.prepAudio]
         try {
             if (layout) this.configure(await engine.setAspect(aspect))
-            this.canvas.width = width
-            this.canvas.height = height
-            return await encodeVideo({
-                canvas: this.canvas,
+            const view = this.view(width, height, aspect)
+            if (!remote) {
+                this.canvas.width = width
+                this.canvas.height = height
+            }
+            // in a worker, each frame is drawn there and comes back as a picture
+            const source: FrameSource<FrameData | ExportedFrame> = remote ? {
+                start: startTime,
+                end: this.duration,
+                prepare: (time, first) => engine.exportFrame!(time, first, view),
+                capture: (prepared, init) => {
+                    const { bitmap, audio } = prepared as ExportedFrame
+                    events.push(...audio)
+                    try {
+                        return new VideoFrame(bitmap, init)
+                    } finally {
+                        bitmap.close()
+                    }
+                },
+            } : {
                 start: startTime,
                 end: this.duration,
                 prepare: (time, first) => engine.frame(time, first),
-                paint: frame => {
+                capture: (prepared, init) => {
+                    const frame = prepared as FrameData
                     if (this.disposed) throw new Error("The preview was disposed")
-                    graphics.frame(frame, width, height, aspect, this.indicators)
+                    graphics!.frame(frame, width, height, aspect, this.indicators)
                     for (const event of frame.audio) if (event.op !== "play") events.push(event)
+                    // read in the same task as the draw, before the browser can clear the canvas
+                    return new VideoFrame(this.canvas, init)
                 },
-            }, this.audio && options.audio !== false ? () => ({
+            }
+            return await encodeVideo(source, this.audio && options.audio !== false ? () => ({
                 music: this.audio!.musicBuffer,
                 clips: this.audio!.clips.map(clip => clip.buffer),
                 events,
@@ -759,7 +824,8 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
 
     let player: WatchPreview
     try {
-        player = await WatchPreview.create(canvas, source, options)
+        // the mounted canvas is the player's own, so the worker can draw on it where the browser allows
+        player = await WatchPreview.create(canvas, source, { ...options, offscreen: options.offscreen ?? true })
     } catch (error) {
         host.remove()
         throw error

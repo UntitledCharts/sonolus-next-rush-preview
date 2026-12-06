@@ -200,7 +200,7 @@ test("renders an npm Next RUSH chart, seeks both ways, and adapts to its contain
         const player = await mountWatchPreview(container, {
             watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
             level: "/level", skin: { data: "/skin", texture: "/atlas" },
-        }, { controls: false })
+        }, { controls: false, offscreen: false })
         const { canvas } = player
         window.player = player
         // the frame is a view of the runtime's output; toJSON gives a plain copy for the test to read
@@ -694,7 +694,7 @@ test("renders with Canvas 2D and keeps settings available when an engine reads d
         const player = await mountWatchPreview(container, {
             watch: new Blob([watchData]), configuration: "/EngineConfiguration", rom: "/EngineRom",
             level: "/level", skin: { data: "/skin", texture: "/atlas" },
-        })
+        }, { offscreen: false })
         window.canvasPlayer = player
         let draws
         player.addEventListener("frame", ({ detail }) => { draws = detail.draws })
@@ -1738,4 +1738,77 @@ test("draws at no more than the maximum pixel ratio", async ({ browser }) => {
     })
     expect(sizes).toEqual({ limited: [960, 540], native: [1440, 810] })
     await context.close()
+})
+
+test("draws in the worker on an offscreen canvas, and falls back to the page where it cannot", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        const player = await mountWatchPreview(container, source, { controls: false, exportVideo: true })
+        window.player = player
+        let frames = 0, draws = 0
+        player.addEventListener("frame", ({ detail }) => { frames++; draws = Math.max(draws, detail.draws.length) })
+        await player.seek(1.8)
+        let pageContext
+        try {
+            pageContext = player.canvas.getContext("2d") ? "available" : "none"
+        } catch (error) {
+            pageContext = error.name
+        }
+        const video = await player.exportVideo({ height: 480, fps: 30 })
+        const element = document.createElement("video")
+        element.muted = true
+        element.src = URL.createObjectURL(video.blob)
+        await new Promise(resolve => { element.onloadeddata = resolve; element.onerror = resolve })
+        element.currentTime = 4
+        await new Promise(resolve => { element.onseeked = resolve; setTimeout(resolve, 2000) })
+        const still = document.createElement("canvas")
+        still.width = 854; still.height = 480
+        const context = still.getContext("2d")
+        context.drawImage(element, 0, 0)
+        const exported = context.getImageData(0, 0, 854, 480).data.some((value, i) => i % 4 !== 3 && value > 0)
+        await player.seek(2.5)
+        container.style.width = "320px"
+        await new Promise(resolve => setTimeout(resolve, 300))
+        await player.setTapIndicators({ size: 2 })
+
+        const fallback = document.createElement("div")
+        fallback.style.cssText = "width:320px;height:180px"
+        document.body.append(fallback)
+        const inline = await mountWatchPreview(fallback, source, { controls: false, worker: false })
+        await inline.seek(1.8)
+        const gl = inline.canvas.getContext("webgl2")
+        const pixels = new Uint8Array(4 * inline.canvas.width * inline.canvas.height)
+        gl.readPixels(0, 0, inline.canvas.width, inline.canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+        const pageDrawn = pixels.some((value, i) => i % 4 !== 3 && value > 0)
+        inline.dispose()
+        fallback.remove()
+        return { frames, draws, pageContext, exported, size: [video.width, video.height], pageDrawn }
+    })
+    expect(result.pageContext).toBe("InvalidStateError")
+    expect(result.frames).toBeGreaterThan(0)
+    expect(result.draws).toBeGreaterThan(1)
+    expect(result.size).toEqual([854, 480])
+    expect(result.exported).toBe(true)
+    expect(result.pageDrawn).toBe(true)
+    // the worker's drawing reaches the page
+    const shot = await page.locator(".sonolus-next-rush-preview").first().screenshot()
+    const lit = await page.evaluate(async base64 => {
+        const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${base64}`)).blob())
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+        const context = canvas.getContext("2d")
+        context.drawImage(bitmap, 0, 0)
+        const data = context.getImageData(0, 0, bitmap.width, bitmap.height).data
+        // the stage, lanes and notes are drawn in the skin's colors, far brighter than the empty page
+        return data.filter((value, i) => i % 4 !== 3 && value > 100).length
+    }, shot.toString("base64"))
+    expect(lit).toBeGreaterThan(1000)
+    await page.evaluate(() => window.player.dispose())
 })
