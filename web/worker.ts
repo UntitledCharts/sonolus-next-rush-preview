@@ -10,6 +10,9 @@ interface WorkerScope {
 const scope = globalThis as unknown as WorkerScope
 let bridge: Bridge | null = null
 let wasm: WebAssembly.Module | null = null
+// which module the page sent, as each message brings its own copy of the same module
+let moduleId = 0
+let bridgeModule = -1
 
 function answer(id: number, run: () => unknown) {
     try {
@@ -31,15 +34,20 @@ scope.addEventListener("message", event => {
     const request = event.data
     if (request.type === "probe") {
         wasm = request.wasm
+        moduleId = request.moduleId
         answer(request.id, () => null)
     } else if (request.type === "load") {
         if (!wasm) {
             answer(request.id, () => { throw new Error("The worker has no WebAssembly module") })
             return
         }
-        startEngine({ ...request.files, wasm }, value => scope.postMessage({ type: "progress", value })).then(
+        // a worker kept from an earlier player reuses its instance and the engine read into it
+        const instance = bridge && bridgeModule === moduleId ? bridge : "new"
+        const loading = moduleId
+        startEngine({ ...request.files, wasm }, value => scope.postMessage({ type: "progress", value }), instance).then(
             started => {
                 bridge = started.bridge
+                bridgeModule = loading
                 scope.postMessage({ type: "result", id: request.id, ok: true, value: started.result })
             },
             error => scope.postMessage({

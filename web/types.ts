@@ -22,6 +22,17 @@ export interface CreateOptions {
      * Defaults to true. Pass false when the site stores it itself.
      */
     rememberReplayOverride?: boolean
+    /**
+     * Keep the engine's worker for the next player when this one is disposed, so a chart with the
+     * same engine loads without reading the engine again. A kept worker that no player takes is
+     * stopped after a minute. Defaults to true.
+     */
+    reuseEngine?: boolean
+    /**
+     * The most device pixels to draw per CSS pixel. Phones with 3× screens draw far fewer pixels at
+     * 2 with little visible difference. Defaults to no limit, the screen's own ratio.
+     */
+    maxPixelRatio?: number
     /** Marks engine options that only apply in Watch or only in replays, merged over `defaultOptionModes`. */
     optionModes?: Record<string, OptionMode>
 }

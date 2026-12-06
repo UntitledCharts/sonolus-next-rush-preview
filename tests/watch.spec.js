@@ -1633,3 +1633,109 @@ test("remembers the viewer's replay override for replays opened later", async ({
     expect(result.kept).toBe(true)
     expect(result.off).toEqual({ override: false, lanes: 9 })
 })
+
+test("reuses a disposed player's worker and engine, and keeps preprocessed states for options it returns to", async ({ page }) => {
+    await page.addInitScript(() => {
+        window.workers = []
+        window.frameRequests = []
+        const Base = window.Worker
+        window.Worker = class extends Base {
+            constructor(...args) {
+                super(...args)
+                this.terminated = false
+                window.workers.push(this)
+            }
+            postMessage(message, transfer) {
+                if (message?.type === "frame") window.frameRequests.push([message.time, message.seek])
+                return super.postMessage(message, transfer)
+            }
+            terminate() {
+                this.terminated = true
+                return super.terminate()
+            }
+        }
+    })
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        const canvas = document.querySelector("canvas")
+        async function open(options) {
+            const start = performance.now()
+            const player = await WatchPreview.create(canvas, source, options)
+            const loaded = performance.now() - start
+            let draws
+            player.addEventListener("frame", ({ detail }) => { draws = JSON.stringify(detail.draws) })
+            await player.seek(2)
+            return { player, loaded, draws: () => draws }
+        }
+        const first = await open()
+        const drawn = first.draws()
+        first.player.dispose()
+        const kept = window.workers.length === 1 && !window.workers[0].terminated
+        const provided = new Worker(new URL("/worker.js", location.href), { type: "module" })
+        const second = await open({ worker: provided })
+        const reused = { workers: window.workers.length, providedTerminated: provided.terminated, same: second.draws() === drawn }
+
+        await second.player.setOptions({ "#NOTE_SPEED": 9 })
+        await second.player.seek(2)
+        const changed = second.draws()
+        const start = performance.now()
+        await second.player.setOptions({ "#NOTE_SPEED": 6 })
+        const back = performance.now() - start
+        await second.player.seek(2)
+        const restored = second.draws() === drawn && changed !== drawn
+
+        window.frameRequests.length = 0
+        await second.player.play()
+        await new Promise(resolve => setTimeout(resolve, 600))
+        second.player.pause()
+        const playing = window.frameRequests.filter(([, seek]) => !seek).map(([time]) => time)
+        const forward = playing.every((time, i) => i === 0 || time >= playing[i - 1])
+        second.player.dispose()
+
+        const before = window.workers.length
+        const fresh = await open({ reuseEngine: false })
+        const notReused = window.workers.length === before + 1
+        fresh.player.dispose()
+        const inline = await open({ worker: false })
+        inline.player.dispose()
+        const inlineAgain = await open({ worker: false })
+        const inlineSame = inlineAgain.draws() === drawn
+        inlineAgain.player.dispose()
+        return { kept, reused, restored, back, forward, frames: playing.length, notReused, inlineSame }
+    })
+    expect(result.kept).toBe(true)
+    expect(result.reused).toEqual({ workers: 2, providedTerminated: true, same: true })
+    expect(result.restored).toBe(true)
+    expect(result.forward).toBe(true)
+    expect(result.frames).toBeGreaterThan(5)
+    expect(result.notReused).toBe(true)
+    expect(result.inlineSame).toBe(true)
+})
+
+test("draws at no more than the maximum pixel ratio", async ({ browser }) => {
+    const context = await browser.newContext({ deviceScaleFactor: 3 })
+    const page = await context.newPage()
+    await page.goto(base)
+    const sizes = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        const canvas = document.querySelector("canvas")
+        const capped = await WatchPreview.create(canvas, source, { maxPixelRatio: 2, worker: false })
+        const limited = [canvas.width, canvas.height]
+        capped.dispose()
+        const full = await WatchPreview.create(canvas, source, { worker: false })
+        const native = [canvas.width, canvas.height]
+        full.dispose()
+        return { limited, native }
+    })
+    expect(sizes).toEqual({ limited: [960, 540], native: [1440, 810] })
+    await context.close()
+})

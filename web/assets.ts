@@ -62,7 +62,9 @@ function parse<T>(bytes: Uint8Array<ArrayBuffer>): T {
 }
 
 export async function vm(module: WebAssembly.Module, progress: (value: number) => void = () => {}) {
-    const instance = await WebAssembly.instantiate(module, { env: { progress } })
+    // a reused instance reports the progress of whichever load is running
+    let report = progress
+    const instance = await WebAssembly.instantiate(module, { env: { progress: (value: number) => report(value) } })
     const exports = instance.exports as WasmExports
     function call<T>(name: Operation, args: number[], buffers: Uint8Array[], decode: (bytes: Uint8Array<ArrayBuffer>) => T): T {
         const allocations: [number, number][] = []
@@ -98,6 +100,10 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
         frameBytes: (time: number, seek: boolean) => call("frame_binary", [time, Number(seek)], [], bytes => bytes.slice()),
         json: <T>(data: Uint8Array) => call("decode_json", [], [data], parse<T>),
         clip: (archive: Uint8Array, filename: string) => call("zip_file", [], [archive, encoder.encode(filename)], bytes => bytes.slice()),
+        module,
+        onProgress(next: (value: number) => void) {
+            report = next
+        },
     }
 }
 

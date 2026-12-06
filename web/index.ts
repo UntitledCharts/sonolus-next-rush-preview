@@ -1,7 +1,7 @@
 import { bitmap, compile, read } from "./assets.js"
 import { decodeAudio, loadAudio } from "./audio.js"
 import type { Sound } from "./audio.js"
-import { inlineEngine, workerEngine } from "./engine.js"
+import { inlineEngine, takeWorker, workerEngine } from "./engine.js"
 import type { Engine } from "./engine.js"
 import { Graphics, graphicsContext } from "./graphics.js"
 import { languageOf, observeLanguage, translator } from "./localization.js"
@@ -34,8 +34,14 @@ export const defaultOptionModes: Readonly<Record<string, OptionMode>> = {
 }
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
 
-function previewWorker(worker?: Worker | false) {
+function previewWorker(worker: Worker | false | undefined, reuse: boolean) {
     if (worker === false || typeof Worker === "undefined") return null
+    // a worker kept from an earlier player already holds the engine, so it starts faster than a new one
+    const kept = reuse ? takeWorker() : null
+    if (kept) {
+        worker?.terminate()
+        return kept
+    }
     try {
         return worker ?? new Worker(new URL("./worker.js", import.meta.url), { type: "module" })
     } catch {
@@ -67,18 +73,22 @@ function volume(value: number): number {
 export class WatchPreview extends EventTarget {
     static async create(canvas: HTMLCanvasElement, source: PreviewSource, {
         worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators, overrideReplayOptions, optionModes,
-        rememberReplayOverride = true,
+        rememberReplayOverride = true, reuseEngine = true, maxPixelRatio,
     }: CreateOptions = {}) {
         const bgmGain = volume(bgmVolume)
         const sfxGain = volume(sfxVolume)
         const indicators = resolveTapIndicators(defaultTapIndicators, tapIndicators)
         const context = graphicsContext(canvas, renderer)
-        const instance = previewWorker(worker)
-        const engine = instance ? workerEngine(instance) : inlineEngine()
+        const instance = previewWorker(worker, reuseEngine)
+        const engine = instance ? workerEngine(instance, reuseEngine) : inlineEngine(reuseEngine)
         const fixed = source.runtime?.duration
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
         player.indicators = indicators
         player.rememberOverride = rememberReplayOverride
+        if (maxPixelRatio !== undefined) {
+            if (!(maxPixelRatio > 0)) throw new RangeError("maxPixelRatio must be positive")
+            player.maxPixelRatio = maxPixelRatio
+        }
         // a replay starts the way the viewer last chose, unless the site decides
         player.overrideReplay = overrideReplayOptions ?? (rememberReplayOverride && getReplayOverridePreference())
         player.modes = { ...defaultOptionModes, ...optionModes }
@@ -168,6 +178,12 @@ export class WatchPreview extends EventTarget {
     private recorded: Record<string, number> | null = null
     private overrideReplay = false
     private rememberOverride = true
+    private prefetch: { time: number; frame: Promise<FrameData> } | null = null
+    // the latest time asked of the engine during playback
+    private requested = -Infinity
+    private frameInterval = 1 / 60
+    private lastTick = 0
+    private maxPixelRatio = Infinity
     private modes: Record<string, OptionMode> = { ...defaultOptionModes }
     private prepAudio: AudioEvent[] = []
     private exporting: AbortController | null = null
@@ -411,7 +427,7 @@ export class WatchPreview extends EventTarget {
         this.audio?.setEvents(metadata.audio)
     }
     private measure() {
-        const pixel = window.devicePixelRatio || 1
+        const pixel = Math.min(window.devicePixelRatio || 1, this.maxPixelRatio)
         const max = this.graphics?.maxSize ?? 4096
         const width = Math.max(1, Math.min(max, Math.round(this.canvas.clientWidth * pixel)))
         const height = Math.max(1, Math.min(max, Math.round(this.canvas.clientHeight * pixel)))
@@ -447,7 +463,7 @@ export class WatchPreview extends EventTarget {
                 this.wanted = false
                 this.wantedSeek = false
                 try {
-                    const frame = await this.engine.frame(this.position, seeking)
+                    const frame = await this.nextFrame(seeking)
                     if (this.disposed || !this.graphics) return
                     this.lastFrame = frame
                     this.graphics.frame(frame, this.canvas.width, this.canvas.height, this.aspect, this.indicators)
@@ -463,6 +479,38 @@ export class WatchPreview extends EventTarget {
             this.drawing = false
         }
     }
+    // Asks the engine for the frame at the playback position. While playing in a worker, the next
+    // frame is asked for at once, so the worker works it out while this one is drawn.
+    private async nextFrame(seeking: boolean): Promise<FrameData> {
+        const engine = this.engine!
+        const prefetched = this.prefetch
+        this.prefetch = null
+        let time = this.position
+        let pending: Promise<FrameData>
+        if (seeking) {
+            pending = engine.frame(time, true)
+        } else if (prefetched && time <= prefetched.time + this.frameInterval / 2) {
+            // close enough, and never a step back, which the runtime would treat as a seek
+            pending = prefetched.frame
+            time = prefetched.time
+        } else {
+            if (prefetched) {
+                // playback ran past it, but the sounds it reported still play
+                this.audio?.update((await prefetched.frame).audio)
+            }
+            time = Math.max(time, this.requested)
+            pending = engine.frame(time, false)
+        }
+        this.requested = time
+        if (this.playing && engine.concurrent) {
+            const next = time + this.frameInterval
+            const frame = engine.frame(next, false)
+            frame.catch(() => undefined)
+            this.prefetch = { time: next, frame }
+            this.requested = next
+        }
+        return pending
+    }
     private rebase() {
         this.since = performance.now() - this.position * 1000
         this.audio?.start(this.position, this.bgmOffset, this.levelSpeed)
@@ -475,6 +523,7 @@ export class WatchPreview extends EventTarget {
         if (this.disposed || transition !== this.transition) return
         if (this.position >= this.duration) this.seek(startTime)
         this.playing = true
+        this.lastTick = 0
         this.rebase()
         this.holdScreen()
         document.addEventListener("visibilitychange", this.holdScreen)
@@ -501,6 +550,10 @@ export class WatchPreview extends EventTarget {
     }
     private tick = (now: number) => {
         if (!this.playing || this.disposed) return
+        // the display's frame interval, which prefetched frames are spaced by
+        const interval = (now - this.lastTick) / 1000
+        if (this.lastTick && interval > 0.004 && interval < 0.1) this.frameInterval += (interval - this.frameInterval) * 0.1
+        this.lastTick = now
         try {
             const time = this.audio?.time ?? (now - this.since) / 1000
             this.position = Math.min(this.duration, Math.max(this.position, time))

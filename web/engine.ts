@@ -39,11 +39,13 @@ export interface Engine {
     setAspect(aspect: number): Promise<EngineMetadata>
     setTouches(settings: TapIndicators): Promise<WatchTouch[]>
     frame(time: number, seek: boolean): Promise<FrameData>
+    /** Whether frames are worked out off the page's thread, so asking for one ahead pays off. */
+    readonly concurrent: boolean
     dispose(): void
 }
 
 type Request =
-    | { id: number; type: "probe"; wasm: WebAssembly.Module }
+    | { id: number; type: "probe"; wasm: WebAssembly.Module; moduleId: number }
     | { id: number; type: "load"; files: Omit<EngineFiles, "wasm"> }
     | { id: number; type: "setOptions"; options: Record<string, number> }
     | { id: number; type: "setAspect"; aspect: number }
@@ -66,8 +68,21 @@ function atlas<T extends AtlasData>(bridge: Bridge, bytes: Uint8Array | null, ke
     return data
 }
 
-export async function startEngine(files: EngineFiles, progress: (value: number) => void) {
-    const bridge = await vm(files.wasm, progress)
+// Instances kept after a player is disposed. The runtime inside keeps the last engine it read,
+// so the next chart with the same engine skips reading and compiling it.
+const idleBridges: Bridge[] = []
+
+export function keepBridge(bridge: Bridge) {
+    idleBridges.unshift(bridge)
+    idleBridges.length = Math.min(idleBridges.length, 1)
+}
+
+/** Loads a chart into `instance`, a kept instance when "pool" finds one, or a new instance. */
+export async function startEngine(files: EngineFiles, progress: (value: number) => void,
+    instance: Bridge | "pool" | "new" = "pool") {
+    const kept = instance === "pool" ? takeBridge(files.wasm) : instance === "new" ? null : instance
+    const bridge = kept ?? await vm(files.wasm, progress)
+    bridge.onProgress(progress)
     const skin = atlas<AtlasData>(bridge, files.skin, "sprites")
     const particle = atlas<ParticleAtlasData>(bridge, files.particle, "effects")
     const background = files.background && {
@@ -93,7 +108,12 @@ export async function startEngine(files: EngineFiles, progress: (value: number) 
     return { bridge, result }
 }
 
-export function inlineEngine(): Engine {
+function takeBridge(module: WebAssembly.Module) {
+    const index = idleBridges.findIndex(bridge => bridge.module === module)
+    return index < 0 ? null : idleBridges.splice(index, 1)[0]
+}
+
+export function inlineEngine(reuse = true): Engine {
     let bridge: Bridge | null = null
     const loaded = () => {
         if (!bridge) throw new Error("No Watch session loaded")
@@ -101,7 +121,7 @@ export function inlineEngine(): Engine {
     }
     return {
         async load(files, progress) {
-            const started = await startEngine(files, progress)
+            const started = await startEngine(files, progress, reuse ? "pool" : "new")
             bridge = started.bridge
             return started.result
         },
@@ -117,25 +137,67 @@ export function inlineEngine(): Engine {
         async frame(time, seek) {
             return loaded().frame(time, seek)
         },
+        concurrent: false,
         dispose() {
+            if (bridge && reuse) {
+                bridge.onProgress(() => {})
+                keepBridge(bridge)
+            }
             bridge = null
         },
     }
 }
 
-export function workerEngine(worker: Worker): Engine {
+// ids stay unique across players, so a reused worker's late answers to a disposed player are ignored
+let requestIds = 0
+let moduleCount = 0
+const moduleIds = new WeakMap<WebAssembly.Module, number>()
+function moduleId(module: WebAssembly.Module) {
+    let id = moduleIds.get(module)
+    if (id === undefined) moduleIds.set(module, id = ++moduleCount)
+    return id
+}
+
+// A worker kept after its player is disposed, with the engine it last read, for the next player.
+// Phones get its memory back if no player takes it soon.
+const IDLE_WORKER_MS = 60_000
+let idleWorker: { worker: Worker; timer: ReturnType<typeof setTimeout> } | null = null
+
+export function takeWorker() {
+    const kept = idleWorker
+    if (!kept) return null
+    clearTimeout(kept.timer)
+    idleWorker = null
+    return kept.worker
+}
+
+function keepWorker(worker: Worker) {
+    if (idleWorker) {
+        clearTimeout(idleWorker.timer)
+        idleWorker.worker.terminate()
+    }
+    const timer = setTimeout(() => {
+        if (idleWorker?.worker !== worker) return
+        idleWorker = null
+        worker.terminate()
+    }, IDLE_WORKER_MS)
+    idleWorker = { worker, timer }
+}
+
+/** Runs the engine in `worker`. With `keep`, a healthy worker is kept for the next player on dispose. */
+export function workerEngine(worker: Worker, keep = false): Engine {
     const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
-    let next = 0
     let progress: (value: number) => void = () => {}
     let failure: Error | null = null
     let fallback: Engine | undefined
     let disposed = false
+    let loaded = false
     const fail = (error: Error) => {
         failure = error
         for (const waiter of pending.values()) waiter.reject(error)
         pending.clear()
     }
-    worker.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
+    const onMessage = (event: MessageEvent<WorkerResponse>) => {
         const message = event.data
         if (message.type === "progress") {
             progress(message.value)
@@ -146,12 +208,15 @@ export function workerEngine(worker: Worker): Engine {
         pending.delete(message.id)
         if (message.ok) waiter.resolve(message.value)
         else waiter.reject(new Error(message.error))
-    })
-    worker.addEventListener("error", event => {
+    }
+    const onError = (event: ErrorEvent) => {
         event.preventDefault()
         fail(new Error(event.message || "The preview worker failed"))
-    })
-    worker.addEventListener("messageerror", () => fail(new Error("The preview worker sent an unreadable message")))
+    }
+    const onMessageError = () => fail(new Error("The preview worker sent an unreadable message"))
+    worker.addEventListener("message", onMessage)
+    worker.addEventListener("error", onError)
+    worker.addEventListener("messageerror", onMessageError)
     const call = <T>(
         request: Request extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never,
         transfer: Transferable[] = [],
@@ -161,7 +226,7 @@ export function workerEngine(worker: Worker): Engine {
                 reject(failure)
                 return
             }
-            const id = ++next
+            const id = ++requestIds
             pending.set(id, { resolve: value => resolve(value as T), reject })
             try {
                 worker.postMessage({ ...request, id }, transfer)
@@ -178,7 +243,7 @@ export function workerEngine(worker: Worker): Engine {
                 let timer: ReturnType<typeof setTimeout> | undefined
                 try {
                     await Promise.race([
-                        call({ type: "probe", wasm }),
+                        call({ type: "probe", wasm, moduleId: moduleId(wasm) }),
                         new Promise<never>((_, reject) => {
                             timer = setTimeout(() => reject(new Error("The preview worker did not start")), 5000)
                         }),
@@ -188,12 +253,14 @@ export function workerEngine(worker: Worker): Engine {
                 }
                 const transfer: Transferable[] = [files.level.buffer]
                 if (files.replay) transfer.push(files.replay.data.buffer)
-                return await call<EngineLoad>({ type: "load", files: resources }, transfer)
+                const result = await call<EngineLoad>({ type: "load", files: resources }, transfer)
+                loaded = true
+                return result
             } catch (error) {
                 if (disposed || files.level.buffer.byteLength === 0) throw error
                 worker.terminate()
                 fail(new Error("The preview worker is unavailable"))
-                fallback = inlineEngine()
+                fallback = inlineEngine(keep)
                 return fallback.load(files, report)
             }
         },
@@ -210,11 +277,19 @@ export function workerEngine(worker: Worker): Engine {
             return fallback?.frame(time, seek) ?? call<Uint8Array<ArrayBuffer>>({ type: "frame", time, seek })
                 .then(FrameData.from)
         },
+        get concurrent() {
+            return !fallback
+        },
         dispose() {
             disposed = true
             fallback?.dispose()
-            worker.terminate()
+            const healthy = keep && loaded && !failure && !fallback
             fail(new Error("The preview was disposed"))
+            worker.removeEventListener("message", onMessage)
+            worker.removeEventListener("error", onError)
+            worker.removeEventListener("messageerror", onMessageError)
+            if (healthy) keepWorker(worker)
+            else worker.terminate()
         },
     }
 }
