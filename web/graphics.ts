@@ -1,7 +1,7 @@
 import { composeBackground } from "./background.js"
 import type { BackgroundTexture } from "./background.js"
-import { CanvasSurface, QUAD_VERTICES, VERTEX_COMPONENTS } from "./canvas.js"
-import type { BatchKind, Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
+import { CanvasSurface, QUAD_VERTICES, VERTEX_COMPONENTS, context2d } from "./canvas.js"
+import type { AnyCanvas, BatchKind, Region, Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
 import { TouchLayer } from "./touches.js"
 import { DRAW_STRIDE, FrameData, PARTICLE_DRAW_STRIDE } from "./frame.js"
 import type { Atlas, AtlasData, TapIndicators, TextureImage, WatchFrame } from "./types.js"
@@ -26,7 +26,19 @@ function quadStride(layout: BatchLayout, kind: BatchKind) {
 }
 const MAX_INDEXED_QUADS = Math.floor(0xffff / QUAD_VERTICES)
 const backgroundUv: TextureRegion = [0, 1, 1, 0]
-const viewportQuad = [-1, -1, -1, 1, 1, 1, 1, -1]
+const overlayQuad = new Float64Array(8)
+// How a bilinear quad can be mapped: 0 a parallelogram, whose texture coordinates interpolate
+// exactly; 1 a quad with its top and bottom edges parallel, which needs no square root; 2 any quad.
+const quadMode = `float quadMode(vec4 first, vec4 last) {
+    vec2 e = last.zw - first.xy;
+    vec2 f = first.zw - first.xy;
+    vec2 g = last.xy - last.zw - f;
+    float size = max(length(e), length(f));
+    float bend = length(g);
+    if (bend <= size * 1e-5) return 0.0;
+    float slant = abs(e.x * f.y - e.y * f.x);
+    return abs(g.x * e.y - g.y * e.x) <= bend * length(e) * 1e-5 && slant > size * size * 1e-6 ? 1.0 : 2.0;
+}`
 const vertexInstanced = (kind: BatchKind, modern: boolean) => `#version 300 es
 ${modern ? "" : "in float cornerId;"}
 in vec4 firstPositions;
@@ -35,14 +47,17 @@ ${kind === "projective" ? "in vec4 weights;" : ""}
 in vec4 atlasBounds;
 in float opacity;
 ${kind === "particle" ? "in vec3 rgb;" : ""}
+${kind === "bilinear" ? quadMode : ""}
 flat out vec4 blTl;
 flat out vec4 trBr;
 flat out vec4 bounds;
+${kind === "bilinear" ? "flat out float mode;" : ""}
 out vec2 screen;
 out vec2 texCoord;
 out vec4 tint;
 void main() {
     int corner = ${modern ? "gl_VertexID" : "int(cornerId)"};
+    ${kind === "bilinear" ? "mode = quadMode(firstPositions, lastPositions);" : ""}
     vec2 xy = corner == 0 ? firstPositions.xy
         : corner == 1 ? firstPositions.zw
         : corner == 2 ? lastPositions.xy : lastPositions.zw;
@@ -61,9 +76,11 @@ precision highp float;
 uniform sampler2D atlas;
 in vec4 tint;
 in vec2 screen;
+in vec2 texCoord;
 flat in vec4 blTl;
 flat in vec4 trBr;
 flat in vec4 bounds;
+flat in float mode;
 out vec4 pixel;
 float cross2(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
 vec2 coordsAt(float v, vec2 e, vec2 f, vec2 g, vec2 p) {
@@ -87,8 +104,17 @@ vec2 inverseQuad() {
     }
     return clamp(uv, 0.0, 1.0);
 }
+// with the top and bottom edges parallel, v follows from one cross product
+vec2 inverseTrapezoid() {
+    vec2 e = trBr.zw - blTl.xy;
+    vec2 f = blTl.zw - blTl.xy;
+    vec2 g = trBr.xy - trBr.zw - f;
+    vec2 p = screen - blTl.xy;
+    return clamp(coordsAt(cross2(p, e) / cross2(f, e), e, f, g, p), 0.0, 1.0);
+}
 void main() {
-    vec2 uv = mix(bounds.xy, bounds.zw, inverseQuad());
+    vec2 uv = mode < 0.5 ? texCoord
+        : mix(bounds.xy, bounds.zw, mode < 1.5 ? inverseTrapezoid() : inverseQuad());
     pixel = texture(atlas, uv) * tint;
 }`
 
@@ -437,17 +463,18 @@ type WebGLContext =
     | { gl: WebGL2RenderingContext; modern: true }
     | { gl: WebGLRenderingContext; modern: false }
 
-type GraphicsContext = WebGLContext | CanvasRenderingContext2D
+export type GraphicsContext = WebGLContext | CanvasRenderingContext2D
 
-export function graphicsContext(canvas: HTMLCanvasElement, renderer: "auto" | "canvas2d" = "auto"): GraphicsContext {
+export function graphicsContext(canvas: AnyCanvas, renderer: "auto" | "canvas2d" = "auto", antialias = true): GraphicsContext {
     if (renderer === "auto") {
-        const attributes: WebGLContextAttributes = { alpha: false, antialias: true }
-        const modern = canvas.getContext("webgl2", attributes)
+        const attributes: WebGLContextAttributes = { alpha: false, antialias }
+        // the offscreen contexts draw the same way; the page's types cover both here
+        const modern = canvas.getContext("webgl2", attributes) as WebGL2RenderingContext | null
         if (modern) return { gl: modern, modern: true }
-        const gl = canvas.getContext("webgl", attributes)
+        const gl = canvas.getContext("webgl", attributes) as WebGLRenderingContext | null
         if (gl) return { gl, modern: false }
     }
-    const context = canvas.getContext("2d", { alpha: false })
+    const context = context2d(canvas, { alpha: false })
     if (!context) throw new Error("This browser could not create a WebGL or Canvas 2D context.")
     return context
 }
@@ -469,8 +496,9 @@ in vec4 atlasBounds;
 out vec4 blTl;
 out vec4 trBr;
 out vec4 bounds;
-out vec2 screen;` : `in vec2 uv;
-out vec2 texCoord;`}
+out float mode;
+out vec2 screen;` : "in vec2 uv;"}
+out vec2 texCoord;
 ${kind === "particle" ? "in vec3 rgb;" : ""}
 out vec4 tint;
 void main() {
@@ -478,7 +506,10 @@ void main() {
     ${kind === "bilinear" ? `screen = position;
     blTl = firstPositions;
     trBr = lastPositions;
-    bounds = atlasBounds;` : "texCoord = uv;"}
+    bounds = atlasBounds;
+    // without a corner index, every quad takes the full inverse
+    mode = 2.0;
+    texCoord = vec2(0.0);` : "texCoord = uv;"}
     tint = vec4(${kind === "particle" ? "rgb" : "vec3(1.0)"}, opacity);
 }`
 
@@ -699,8 +730,8 @@ class WebGLSurface implements Surface {
         }
     }
 
-    // the layer comes premultiplied from Canvas 2D and covers the viewport pixel for pixel
-    overlay(image: HTMLCanvasElement, _viewport: Viewport, additive: boolean) {
+    // the layer comes premultiplied from Canvas 2D and sits on the viewport's pixels at `region`
+    overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region) {
         const gl = this.gl
         if (!this.overlayTexture) {
             const texture = gl.createTexture()
@@ -719,8 +750,14 @@ class WebGLSurface implements Surface {
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
         this.overlaySize = size
         const batch = this.overlayBatch
+        const x0 = region.left / viewport.width * 2 - 1, x1 = (region.left + region.width) / viewport.width * 2 - 1
+        const y0 = 1 - (region.top + region.height) / viewport.height * 2, y1 = 1 - region.top / viewport.height * 2
+        overlayQuad[0] = overlayQuad[2] = x0
+        overlayQuad[4] = overlayQuad[6] = x1
+        overlayQuad[1] = overlayQuad[7] = y0
+        overlayQuad[3] = overlayQuad[5] = y1
         batch.reset("projective")
-        batch.quad(viewportQuad, ...backgroundUv, 1, 1, 1, 1, unitWeights, false)
+        batch.quad(overlayQuad, ...backgroundUv, 1, 1, 1, 1, unitWeights, false)
         gl.blendFunc(gl.ONE, additive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA)
         try {
             this.draw(texture, batch.vertices(), "projective")
@@ -831,8 +868,8 @@ export class Graphics {
         }
         if (indicators?.enabled && frame.hasTouches) {
             const layer = this.touchLayer ??= new TouchLayer()
-            const additive = layer.draw(frame.touches, indicators, viewport.width, viewport.height, aspect)
-            this.surface.overlay(layer.canvas, viewport, additive)
+            const region = layer.draw(frame.touches, indicators, viewport.width, viewport.height, aspect)
+            if (region) this.surface.overlay(layer.canvas, viewport, region.additive, region)
         }
     }
     dispose() {
