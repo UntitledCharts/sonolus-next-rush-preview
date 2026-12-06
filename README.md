@@ -58,6 +58,20 @@ The player starts the worker from `worker.js` next to `index.js`. If your bundle
 
 During playback in a worker, the player asks for the next frame while it draws the current one, so working out a frame and drawing it overlap.
 
+### Drawing in the worker
+
+`mountWatchPreview()` hands its canvas to the engine's worker with `OffscreenCanvas` where the browser supports it. The worker then draws every frame itself, so a busy page, scrolling or other scripts do not hold up playback. The page then cannot read the canvas's pixels, and the worker draws video exports and returns each picture to the page for encoding. Where the browser cannot draw in a worker, the player draws on the page as before:
+
+- older browsers without `OffscreenCanvas`, `transferControlToOffscreen()` or WebGL in workers
+- browsers that decode textures as regular images rather than bitmaps
+- `worker: false`
+
+Pass `offscreen: false` to always draw on the page. `WatchPreview.create()` draws on the page unless you pass `offscreen: true`, because a canvas can be handed to a worker only once, and your page may reuse its canvas for another player.
+
+`antialias: false` turns off WebGL multisampling, which costs phones with dense screens memory and fill rate for little visible difference. It defaults to `true`.
+
+The WebGL renderer maps a sprite's texture with a full inverse only where the sprite's shape needs one. Parallelograms take interpolated coordinates, and quads with parallel top and bottom edges, such as lanes and notes in perspective, skip the square root. Tap indicators are drawn into a layer that only covers them, so a phone uploads a small texture each frame instead of one the size of the screen.
+
 ### Customize playback controls
 
 Style the built-in controls with CSS `::part()`. The available parts are `player`, `canvas`, `controls`, `play-toggle`, `timeline`, `time-display`, and `time-input`. Tap the time display to type a time to jump to, as `m:ss` or in seconds.

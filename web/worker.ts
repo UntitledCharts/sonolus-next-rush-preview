@@ -1,6 +1,8 @@
 import type { Bridge } from "./assets.js"
 import { startEngine } from "./engine.js"
-import type { WorkerRequest, WorkerResponse } from "./engine.js"
+import type { OffscreenSupport, Scene, View, WorkerRequest, WorkerResponse } from "./engine.js"
+import { FrameData } from "./frame.js"
+import { Graphics, graphicsContext } from "./graphics.js"
 
 interface WorkerScope {
     addEventListener(type: "message", listener: (event: MessageEvent<WorkerRequest>) => void): void
@@ -14,14 +16,29 @@ let wasm: WebAssembly.Module | null = null
 let moduleId = 0
 let bridgeModule = -1
 
+// the canvas the page handed over, and the last frame drawn on it
+let surface: OffscreenCanvas | null = null
+let graphics: Graphics | null = null
+let shown: FrameData | null = null
+
+function transferables(value: unknown): Transferable[] {
+    if (value instanceof Uint8Array && value.buffer instanceof ArrayBuffer) return [value.buffer]
+    if (value && typeof value === "object" && "bitmap" in value && value.bitmap instanceof ImageBitmap) return [value.bitmap]
+    return []
+}
+
 function answer(id: number, run: () => unknown) {
+    const fail = (error: unknown) =>
+        scope.postMessage({ type: "result", id, ok: false, error: error instanceof Error ? error.message : String(error) })
     try {
         const value = run()
-        const message: WorkerResponse = { type: "result", id, ok: true, value }
-        if (value instanceof Uint8Array && value.buffer instanceof ArrayBuffer) scope.postMessage(message, [value.buffer])
-        else scope.postMessage(message)
+        if (value instanceof Promise) {
+            value.then(result => scope.postMessage({ type: "result", id, ok: true, value: result }, transferables(result)), fail)
+            return
+        }
+        scope.postMessage({ type: "result", id, ok: true, value }, transferables(value))
     } catch (error) {
-        scope.postMessage({ type: "result", id, ok: false, error: error instanceof Error ? error.message : String(error) })
+        fail(error)
     }
 }
 
@@ -30,17 +47,57 @@ function loaded() {
     return bridge
 }
 
+// whether this browser can draw from a worker, checked before the page gives its canvas away
+function offscreenSupport(): OffscreenSupport | null {
+    if (typeof OffscreenCanvas !== "function") return null
+    const works = (type: "webgl2" | "webgl" | "2d") => {
+        try {
+            const context = new OffscreenCanvas(1, 1).getContext(type)
+            if (context && "getExtension" in context) context.getExtension("WEBGL_lose_context")?.loseContext()
+            return Boolean(context)
+        } catch {
+            return false
+        }
+    }
+    return { gl: works("webgl2") || works("webgl"), canvas2d: works("2d") }
+}
+
+function detach() {
+    graphics?.dispose()
+    graphics = null
+    surface = null
+    shown = null
+}
+
+function attach(scene: Scene) {
+    detach()
+    const context = graphicsContext(scene.canvas, scene.renderer, scene.antialias)
+    graphics = new Graphics(context, scene.skin, scene.particle, scene.background)
+    surface = scene.canvas
+    return graphics.maxSize
+}
+
+function paint(frame: FrameData, view: View) {
+    if (!graphics || !surface) throw new Error("The worker has no canvas to draw on")
+    if (surface.width !== view.width || surface.height !== view.height) {
+        surface.width = view.width
+        surface.height = view.height
+    }
+    graphics.frame(frame, view.width, view.height, view.aspect, view.indicators)
+}
+
 scope.addEventListener("message", event => {
     const request = event.data
     if (request.type === "probe") {
         wasm = request.wasm
         moduleId = request.moduleId
-        answer(request.id, () => null)
+        answer(request.id, offscreenSupport)
     } else if (request.type === "load") {
         if (!wasm) {
             answer(request.id, () => { throw new Error("The worker has no WebAssembly module") })
             return
         }
+        detach()
         // a worker kept from an earlier player reuses its instance and the engine read into it
         const instance = bridge && bridgeModule === moduleId ? bridge : "new"
         const loading = moduleId
@@ -63,6 +120,39 @@ scope.addEventListener("message", event => {
         answer(request.id, () => loaded().setAspect(request.aspect))
     } else if (request.type === "setTouches") {
         answer(request.id, () => loaded().setTouches(request.settings))
+    } else if (request.type === "attach") {
+        answer(request.id, () => attach(request.scene))
+    } else if (request.type === "render") {
+        answer(request.id, () => {
+            const bytes = loaded().frameBytes(request.time, request.seek)
+            const frame = FrameData.from(bytes)
+            paint(frame, request.view)
+            shown = frame
+            // the page gets a copy for its sounds and frame listeners; this one stays for redraws
+            return bytes.slice()
+        })
+    } else if (request.type === "redraw") {
+        answer(request.id, () => {
+            if (!shown) return
+            if (request.touches) shown = shown.withTouches(request.touches)
+            paint(shown, request.view)
+        })
+    } else if (request.type === "exportFrame") {
+        answer(request.id, () => {
+            const frame = FrameData.from(loaded().frameBytes(request.time, request.first))
+            paint(frame, request.view)
+            shown = frame
+            const audio = frame.audio.filter(event => event.op !== "play")
+            try {
+                // the picture leaves the canvas without a copy, and the next frame starts afresh
+                return { bitmap: surface!.transferToImageBitmap(), audio }
+            } catch {
+                // browsers that cannot take the picture from a canvas shown on the page copy it
+                return createImageBitmap(surface!).then(bitmap => ({ bitmap, audio }))
+            }
+        })
+    } else if (request.type === "detach") {
+        detach()
     } else {
         answer(request.id, () => loaded().frameBytes(request.time, request.seek))
     }
