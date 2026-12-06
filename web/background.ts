@@ -1,3 +1,4 @@
+import { context2d, createCanvas } from "./canvas.js"
 import type { TextureImage } from "./types.js"
 
 export interface BackgroundData {
@@ -26,10 +27,8 @@ export interface BackgroundTexture {
 }
 
 function canvasLayer(width: number, height: number) {
-    const canvas = document.createElement("canvas")
-    canvas.width = width
-    canvas.height = height
-    const context = canvas.getContext("2d")
+    const canvas = createCanvas(width, height)
+    const context = context2d(canvas)
     if (!context) throw new Error("Could not compose the Sonolus background")
     return { canvas, context }
 }

@@ -7,6 +7,30 @@ export interface Viewport {
     height: number
 }
 
+/** A canvas on the page, or an offscreen one where there is no page, as in a worker. */
+export type AnyCanvas = HTMLCanvasElement | OffscreenCanvas
+
+export function createCanvas(width: number, height: number): AnyCanvas {
+    if (typeof document === "undefined") return new OffscreenCanvas(width, height)
+    const canvas = document.createElement("canvas")
+    canvas.width = width
+    canvas.height = height
+    return canvas
+}
+
+export function context2d(canvas: AnyCanvas, options?: CanvasRenderingContext2DSettings) {
+    // the offscreen context draws the same way; the page's type covers both here
+    return canvas.getContext("2d", options) as CanvasRenderingContext2D | null
+}
+
+/** Where a layer sits in the viewport, in its pixels. */
+export interface Region {
+    left: number
+    top: number
+    width: number
+    height: number
+}
+
 export type VertexArray = Float32Array<ArrayBuffer> | Float64Array<ArrayBuffer>
 
 export type BatchKind = "bilinear" | "projective" | "particle"
@@ -20,7 +44,7 @@ export interface Surface {
     readonly maxSize: number
     begin(width: number, height: number, viewport: Viewport): void
     texture(image: TextureImage, smooth?: boolean): TextureLayer
-    overlay(image: HTMLCanvasElement, viewport: Viewport, additive: boolean): void
+    overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region): void
     finish?(): void
     dispose?(): void
 }
@@ -45,16 +69,14 @@ interface Point {
 }
 
 interface ImageTile {
-    image: HTMLCanvasElement
+    image: AnyCanvas
     left: number
     top: number
 }
 
 function backingCanvas(width: number, height: number) {
-    const canvas = document.createElement("canvas")
-    canvas.width = width
-    canvas.height = height
-    const context = canvas.getContext("2d")
+    const canvas = createCanvas(width, height)
+    const context = context2d(canvas)
     if (!context) throw new Error("Could not create a Canvas 2D texture")
     return { canvas, context }
 }
@@ -77,7 +99,7 @@ function vertexAt(quad: Vertex[], u: number, v: number): Vertex {
     return { x: at("x"), y: at("y"), w: at("w"), u: at("u"), v: at("v") }
 }
 
-function drawPolygon(ctx: CanvasRenderingContext2D, image: HTMLCanvasElement, polygon: Point[]) {
+function drawPolygon(ctx: CanvasRenderingContext2D, image: AnyCanvas, polygon: Point[]) {
     const [a, b, c] = polygon
     const u1 = b.u - a.u, v1 = b.v - a.v, u2 = c.u - a.u, v2 = c.v - a.v
     const determinant = u1 * v2 - u2 * v1
@@ -163,13 +185,13 @@ export class CanvasSurface implements Surface {
         this.ctx.restore()
     }
 
-    overlay(image: HTMLCanvasElement, viewport: Viewport, additive: boolean) {
+    overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region) {
         const ctx = this.ctx
         ctx.save()
         ctx.setTransform(1, 0, 0, 1, 0, 0)
         ctx.globalAlpha = 1
         ctx.globalCompositeOperation = additive ? "lighter" : "source-over"
-        ctx.drawImage(image, viewport.left, viewport.top)
+        ctx.drawImage(image, viewport.left + region.left, viewport.top + region.top)
         ctx.restore()
     }
 
