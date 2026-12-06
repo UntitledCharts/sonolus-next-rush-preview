@@ -9,6 +9,7 @@ use crate::{
 use serde::Serialize;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::{cell::RefCell, rc::Rc};
 
 pub(crate) const OPTION_BLOCK: i32 = 2002;
 pub(crate) const TEMPORARY_BLOCK: i32 = 10000;
@@ -209,6 +210,7 @@ impl Frame<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Entity {
     archetype: usize,
     memory: Vec<f32>,
@@ -235,6 +237,7 @@ impl Entity {
     }
 }
 
+#[derive(Clone)]
 struct SpawnRange {
     first: f32,
     last: f32,
@@ -260,6 +263,7 @@ impl SpawnRange {
     }
 }
 
+#[derive(Clone)]
 struct Block {
     stride: usize,
     values: Vec<f32>,
@@ -593,8 +597,60 @@ impl State {
     }
 }
 
+// The state preprocessing leaves, kept so that going back to earlier options or an earlier
+// aspect ratio, as a replay's override and a video export do, skips preprocessing.
+struct Prepared {
+    key: Vec<u32>,
+    globals: IdMap<Vec<f32>>,
+    level_options: Vec<f32>,
+    timing: Timing,
+    touch_scale: [f32; 2],
+    entities: Vec<Entity>,
+    arrays: [Block; 7],
+    spawn_ranges: Vec<SpawnRange>,
+    prep_audio: Vec<Audio>,
+    haptic_times: Vec<f32>,
+    duration: f32,
+    handles: (u32, u32),
+    random_state: u32,
+}
+
+const PREPARED_CACHE: usize = 2;
+
+// The last engine read, so loading another chart with it skips reading and compiling it again.
+struct ParsedEngine {
+    bytes: Vec<u8>,
+    program: Rc<Program>,
+    watch: Watch,
+}
+
+thread_local! {
+    static ENGINE: RefCell<Option<ParsedEngine>> = const { RefCell::new(None) };
+}
+
+fn parse_engine(bytes: &[u8]) -> Result<(Rc<Program>, Watch)> {
+    let cached = ENGINE.with_borrow(|engine| {
+        engine
+            .as_ref()
+            .filter(|engine| engine.bytes == bytes)
+            .map(|engine| (engine.program.clone(), engine.watch.clone()))
+    });
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let mut watch = data::watch(bytes, MAX_JSON).map_err(|e| format!("EngineWatchData: {e}"))?;
+    let program = Rc::new(Program::new(std::mem::take(&mut watch.nodes))?);
+    ENGINE.set(Some(ParsedEngine {
+        bytes: bytes.to_vec(),
+        program: program.clone(),
+        watch: watch.clone(),
+    }));
+    Ok((program, watch))
+}
+
 pub struct Runtime {
-    program: Program,
+    prepared: Vec<Prepared>,
+    program: Rc<Program>,
     state: State,
     archetypes: Vec<Archetype>,
     update_spawn: usize,
@@ -669,8 +725,7 @@ impl Runtime {
         options: &[u8],
         replay: Option<ReplaySource<'_>>,
     ) -> Result<Self> {
-        let mut watch: Watch =
-            data::watch(watch, MAX_JSON).map_err(|e| format!("EngineWatchData: {e}"))?;
+        let (program, mut watch) = parse_engine(watch)?;
         let level: Level =
             data::json(level_bytes, MAX_JSON).map_err(|e| format!("LevelData: {e}"))?;
         let archive = replay
@@ -815,12 +870,12 @@ impl Runtime {
         if ids.contains(&inactive) {
             watch.archetypes.push(Archetype::default());
         }
-        let program = Program::new(watch.nodes)?;
         let mut option_usage = program.option_usage(configuration.options.len());
         if let Some(speed) = configuration.options.iter().position(|o| o.name == SPEED) {
             option_usage[speed] = true;
         }
         let mut runtime = Self {
+            prepared: Vec::new(),
             program,
             state,
             archetypes: watch.archetypes,
@@ -847,10 +902,90 @@ impl Runtime {
         Ok(runtime)
     }
 
+    // everything preprocessing reads that can change after the chart is loaded
+    fn prepare_key(&self, aspect: f32) -> Vec<u32> {
+        let mut key = vec![
+            aspect.to_bits(),
+            self.options.audio_offset.to_bits(),
+            self.options.input_offset.to_bits(),
+            self.options.duration.map_or(u32::MAX, f32::to_bits),
+            u32::from(self.options.duration.is_some()),
+        ];
+        key.extend(self.configuration.options.iter().map(|o| {
+            self.options
+                .options
+                .get(&o.name)
+                .unwrap_or(&o.def)
+                .to_bits()
+        }));
+        key
+    }
+
     fn prepare(&mut self, aspect: f32, ids: &[usize]) -> Result<()> {
         if !aspect.is_finite() || aspect <= 0.0 {
             return Err("Aspect ratio must be finite and positive".into());
         }
+        let key = self.prepare_key(aspect);
+        if let Some(index) = self
+            .prepared
+            .iter()
+            .position(|prepared| prepared.key == key)
+        {
+            let prepared = self.prepared.remove(index);
+            self.restore(&prepared);
+            self.prepared.push(prepared);
+            return Ok(());
+        }
+        self.preprocess(aspect, ids)?;
+        if self.prepared.len() >= PREPARED_CACHE {
+            self.prepared.remove(0);
+        }
+        let state = &self.state;
+        self.prepared.push(Prepared {
+            key,
+            globals: state.globals.clone(),
+            level_options: state.level_options.clone(),
+            timing: state.timing.clone(),
+            touch_scale: self.touch_scale,
+            entities: state.entities.clone(),
+            arrays: state.arrays.clone(),
+            spawn_ranges: self.spawn_ranges.clone(),
+            prep_audio: self.prep_audio.clone(),
+            haptic_times: self.haptic_times.clone(),
+            duration: self.duration,
+            handles: (state.audio_handle, state.particle_handle),
+            random_state: state.random_state,
+        });
+        Ok(())
+    }
+
+    // puts the state back as preprocessing left it, before any frame ran
+    fn restore(&mut self, prepared: &Prepared) {
+        let state = &mut self.state;
+        state.globals.clone_from(&prepared.globals);
+        state.update_values = [0.0; 4];
+        state.level_options.clone_from(&prepared.level_options);
+        state.timing = prepared.timing.clone();
+        state.entities.clone_from(&prepared.entities);
+        state.arrays.clone_from(&prepared.arrays);
+        state.pending.clear();
+        state.audio.clear();
+        state.particles.clear();
+        state.draws.clear();
+        (state.audio_handle, state.particle_handle) = prepared.handles;
+        state.random_state = prepared.random_state;
+        state.loaded = 0;
+        state.load_estimate = 0;
+        self.touch_scale = prepared.touch_scale;
+        self.spawn_ranges.clone_from(&prepared.spawn_ranges);
+        self.active_entities.clear();
+        self.prep_audio.clone_from(&prepared.prep_audio);
+        self.haptic_times.clone_from(&prepared.haptic_times);
+        self.duration = prepared.duration;
+        self.last_time = None;
+    }
+
+    fn preprocess(&mut self, aspect: f32, ids: &[usize]) -> Result<()> {
         let state = &mut self.state;
         for id in [2003, 5000, 5001] {
             state

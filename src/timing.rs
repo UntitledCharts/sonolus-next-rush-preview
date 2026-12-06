@@ -1,11 +1,12 @@
 use crate::data::{Archetype, Level, Result};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Timing {
     bpms: Vec<Section>,
     scales: Vec<Section>,
 }
 
+#[derive(Clone)]
 struct Section {
     start: f64,
     value: f32,

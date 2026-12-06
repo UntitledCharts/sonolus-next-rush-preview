@@ -325,7 +325,7 @@ pub struct Options {
     pub override_replay: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Watch {
     pub nodes: Vec<RawNode>,
@@ -342,6 +342,7 @@ pub struct Watch {
     pub buckets: Vec<IgnoredAny>,
 }
 
+#[derive(Clone)]
 pub enum RawNode {
     Value { value: f32 },
     // shared, as an engine uses about a hundred instruction names across many nodes
@@ -427,30 +428,30 @@ impl<'de> Deserialize<'de> for RawNode {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Skin {
     pub sprites: Vec<Resource>,
     #[serde(default, rename = "renderMode")]
     pub render_mode: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Effect {
     pub clips: Vec<Resource>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Particle {
     pub effects: Vec<Resource>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Resource {
     pub id: i32,
     pub name: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Archetype {
     pub name: String,
@@ -472,7 +473,7 @@ pub struct Callback {
     pub order: f32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Import {
     pub name: String,
     pub index: usize,

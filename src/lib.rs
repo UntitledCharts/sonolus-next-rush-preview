@@ -100,6 +100,8 @@ mod web {
         pp: *const u8,
         pn: usize,
     ) -> i32 {
+        // the previous chart goes first, so two never take memory at once
+        RUNTIME.set(None);
         install(
             Runtime::new(
                 bytes(wp, wn),
@@ -133,6 +135,7 @@ mod web {
         np: *const u8,
         nl: usize,
     ) -> i32 {
+        RUNTIME.set(None);
         let runtime = (|| {
             let name = if nl == 0 {
                 None
