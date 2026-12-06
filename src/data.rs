@@ -3,7 +3,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
-use std::{collections::HashMap, fmt, io::Read};
+use std::{collections::HashMap, fmt, io::Read, rc::Rc};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -21,6 +21,282 @@ pub fn unpack(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
         return Ok(bytes.to_vec());
     }
     Err("Resource exceeds its decoded size limit".into())
+}
+
+/// Reads EngineWatchData. Its node list is most of the file, so it is scanned by hand when it is
+/// written plainly; anything unusual in it is left to serde, which reads it exactly as before.
+pub fn watch(bytes: &[u8], limit: usize) -> Result<Watch> {
+    let unpacked;
+    let plain = if bytes.starts_with(&[0x1f, 0x8b]) {
+        unpacked = unpack(bytes, limit)?;
+        &unpacked[..]
+    } else if bytes.len() <= limit {
+        bytes
+    } else {
+        return Err("JSON exceeds its decoded size limit".into());
+    };
+    if let Some((start, end, nodes)) = scan::watch_nodes(plain) {
+        // the rest of the document is read as before, with an empty node list in place
+        let mut rest = Vec::with_capacity(plain.len() - (end - start) + 2);
+        rest.extend_from_slice(&plain[..start]);
+        rest.extend_from_slice(b"[]");
+        rest.extend_from_slice(&plain[end..]);
+        let mut watch: Watch = serde_json::from_slice(&rest).map_err(|e| e.to_string())?;
+        watch.nodes = nodes;
+        return Ok(watch);
+    }
+    serde_json::from_slice(plain).map_err(|e| e.to_string())
+}
+
+mod scan {
+    use super::RawNode;
+    use std::{collections::HashMap, rc::Rc};
+
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+
+    impl<'a> Scanner<'a> {
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.at).copied()
+        }
+
+        fn space(&mut self) {
+            while let Some(b' ' | b'\n' | b'\r' | b'\t') = self.peek() {
+                self.at += 1;
+            }
+        }
+
+        fn eat(&mut self, byte: u8) -> Option<()> {
+            self.space();
+            (self.peek()? == byte).then(|| self.at += 1)
+        }
+
+        // a string without escapes or control characters, as engines write names
+        fn plain_string(&mut self) -> Option<&'a [u8]> {
+            self.eat(b'"')?;
+            let start = self.at;
+            loop {
+                match self.peek()? {
+                    b'"' => break,
+                    b'\\' | 0..0x20 => return None,
+                    _ => self.at += 1,
+                }
+            }
+            self.at += 1;
+            Some(&self.bytes[start..self.at - 1])
+        }
+
+        fn any_string(&mut self) -> Option<()> {
+            self.at += 1;
+            loop {
+                match self.peek()? {
+                    b'"' => break,
+                    b'\\' => self.at += 2,
+                    _ => self.at += 1,
+                }
+            }
+            self.at += 1;
+            Some(())
+        }
+
+        // skips any JSON value, leaving its checks to serde
+        fn skip(&mut self) -> Option<()> {
+            self.space();
+            match self.peek()? {
+                b'"' => self.any_string(),
+                b'{' | b'[' => {
+                    let mut depth = 0usize;
+                    loop {
+                        match self.peek()? {
+                            b'"' => {
+                                self.any_string()?;
+                                continue;
+                            }
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    self.at += 1;
+                                    return Some(());
+                                }
+                            }
+                            _ => (),
+                        }
+                        self.at += 1;
+                    }
+                }
+                _ => {
+                    while let Some(byte) = self.peek() {
+                        if matches!(byte, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
+                            break;
+                        }
+                        self.at += 1;
+                    }
+                    Some(())
+                }
+            }
+        }
+
+        fn number(&mut self) -> Option<&'a [u8]> {
+            self.space();
+            let start = self.at;
+            while let Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') = self.peek() {
+                self.at += 1;
+            }
+            (self.at > start).then(|| &self.bytes[start..self.at])
+        }
+
+        // the f32 serde would read: small integers directly, anything else through serde_json
+        fn float(&mut self) -> Option<f32> {
+            let text = self.number()?;
+            let (negative, digits) = match text {
+                [b'-', rest @ ..] => (true, rest),
+                _ => (false, text),
+            };
+            if (1..=7).contains(&digits.len())
+                && digits.iter().all(u8::is_ascii_digit)
+                && (digits.len() == 1 || digits[0] != b'0')
+            {
+                // serde keeps the sign of -0
+                let value = digits
+                    .iter()
+                    .fold(0i64, |n, d| n * 10 + i64::from(d - b'0'))
+                    as f32;
+                return Some(if negative { -value } else { value });
+            }
+            serde_json::from_slice::<f32>(text).ok()
+        }
+
+        fn index(&mut self) -> Option<usize> {
+            let text = self.number()?;
+            if text.is_empty() || text.len() > 15 || !text.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            if text.len() > 1 && text[0] == b'0' {
+                return None;
+            }
+            Some(
+                text.iter()
+                    .fold(0usize, |n, d| n * 10 + usize::from(d - b'0')),
+            )
+        }
+
+        fn node(&mut self, names: &mut HashMap<&'a [u8], Rc<str>>) -> Option<RawNode> {
+            self.eat(b'{')?;
+            let (mut value, mut func, mut args) = (None, None, None::<Vec<usize>>);
+            self.space();
+            if self.peek()? != b'}' {
+                loop {
+                    let key = self.plain_string()?;
+                    self.eat(b':')?;
+                    match key {
+                        b"value" => value = Some(self.float()?),
+                        b"func" => {
+                            let name = self.plain_string()?;
+                            let name = match names.get(name) {
+                                Some(name) => name.clone(),
+                                None => {
+                                    let shared: Rc<str> = std::str::from_utf8(name).ok()?.into();
+                                    names.insert(name, shared.clone());
+                                    shared
+                                }
+                            };
+                            func = Some(name);
+                        }
+                        b"args" => {
+                            let mut list = Vec::new();
+                            self.eat(b'[')?;
+                            self.space();
+                            if self.peek()? == b']' {
+                                self.at += 1;
+                            } else {
+                                loop {
+                                    list.push(self.index()?);
+                                    self.space();
+                                    match self.peek()? {
+                                        b',' => self.at += 1,
+                                        b']' => {
+                                            self.at += 1;
+                                            break;
+                                        }
+                                        _ => return None,
+                                    }
+                                }
+                            }
+                            args = Some(list);
+                        }
+                        _ => self.skip()?,
+                    }
+                    self.space();
+                    match self.peek()? {
+                        b',' => self.at += 1,
+                        b'}' => break,
+                        _ => return None,
+                    }
+                }
+            }
+            self.at += 1;
+            match (value, func, args) {
+                (Some(value), _, _) => Some(RawNode::Value { value }),
+                (None, Some(func), Some(args)) => Some(RawNode::Call { func, args }),
+                _ => None,
+            }
+        }
+    }
+
+    /// Finds the top-level `nodes` array and reads it, returning where it starts and ends.
+    pub(super) fn watch_nodes(bytes: &[u8]) -> Option<(usize, usize, Vec<RawNode>)> {
+        let mut scanner = Scanner { bytes, at: 0 };
+        let mut names = HashMap::new();
+        let mut found = None;
+        scanner.eat(b'{')?;
+        scanner.space();
+        if scanner.peek()? == b'}' {
+            return None;
+        }
+        loop {
+            let key = scanner.plain_string()?;
+            scanner.eat(b':')?;
+            if key == b"nodes" {
+                if found.is_some() {
+                    return None;
+                }
+                scanner.space();
+                let start = scanner.at;
+                scanner.eat(b'[')?;
+                let mut nodes = Vec::new();
+                scanner.space();
+                if scanner.peek()? == b']' {
+                    scanner.at += 1;
+                } else {
+                    loop {
+                        nodes.push(scanner.node(&mut names)?);
+                        scanner.space();
+                        match scanner.peek()? {
+                            b',' => scanner.at += 1,
+                            b']' => {
+                                scanner.at += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                found = Some((start, scanner.at, nodes));
+            } else {
+                scanner.skip()?;
+            }
+            scanner.space();
+            match scanner.peek()? {
+                b',' => scanner.at += 1,
+                b'}' => break,
+                _ => return None,
+            }
+        }
+        found
+    }
 }
 
 pub fn json<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T> {
@@ -68,7 +344,8 @@ pub struct Watch {
 
 pub enum RawNode {
     Value { value: f32 },
-    Call { func: String, args: Vec<usize> },
+    // shared, as an engine uses about a hundred instruction names across many nodes
+    Call { func: Rc<str>, args: Vec<usize> },
 }
 
 // Watch data holds many nodes, so read each one in a single pass. An untagged enum would
@@ -122,7 +399,7 @@ impl<'de> Deserialize<'de> for RawNode {
                 self,
                 mut map: A,
             ) -> std::result::Result<RawNode, A::Error> {
-                let (mut value, mut func, mut args) = (None, None, None);
+                let (mut value, mut func, mut args) = (None, None::<String>, None);
                 while let Some(key) = map.next_key()? {
                     match key {
                         Key::Value => value = Some(map.next_value()?),
@@ -135,7 +412,10 @@ impl<'de> Deserialize<'de> for RawNode {
                 }
                 match (value, func, args) {
                     (Some(value), _, _) => Ok(RawNode::Value { value }),
-                    (None, Some(func), Some(args)) => Ok(RawNode::Call { func, args }),
+                    (None, Some(func), Some(args)) => Ok(RawNode::Call {
+                        func: Rc::<str>::from(func),
+                        args,
+                    }),
                     _ => Err(de::Error::custom(
                         "Watch node needs a value or a func with args",
                     )),
@@ -264,5 +544,77 @@ impl UiConfiguration {
             self.secondary_metric_visibility.as_ref(),
             self.progress_visibility.as_ref(),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn describe(nodes: &[RawNode]) -> Vec<String> {
+        nodes
+            .iter()
+            .map(|node| match node {
+                RawNode::Value { value } => format!("v{:08x}", value.to_bits()),
+                RawNode::Call { func, args } => format!("{func}{args:?}"),
+            })
+            .collect()
+    }
+
+    fn both(
+        text: &str,
+    ) -> (
+        Option<Vec<String>>,
+        std::result::Result<Vec<String>, String>,
+    ) {
+        let fast = scan::watch_nodes(text.as_bytes()).map(|(_, _, nodes)| describe(&nodes));
+        #[derive(Deserialize)]
+        struct Nodes {
+            nodes: Vec<RawNode>,
+        }
+        let slow = serde_json::from_str::<Nodes>(text)
+            .map(|watch| describe(&watch.nodes))
+            .map_err(|e| e.to_string());
+        (fast, slow)
+    }
+
+    #[test]
+    fn scanned_nodes_match_serde() {
+        let text = r#" { "a": {"nodes": [1, "x\"]"]}, "nodes" : [
+            {"value": 1}, {"value": -0}, {"value": -2.5e-3}, {"value": 16777217}, {"value": 0.1},
+            {"func": "Add", "args": [0, 1]}, {"args": [], "func": "Execute0", "extra": {"x": [1, {}]}},
+            {"value": 3, "func": "Ignored", "args": [9]}, {"func":"Add","args":[2],"func":"Multiply"}
+        ], "z": null } "#;
+        let (fast, slow) = both(text);
+        assert_eq!(fast.expect("plain node lists are scanned"), slow.unwrap());
+    }
+
+    #[test]
+    fn unusual_nodes_fall_back_to_serde() {
+        for text in [
+            r#"{"nodes": [{"func": "A\u0064d", "args": [0]}]}"#,
+            r#"{"nodes": [{"value": 01}]}"#,
+            r#"{"nodes": [{"func": "Add", "args": [1.0]}]}"#,
+            r#"{"nodes": [{"func": "Add"}]}"#,
+            r#"{"nodes": [], "nodes": []}"#,
+            r#"{"nodes": [{"value": null}]}"#,
+        ] {
+            assert!(both(text).0.is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn scans_the_published_engine() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/node_modules/sonolus-next-rush-engine/dist/EngineWatchData"
+        );
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let plain = unpack(&bytes, 1 << 30).unwrap();
+        let (_, _, nodes) = scan::watch_nodes(&plain).expect("the engine's node list is scanned");
+        let text = std::str::from_utf8(&plain).unwrap();
+        assert_eq!(Some(describe(&nodes)), both(text).1.ok());
     }
 }

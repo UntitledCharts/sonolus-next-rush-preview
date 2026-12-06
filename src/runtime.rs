@@ -670,7 +670,7 @@ impl Runtime {
         replay: Option<ReplaySource<'_>>,
     ) -> Result<Self> {
         let mut watch: Watch =
-            data::json(watch, MAX_JSON).map_err(|e| format!("EngineWatchData: {e}"))?;
+            data::watch(watch, MAX_JSON).map_err(|e| format!("EngineWatchData: {e}"))?;
         let level: Level =
             data::json(level_bytes, MAX_JSON).map_err(|e| format!("LevelData: {e}"))?;
         let archive = replay
