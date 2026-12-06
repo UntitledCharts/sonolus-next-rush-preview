@@ -3,6 +3,66 @@ import type { EngineOption, TapIndicators } from "./types.js"
 import type { Translate } from "./localization.js"
 import { tapIndicatorChoices } from "./touches.js"
 
+let currentTranslate: Translate = text => text
+
+/**
+ * Lets the readout beside a slider take a typed number: tapping it swaps in a number field until the
+ * value is entered. The readout looks as before until then.
+ */
+export function editableValue(readout: HTMLElement, slider: HTMLInputElement, scale = 1, translate = () => currentTranslate) {
+    // the readout stays out of the slider's accessible name; keyboards and screen readers use the slider itself
+    readout.setAttribute("aria-hidden", "true")
+    readout.style.cursor = "text"
+    const label = () => { readout.title = translate()("editValue") }
+    label()
+    const open = (event: Event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        if (slider.disabled || readout.hidden) return
+        const field = document.createElement("input")
+        field.type = "number"
+        field.inputMode = "decimal"
+        field.className = "value-input"
+        field.setAttribute("part", "settings-value settings-value-input")
+        field.setAttribute("aria-label", translate()("editValue"))
+        const min = Number(slider.min), max = Number(slider.max)
+        field.min = String(min * scale)
+        field.max = String(max * scale)
+        field.step = slider.step === "any" ? "any" : String(Number(slider.step) * scale)
+        field.value = String(Math.round(slider.valueAsNumber * scale * 1e6) / 1e6)
+        field.style.width = `${Math.max(4, readout.textContent?.length ?? 0) + 2}ch`
+        let done = false
+        const close = (commit: boolean) => {
+            if (done) return
+            done = true
+            if (commit && field.value.trim() !== "" && Number.isFinite(field.valueAsNumber)) {
+                // the slider clamps and rounds to its step, as dragging would
+                slider.value = String(field.valueAsNumber / scale)
+                slider.dispatchEvent(new Event("input", { bubbles: true }))
+                slider.dispatchEvent(new Event("change", { bubbles: true }))
+            }
+            field.replaceWith(readout)
+        }
+        field.addEventListener("keydown", key => {
+            if (key.key === "Enter") {
+                key.preventDefault()
+                close(true)
+            } else if (key.key === "Escape") {
+                key.preventDefault()
+                key.stopPropagation()
+                close(false)
+            }
+        })
+        field.addEventListener("blur", () => close(true))
+        field.addEventListener("click", click => { click.preventDefault(); click.stopPropagation() })
+        readout.replaceWith(field)
+        field.focus()
+        field.select()
+    }
+    readout.addEventListener("click", open)
+    return label
+}
+
 function field(option: EngineOption, available = true) {
     const row = document.createElement("label")
     row.setAttribute("part", available ? "settings-row" : "settings-row settings-unavailable")
@@ -49,11 +109,19 @@ function field(option: EngineOption, available = true) {
     const readout = () => { value.textContent = input.value }
     input.addEventListener("input", readout)
     row.append(value)
-    return { row, value: () => input.valueAsNumber, update: (value: number) => { input.value = String(value); readout() }, localize: setText }
+    const relabel = editableValue(value, input)
+    return {
+        row, value: () => input.valueAsNumber, update: (value: number) => { input.value = String(value); readout() },
+        localize(translate: Translate) {
+            setText(translate)
+            relabel()
+        },
+    }
 }
 
 interface TapInput {
     row: HTMLLabelElement
+    value: HTMLSpanElement
     input: HTMLInputElement | HTMLSelectElement
     render(settings: TapIndicators, translate: Translate): void
 }
@@ -71,13 +139,14 @@ function tapInput(label: string, input: HTMLInputElement | HTMLSelectElement, pa
     row.append(name, input)
     return {
         row,
+        value,
         input,
         render(settings, translate) {
             name.textContent = translate(label)
             const text = show(settings, translate)
             if (typeof text !== "string") return
             value.textContent = text
-            if (!value.isConnected) row.append(value)
+            if (!value.isConnected && !row.querySelector("[part~=settings-value-input]")) row.append(value)
         },
     }
 }
@@ -106,17 +175,19 @@ function tapIndicatorGroup(player: WatchPreview, report: (error: unknown) => voi
         })
     }
     const slider = (key: "size" | "opacity" | "trail", label: string, [min, max, step]: number[],
-        readout: (value: number, translate: Translate) => string) => {
+        readout: (value: number, translate: Translate) => string, scale = 1) => {
         const input = document.createElement("input")
         input.type = "range"
         input.min = String(min)
         input.max = String(max)
         input.step = String(step)
         input.addEventListener("input", () => apply({ [key]: input.valueAsNumber }))
-        return tapInput(label, input, "settings-slider", (settings, translate) => {
+        const item = tapInput(label, input, "settings-slider", (settings, translate) => {
             input.value = String(settings[key])
             return readout(settings[key], translate)
         })
+        editableValue(item.value, input, scale, () => translate)
+        return item
     }
     const color = (key: "color" | "outline", label: string) => {
         const input = document.createElement("input")
@@ -129,7 +200,7 @@ function tapIndicatorGroup(player: WatchPreview, report: (error: unknown) => voi
         enabled,
         select("skin", "tapStyle"),
         slider("size", "tapSize", [0.5, 2, 0.05], value => `${value.toFixed(2)}×`),
-        slider("opacity", "tapOpacity", [0.1, 1, 0.05], value => `${Math.round(value * 100)}%`),
+        slider("opacity", "tapOpacity", [0.1, 1, 0.05], value => `${Math.round(value * 100)}%`, 100),
         color("color", "tapColor"),
         color("outline", "tapOutline"),
         select("motion", "tapMotion"),
@@ -169,7 +240,8 @@ export function createSettings(player: WatchPreview, translate: Translate) {
     form.setAttribute("part", "settings-panel")
     details.append(summary, form)
     const fields = player.engineOptions.filter(option =>
-        option.type === "select" || option.type === "toggle" || option.type === "slider").map(option => {
+        (option.type === "select" || option.type === "toggle" || option.type === "slider")
+        && player.isOptionShown(option.name)).map(option => {
         const key = option.category ?? ""
         let group = groups.get(key)
         if (!group) {
@@ -184,10 +256,65 @@ export function createSettings(player: WatchPreview, translate: Translate) {
             form.append(group)
             groups.set(key, group)
         }
-        const input = field(option, player.isOptionAvailable(option.name))
+        const available = player.isOptionAvailable(option.name)
+        const input = field(option, available)
         group.append(input.row)
-        return { name: option.name, ...input }
+        return { name: option.name, available, ...input }
     })
+    // a replay with recorded options plays them unless the viewer chooses their own
+    const override = player.getRecordedOptions() && fields.length ? (() => {
+        const group = document.createElement("fieldset")
+        group.setAttribute("part", "settings-group replay-options")
+        const row = document.createElement("label")
+        row.setAttribute("part", "settings-row settings-override")
+        const name = document.createElement("span")
+        name.setAttribute("part", "settings-label")
+        const input = document.createElement("input")
+        input.type = "checkbox"
+        input.setAttribute("part", "settings-input settings-checkbox settings-override-toggle")
+        // the description stays visible, as phones cannot show a hover title
+        const note = document.createElement("div")
+        note.setAttribute("part", "settings-note")
+        note.id = `sonolus-preview-override-${Math.random().toString(36).slice(2)}`
+        input.setAttribute("aria-describedby", note.id)
+        const status = document.createElement("span")
+        const hint = document.createElement("span")
+        note.append(status, hint)
+        row.append(name, input)
+        group.append(row, note)
+        input.addEventListener("change", async () => {
+            error.textContent = ""
+            input.disabled = true
+            try {
+                await player.setOverrideReplayOptions(input.checked)
+            } catch (reason) {
+                input.checked = player.overrideReplayOptions
+                error.textContent = reason instanceof Error ? reason.message : String(reason)
+            } finally {
+                input.disabled = false
+                lock()
+            }
+        })
+        return {
+            element: group,
+            localize(translate: Translate) {
+                name.textContent = translate("overrideReplay")
+                row.title = translate("overrideReplayHint")
+                status.textContent = player.optionsLocked ? `${translate("replaySettingsLocked")} ` : ""
+                hint.textContent = translate("overrideReplayHint")
+            },
+            update() { input.checked = player.overrideReplayOptions },
+        }
+    })() : null
+    if (override) form.prepend(override.element)
+    // the recorded options of a replay cannot be changed, only replaced by the viewer's own
+    const lock = () => {
+        const locked = player.optionsLocked
+        for (const group of groups.values()) group.disabled = locked
+        apply.hidden = locked
+        override?.update()
+        override?.localize(translate)
+    }
     const mixer = document.createElement("fieldset")
     mixer.setAttribute("part", "settings-group volume-group")
     const mixerHeading = document.createElement("legend")
@@ -228,6 +355,7 @@ export function createSettings(player: WatchPreview, translate: Translate) {
             input.update(values[input.name])
             initial.set(input.name, input.value())
         }
+        lock()
     }
     refresh()
     player.addEventListener("optionschange", refresh)
@@ -249,10 +377,13 @@ export function createSettings(player: WatchPreview, translate: Translate) {
             for (const group of groups.values()) group.disabled = false
             apply.disabled = false
             apply.textContent = translate("apply")
+            lock()
         }
     })
     const localize = (next: Translate) => {
         translate = next
+        currentTranslate = next
+        override?.localize(translate)
         summary.textContent = translate("settings")
         form.setAttribute("aria-label", translate("engineSettings"))
         apply.textContent = translate(apply.disabled ? "applying" : "apply")

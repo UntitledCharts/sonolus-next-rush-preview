@@ -67,6 +67,9 @@ export class Sound {
     get end() {
         return this.music?.duration
     }
+    get musicBuffer() {
+        return this.music
+    }
     get time() {
         return this.startTime + this.context.currentTime - this.anchor
     }

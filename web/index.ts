@@ -1,24 +1,47 @@
 import { bitmap, compile, read } from "./assets.js"
 import { decodeAudio, loadAudio } from "./audio.js"
 import type { Sound } from "./audio.js"
-import { inlineEngine, workerEngine } from "./engine.js"
+import { inlineEngine, takeWorker, workerEngine } from "./engine.js"
 import type { Engine } from "./engine.js"
 import { Graphics, graphicsContext } from "./graphics.js"
 import { languageOf, observeLanguage, translator } from "./localization.js"
 import type { Translate } from "./localization.js"
+import { encodeVideo, exportHeights, exportSize, exportSupported } from "./export.js"
+import type { ExportedVideo, ExportVideoOptions } from "./export.js"
+import type { FrameData } from "./frame.js"
+import { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
 import { createSettings } from "./settings.js"
 import { defaultTapIndicators, resolveTapIndicators } from "./touches.js"
-import type { BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, PreviewSource, ReplaySource, ResourceSource, TapIndicators, WatchFrame } from "./types.js"
+import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators } from "./types.js"
 
-export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
+export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
+export type { ExportedVideo, ExportVideoOptions } from "./export.js"
+export { exportHeights, exportSize, exportSupported } from "./export.js"
 export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
 export { translateEngineText } from "./localization.js"
+export { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
 
 const startTime = -2
+
+/**
+ * Next RUSH options that only matter in one mode. Automatic sound effects and vibration follow a
+ * replay's judgments, and the automatic judgment display only shows in autoplay.
+ */
+export const defaultOptionModes: Readonly<Record<string, OptionMode>> = {
+    "#EFFECT_AUTO": "replay",
+    "Vibration Mode": "replay",
+    "Auto Judgment Display": "watch",
+}
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
 
-function previewWorker(worker?: Worker | false) {
+function previewWorker(worker: Worker | false | undefined, reuse: boolean) {
     if (worker === false || typeof Worker === "undefined") return null
+    // a worker kept from an earlier player already holds the engine, so it starts faster than a new one
+    const kept = reuse ? takeWorker() : null
+    if (kept) {
+        worker?.terminate()
+        return kept
+    }
     try {
         return worker ?? new Worker(new URL("./worker.js", import.meta.url), { type: "module" })
     } catch {
@@ -48,16 +71,27 @@ function volume(value: number): number {
 }
 
 export class WatchPreview extends EventTarget {
-    static async create(canvas: HTMLCanvasElement, source: PreviewSource, { worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators }: CreateOptions = {}) {
+    static async create(canvas: HTMLCanvasElement, source: PreviewSource, {
+        worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators, overrideReplayOptions, optionModes,
+        rememberReplayOverride = true, reuseEngine = true, maxPixelRatio,
+    }: CreateOptions = {}) {
         const bgmGain = volume(bgmVolume)
         const sfxGain = volume(sfxVolume)
         const indicators = resolveTapIndicators(defaultTapIndicators, tapIndicators)
         const context = graphicsContext(canvas, renderer)
-        const instance = previewWorker(worker)
-        const engine = instance ? workerEngine(instance) : inlineEngine()
+        const instance = previewWorker(worker, reuseEngine)
+        const engine = instance ? workerEngine(instance, reuseEngine) : inlineEngine(reuseEngine)
         const fixed = source.runtime?.duration
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
         player.indicators = indicators
+        player.rememberOverride = rememberReplayOverride
+        if (maxPixelRatio !== undefined) {
+            if (!(maxPixelRatio > 0)) throw new RangeError("maxPixelRatio must be positive")
+            player.maxPixelRatio = maxPixelRatio
+        }
+        // a replay starts the way the viewer last chose, unless the site decides
+        player.overrideReplay = overrideReplayOptions ?? (rememberReplayOverride && getReplayOverridePreference())
+        player.modes = { ...defaultOptionModes, ...optionModes }
         const background = backgroundResources(source.background)
         const images = [image(source.skin?.texture), image(source.particle?.texture), image(background?.image)] as const
         let loading = true
@@ -82,7 +116,7 @@ export class WatchPreview extends EventTarget {
                     effect: effectData && effectAudio ? { data: effectData, audio: effectAudio } : null,
                     background: backgroundData || backgroundConfiguration
                         ? { data: backgroundData, configuration: backgroundConfiguration } : undefined,
-                    runtime: source.runtime,
+                    runtime: { ...source.runtime, overrideReplay: player.overrideReplay },
                     aspect: player.aspect,
                 }, value => { if (loading) onProgress?.(Math.min(0.99, value)) })
             })
@@ -105,8 +139,16 @@ export class WatchPreview extends EventTarget {
                 },
             )
             player.engineConfiguration = loaded.configuration
+            const own = source.runtime?.options
+            player.userOptions = Object.fromEntries(player.engineOptions.map(option => [
+                option.name, own && Object.hasOwn(own, option.name) ? own[option.name] : option.def,
+            ]))
+            const recorded = loaded.metadata.recordedOptions
+            player.recorded = recorded
+                ? Object.fromEntries(player.engineOptions.map((option, i) => [option.name, recorded[i] ?? option.def]))
+                : null
             player.optionValues = Object.fromEntries(player.engineOptions.map((option, i) => [
-                option.name, loaded.metadata.replayOptions?.[i] ?? source.runtime?.options?.[option.name] ?? option.def,
+                option.name, loaded.metadata.replayOptions?.[i] ?? player.userOptions[option.name],
             ]))
             player.configure(loaded.metadata)
             player.replayed = loaded.metadata.replayOptions !== undefined
@@ -129,7 +171,22 @@ export class WatchPreview extends EventTarget {
         }
     }
     private engineConfiguration: EngineConfiguration = {}
+    // the options the runtime plays with
     private optionValues: Record<string, number> = {}
+    // the viewer's own Watch options, which a replay's recorded options never replace
+    private userOptions: Record<string, number> = {}
+    private recorded: Record<string, number> | null = null
+    private overrideReplay = false
+    private rememberOverride = true
+    private prefetch: { time: number; frame: Promise<FrameData> } | null = null
+    // the latest time asked of the engine during playback
+    private requested = -Infinity
+    private frameInterval = 1 / 60
+    private lastTick = 0
+    private maxPixelRatio = Infinity
+    private modes: Record<string, OptionMode> = { ...defaultOptionModes }
+    private prepAudio: AudioEvent[] = []
+    private exporting: AbortController | null = null
     private engineOptionReads = new Set<string>()
     private hapticTimes: number[] = []
     private nextHaptic = 0
@@ -153,7 +210,7 @@ export class WatchPreview extends EventTarget {
     private wantedSeek = false
     private seekWaiters: Array<() => void> = []
     private screenLock?: Promise<WakeLockSentinel | null>
-    private lastFrame: WatchFrame | null = null
+    private lastFrame: FrameData | null = null
     private indicators: TapIndicators = { ...defaultTapIndicators }
     private touchesRecorded = false
     private replayed = false
@@ -202,8 +259,69 @@ export class WatchPreview extends EventTarget {
     get optionCategories(): Readonly<NonNullable<EngineConfiguration["optionCategories"]>> {
         return this.engineConfiguration.optionCategories ?? []
     }
+    /** The options the chart plays with: in a replay, its recorded ones unless they are overridden. */
     getOptions(): Record<string, number> {
         return { ...this.optionValues }
+    }
+    /**
+     * The viewer's own Watch options, which `setOptions` changes. A replay never writes its recorded
+     * options here, so a site can save these as the viewer's settings at any time.
+     */
+    getWatchOptions(): Record<string, number> {
+        return { ...this.userOptions }
+    }
+    /** A replay's recorded options, or null outside replays and for replays that recorded none. */
+    getRecordedOptions(): Record<string, number> | null {
+        return this.recorded && { ...this.recorded }
+    }
+    /** Whether a replay is playing. */
+    get isReplay() {
+        return this.replayed
+    }
+    /** Whether a replay plays with the viewer's options instead of its recorded ones. */
+    get overrideReplayOptions() {
+        return this.overrideReplay
+    }
+    /** True while a replay's recorded options are in use, when its engine settings cannot be changed. */
+    get optionsLocked() {
+        return this.recorded !== null && !this.overrideReplay
+    }
+    /**
+     * Plays a replay with the viewer's Watch options, apart from the recorded speed, or goes back to
+     * its recorded options. This never changes `getWatchOptions()`. The choice is remembered for
+     * replays opened later unless the player was created with `rememberReplayOverride: false`.
+     */
+    async setOverrideReplayOptions(enabled: boolean): Promise<void> {
+        if (!this.engine) throw new Error("The preview was disposed")
+        if (enabled === this.overrideReplay) return
+        if (this.updatingOptions) throw new Error("Engine settings are being applied")
+        this.overrideReplay = enabled
+        if (this.recorded) {
+            try {
+                await this.apply(this.effectiveOptions())
+            } catch (error) {
+                this.overrideReplay = !enabled
+                throw error
+            }
+        }
+        if (this.rememberOverride) setReplayOverridePreference(enabled)
+        this.dispatchEvent(new Event("optionschange"))
+    }
+    /** Where an option has an effect: in Watch autoplay, in replays, or both. */
+    optionMode(name: string): OptionMode {
+        return this.modes[name] ?? "both"
+    }
+    /** Whether an option applies to what is playing, so a settings panel should list it. */
+    isOptionShown(name: string): boolean {
+        const mode = this.optionMode(name)
+        return mode === "both" || mode === (this.replayed ? "replay" : "watch")
+    }
+    private effectiveOptions(): Record<string, number> {
+        if (!this.recorded) return { ...this.userOptions, "#SPEED": this.replayed ? this.optionValues["#SPEED"] : this.userOptions["#SPEED"] }
+        if (!this.overrideReplay) return { ...this.recorded }
+        const values = { ...this.userOptions }
+        if (Object.hasOwn(this.recorded, "#SPEED")) values["#SPEED"] = this.recorded["#SPEED"]
+        return values
     }
     get hasTouches() {
         return this.touchesRecorded
@@ -219,8 +337,8 @@ export class WatchPreview extends EventTarget {
         this.dispatchEvent(new Event("tapindicatorschange"))
         if (!this.engine || !this.touchesRecorded) return
         const touches = await this.engine.setTouches(next)
-        if (this.disposed || this.indicators !== next || !this.graphics || !this.lastFrame) return
-        this.lastFrame = { ...this.lastFrame, touches }
+        if (this.disposed || this.indicators !== next || !this.graphics || !this.lastFrame || this.exporting) return
+        this.lastFrame = this.lastFrame.withTouches(touches)
         try {
             this.graphics.frame(this.lastFrame, this.canvas.width, this.canvas.height, this.aspect, next)
         } catch (error) {
@@ -238,25 +356,46 @@ export class WatchPreview extends EventTarget {
         const speed = this.optionValues["#SPEED"]
         return Number.isFinite(speed) && speed > 0 ? speed : 1
     }
+    /**
+     * Changes the viewer's engine options. While a replay plays with its recorded options they are
+     * only stored, and apply once `setOverrideReplayOptions(true)` is called.
+     */
     async setOptions(options: Record<string, number>): Promise<void> {
         if (!this.engine) throw new Error("The preview was disposed")
         if (this.updatingOptions) throw new Error("Engine settings are being applied")
+        if (this.exporting) throw new Error("A video is being exported")
         const changes = Object.entries(options).filter(([name, value]) => {
-            if (!Object.hasOwn(this.optionValues, name)) throw new Error(`Unknown engine option: ${name}`)
+            if (!Object.hasOwn(this.userOptions, name)) throw new Error(`Unknown engine option: ${name}`)
             if (!Number.isFinite(value) || (name === "#SPEED" && value <= 0)) {
                 throw new Error(`Invalid value for engine option: ${name}`)
             }
-            const changed = this.optionValues[name] !== value
-            if (changed && name === "#SPEED" && this.replayed) throw new Error("A replay plays at its recorded speed")
-            return changed
+            if (name === "#SPEED" && this.replayed) {
+                // the viewer's Watch speed is kept for later charts; a replay never plays at another speed
+                if (value !== this.optionValues[name]) throw new Error("A replay plays at its recorded speed")
+                return false
+            }
+            return this.userOptions[name] !== value
         })
         if (!changes.length) return
-        const values = { ...this.optionValues, ...Object.fromEntries(changes) }
-        if (!changes.some(([name]) => this.engineOptionReads.has(name))) {
+        const previous = this.userOptions
+        this.userOptions = { ...previous, ...Object.fromEntries(changes) }
+        try {
+            if (!this.optionsLocked) await this.apply(this.effectiveOptions())
+        } catch (error) {
+            this.userOptions = previous
+            throw error
+        }
+        this.dispatchEvent(new Event("optionschange"))
+    }
+    // runs the chart with these options, recalculating it when the runtime reads a changed one
+    private async apply(values: Record<string, number>) {
+        if (!this.engine) throw new Error("The preview was disposed")
+        const changes = Object.keys(values).filter(name => this.optionValues[name] !== values[name])
+        if (!changes.length) return
+        if (!changes.some(name => this.engineOptionReads.has(name))) {
             const haptic = this.optionValues["#HAPTIC"]
             this.optionValues = values
             if (haptic !== values["#HAPTIC"]) this.resetHaptics()
-            this.dispatchEvent(new Event("optionschange"))
             return
         }
         this.updatingOptions = true
@@ -270,7 +409,6 @@ export class WatchPreview extends EventTarget {
             this.optionValues = values
             this.configure(metadata)
             await this.seek(this.position * speed / this.levelSpeed)
-            this.dispatchEvent(new Event("optionschange"))
         } finally {
             this.updatingOptions = false
             if (wasPlaying && this.transition === transition) void this.play().catch(error => reportError(this, error))
@@ -281,6 +419,7 @@ export class WatchPreview extends EventTarget {
             .filter((_, index) => metadata.optionUsage?.[index] ?? true)
             .map(option => option.name))
         this.hapticTimes = metadata.hapticTimes ?? []
+        this.prepAudio = metadata.audio
         this.resetHaptics()
         this.bgmOffset = metadata.bgmOffset
         const music = this.audio?.end === undefined ? 0 : (this.audio.end - metadata.bgmOffset) / this.levelSpeed
@@ -288,7 +427,7 @@ export class WatchPreview extends EventTarget {
         this.audio?.setEvents(metadata.audio)
     }
     private measure() {
-        const pixel = window.devicePixelRatio || 1
+        const pixel = Math.min(window.devicePixelRatio || 1, this.maxPixelRatio)
         const max = this.graphics?.maxSize ?? 4096
         const width = Math.max(1, Math.min(max, Math.round(this.canvas.clientWidth * pixel)))
         const height = Math.max(1, Math.min(max, Math.round(this.canvas.clientHeight * pixel)))
@@ -300,7 +439,7 @@ export class WatchPreview extends EventTarget {
         return changed
     }
     private resize() {
-        if (!this.measure() || !this.graphics || !this.lastFrame) return
+        if (this.exporting || !this.measure() || !this.graphics || !this.lastFrame) return
         try {
             this.graphics.frame(this.lastFrame, this.canvas.width, this.canvas.height, this.aspect, this.indicators)
         } catch (error) {
@@ -318,17 +457,18 @@ export class WatchPreview extends EventTarget {
         if (this.drawing) return
         this.drawing = true
         try {
-            while (this.wanted && this.engine && this.graphics && !this.disposed) {
+            while (this.wanted && this.engine && this.graphics && !this.disposed && !this.exporting) {
                 const seeking = this.wantedSeek
                 const waiters = seeking ? this.seekWaiters.splice(0) : []
                 this.wanted = false
                 this.wantedSeek = false
                 try {
-                    const frame = await this.engine.frame(this.position, seeking)
+                    const frame = await this.nextFrame(seeking)
                     if (this.disposed || !this.graphics) return
                     this.lastFrame = frame
                     this.graphics.frame(frame, this.canvas.width, this.canvas.height, this.aspect, this.indicators)
                     this.audio?.update(frame.audio)
+                    // the frame reads its fields from the runtime's output only when a listener asks for them
                     this.dispatchEvent(new CustomEvent("frame", { detail: frame }))
                     if (seeking) this.dispatchEvent(new Event("seeked"))
                 } finally {
@@ -339,18 +479,51 @@ export class WatchPreview extends EventTarget {
             this.drawing = false
         }
     }
+    // Asks the engine for the frame at the playback position. While playing in a worker, the next
+    // frame is asked for at once, so the worker works it out while this one is drawn.
+    private async nextFrame(seeking: boolean): Promise<FrameData> {
+        const engine = this.engine!
+        const prefetched = this.prefetch
+        this.prefetch = null
+        let time = this.position
+        let pending: Promise<FrameData>
+        if (seeking) {
+            pending = engine.frame(time, true)
+        } else if (prefetched && time <= prefetched.time + this.frameInterval / 2) {
+            // close enough, and never a step back, which the runtime would treat as a seek
+            pending = prefetched.frame
+            time = prefetched.time
+        } else {
+            if (prefetched) {
+                // playback ran past it, but the sounds it reported still play
+                this.audio?.update((await prefetched.frame).audio)
+            }
+            time = Math.max(time, this.requested)
+            pending = engine.frame(time, false)
+        }
+        this.requested = time
+        if (this.playing && engine.concurrent) {
+            const next = time + this.frameInterval
+            const frame = engine.frame(next, false)
+            frame.catch(() => undefined)
+            this.prefetch = { time: next, frame }
+            this.requested = next
+        }
+        return pending
+    }
     private rebase() {
         this.since = performance.now() - this.position * 1000
         this.audio?.start(this.position, this.bgmOffset, this.levelSpeed)
         this.resetHaptics()
     }
     async play() {
-        if (this.disposed || this.playing || this.updatingOptions) return
+        if (this.disposed || this.playing || this.updatingOptions || this.exporting) return
         const transition = ++this.transition
         await this.audio?.ready()
         if (this.disposed || transition !== this.transition) return
         if (this.position >= this.duration) this.seek(startTime)
         this.playing = true
+        this.lastTick = 0
         this.rebase()
         this.holdScreen()
         document.addEventListener("visibilitychange", this.holdScreen)
@@ -377,6 +550,10 @@ export class WatchPreview extends EventTarget {
     }
     private tick = (now: number) => {
         if (!this.playing || this.disposed) return
+        // the display's frame interval, which prefetched frames are spaced by
+        const interval = (now - this.lastTick) / 1000
+        if (this.lastTick && interval > 0.004 && interval < 0.1) this.frameInterval += (interval - this.frameInterval) * 0.1
+        this.lastTick = now
         try {
             const time = this.audio?.time ?? (now - this.since) / 1000
             this.position = Math.min(this.duration, Math.max(this.position, time))
@@ -425,7 +602,7 @@ export class WatchPreview extends EventTarget {
         this.dispatchEvent(new Event("pause"))
     }
     seek(seconds: number) {
-        if (this.disposed) return Promise.resolve()
+        if (this.disposed || this.exporting) return Promise.resolve()
         if (!Number.isFinite(seconds)) throw new TypeError("Seek time must be finite")
         this.position = Math.min(this.duration, Math.max(startTime, seconds))
         if (this.playing) this.rebase()
@@ -434,8 +611,88 @@ export class WatchPreview extends EventTarget {
         this.render(true)
         return seeked
     }
+    /** Whether a video export is running. */
+    get isExporting() {
+        return this.exporting !== null
+    }
+    /**
+     * Renders the whole chart, as configured now, into an MP4 file at 16:9. Playback pauses, and
+     * the player returns to where it was when the export finishes or is cancelled with `signal`.
+     */
+    async exportVideo(options: ExportVideoOptions = {}): Promise<ExportedVideo> {
+        if (!this.engine || !this.graphics) throw new Error("The preview was disposed")
+        if (!exportSupported()) throw new Error("This browser cannot export video")
+        if (this.exporting) throw new Error("A video is already being exported")
+        if (this.updatingOptions) throw new Error("Engine settings are being applied")
+        const { width, height } = exportSize(options.height ?? 1080)
+        const fps = options.fps ?? 60
+        if (fps !== 30 && fps !== 60) throw new RangeError("Export frame rate must be 30 or 60")
+        if (width > this.graphics.maxSize || height > this.graphics.maxSize) {
+            throw new Error(`This device cannot draw ${width}×${height} frames`)
+        }
+        const controller = new AbortController()
+        const outer = options.signal
+        outer?.throwIfAborted()
+        const stop = () => controller.abort(outer?.reason)
+        outer?.addEventListener("abort", stop, { once: true })
+        const signal = controller.signal
+        const engine = this.engine
+        const graphics = this.graphics
+        const position = this.position
+        this.pause()
+        // wait for any frame in flight, then keep the player from drawing until the export ends
+        while (this.drawing) await new Promise(resolve => setTimeout(resolve, 4))
+        this.exporting = controller
+        this.dispatchEvent(new Event("exportstart"))
+        const aspect = width / height
+        const layout = Math.abs(aspect - this.aspect) > 1e-6
+        const events: AudioEvent[] = [...this.prepAudio]
+        try {
+            if (layout) this.configure(await engine.setAspect(aspect))
+            this.canvas.width = width
+            this.canvas.height = height
+            return await encodeVideo({
+                canvas: this.canvas,
+                start: startTime,
+                end: this.duration,
+                prepare: (time, first) => engine.frame(time, first),
+                paint: frame => {
+                    if (this.disposed) throw new Error("The preview was disposed")
+                    graphics.frame(frame, width, height, aspect, this.indicators)
+                    for (const event of frame.audio) if (event.op !== "play") events.push(event)
+                },
+            }, this.audio && options.audio !== false ? () => ({
+                music: this.audio!.musicBuffer,
+                clips: this.audio!.clips.map(clip => clip.buffer),
+                events,
+                bgmOffset: this.bgmOffset,
+                speed: this.levelSpeed,
+                bgmVolume: this.bgmLevel,
+                sfxVolume: this.sfxLevel,
+            }) : null, { ...options, width, height, fps, signal })
+        } finally {
+            outer?.removeEventListener("abort", stop)
+            this.exporting = null
+            if (!this.disposed) {
+                try {
+                    if (layout) this.configure(await engine.setAspect(this.aspect))
+                } catch (error) {
+                    reportError(this, error)
+                }
+                this.measure()
+                this.position = Math.min(this.duration, Math.max(startTime, position))
+                this.dispatchEvent(new Event("exportend"))
+                void this.seek(this.position)
+            }
+        }
+    }
+    /** Stops a running video export; its promise rejects with an AbortError. */
+    cancelExport() {
+        this.exporting?.abort()
+    }
     dispose() {
         if (this.disposed) return
+        this.cancelExport()
         this.pause()
         this.disposed = true
         this.observer?.disconnect()
@@ -454,28 +711,37 @@ function reportError(player: WatchPreview, error: unknown) {
     player.dispatchEvent(new CustomEvent("error", { detail: error }))
 }
 
-export async function mountWatchPreview(container: HTMLElement, source: PreviewSource, { controls = true, settings = true, locale, ...options }: MountOptions = {}) {
+export async function mountWatchPreview(container: HTMLElement, source: PreviewSource, {
+    controls = true, settings = true, locale, exportVideo = false, ...options
+}: MountOptions = {}) {
     const host = document.createElement("div")
     host.className = "sonolus-next-rush-preview"
     host.style.cssText = "width:100%;height:100%;min-width:0;min-height:0"
     const shadow = host.attachShadow({ mode: "open" })
     const style = document.createElement("style")
+    // Every color, font and corner comes from a --sonolus-preview-* custom property, which a site can
+    // set on the player or any ancestor. Unset, each falls back to the value the player has always used.
     style.textContent = `
-        :host { display:block; color:#e8eaf0; color-scheme:dark; font:12px system-ui,sans-serif }
-        .player { position:relative; height:100%; display:grid; grid-template-rows:minmax(0,1fr) auto; background:#12141b; overflow:hidden }
+        :host { display:block; color:var(--sonolus-preview-color, #e8eaf0); color-scheme:var(--sonolus-preview-color-scheme, dark); font:var(--sonolus-preview-font, 12px system-ui,sans-serif) }
+        .player { position:relative; height:100%; display:grid; grid-template-rows:minmax(0,1fr) auto; background:var(--sonolus-preview-background, #12141b); overflow:hidden }
         canvas { width:100%; height:100%; display:block; min-width:0; min-height:0 }
-        .controls { display:flex; align-items:center; gap:8px; min-width:0; padding:6px 8px }
-        button { background:#252a37; color:inherit; font:inherit; border:1px solid #525c72; border-radius:4px; padding:5px 8px }
-        .controls > input { flex:1; min-width:0; margin:0; accent-color:#93abff }
+        .controls { display:flex; align-items:center; gap:var(--sonolus-preview-gap, 8px); min-width:0; padding:var(--sonolus-preview-controls-padding, 6px 8px); background:var(--sonolus-preview-controls-background, transparent) }
+        button { background:var(--sonolus-preview-button-background, #252a37); color:var(--sonolus-preview-button-color, inherit); font:inherit; border:1px solid var(--sonolus-preview-border, #525c72); border-radius:var(--sonolus-preview-radius, 4px); padding:5px 8px }
+        .controls > input { flex:1; min-width:0; margin:0; accent-color:var(--sonolus-preview-accent, #93abff) }
         output { white-space:nowrap; font-variant-numeric:tabular-nums }
-        .settings summary { cursor:pointer; padding:5px 8px; border:1px solid #525c72; border-radius:4px }
-        .settings-panel { position:absolute; inset:auto 6px 44px auto; width:min(340px, calc(100% - 12px)); max-height:calc(100% - 50px); box-sizing:border-box; overflow:auto; padding:10px; background:#171a22; border:1px solid #525c72; border-radius:6px }
-        .settings-panel fieldset { min-width:0; margin:0 0 8px; border:1px solid #525c72; border-radius:4px }
+        .settings summary, .export summary { cursor:pointer; padding:5px 8px; border:1px solid var(--sonolus-preview-border, #525c72); border-radius:var(--sonolus-preview-radius, 4px); background:var(--sonolus-preview-summary-background, transparent) }
+        .settings-panel { position:absolute; inset:auto 6px 44px auto; width:min(340px, calc(100% - 12px)); max-height:calc(100% - 50px); box-sizing:border-box; overflow:auto; padding:10px; background:var(--sonolus-preview-panel-background, #171a22); border:1px solid var(--sonolus-preview-border, #525c72); border-radius:var(--sonolus-preview-panel-radius, 6px) }
+        .settings-panel fieldset { min-width:0; margin:0 0 8px; border:1px solid var(--sonolus-preview-border, #525c72); border-radius:var(--sonolus-preview-radius, 4px) }
         .settings-panel label { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:3px 0 }
-        .settings-panel input[type=range], .settings-panel select { width:40%; min-width:0; accent-color:#93abff }
+        .settings-panel input[type=range], .settings-panel select { width:40%; min-width:0; accent-color:var(--sonolus-preview-accent, #93abff) }
         .settings-panel [part~="settings-unavailable"] { opacity:.65 }
-        .settings-panel [role=alert] { color:#ffb4b4 }
-        @container (max-width:230px) { .controls > output { display:none } }
+        .settings-panel [role=alert] { color:var(--sonolus-preview-error, #ffb4b4) }
+        .settings-panel [part~="settings-note"] { opacity:.75; padding:2px 0 }
+        .settings-panel progress { width:100%; accent-color:var(--sonolus-preview-accent, #93abff) }
+        .settings-panel a { color:var(--sonolus-preview-accent, #93abff) }
+        .value-input { box-sizing:content-box; min-width:0; margin:0; padding:0 2px; font:inherit; color:inherit; text-align:right; background:var(--sonolus-preview-input-background, transparent); border:1px solid var(--sonolus-preview-border, #525c72); border-radius:3px }
+        [hidden] { display:none !important }
+        @container (max-width:230px) { .controls > output, .controls > .value-input { display:none } }
     `
     host.style.containerType = "inline-size"
     const view = document.createElement("div")
@@ -502,12 +768,20 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
     const localizeControls = playback?.connect(player)
     const panel = playback && settings ? createSettings(player, translate) : null
     if (panel) playback?.element.append(panel.element)
+    const exporter = playback && exportVideo && exportSupported() ? createExport(player, translate) : null
+    if (exporter) playback?.element.append(exporter.element)
+    // the panels open in the same place, so opening one closes the other
+    const panels = [panel?.element, exporter?.element].filter((element): element is HTMLDetailsElement => Boolean(element))
+    for (const details of panels) details.addEventListener("toggle", () => {
+        if (details.open) for (const other of panels) if (other !== details) other.open = false
+    })
     if (locale === undefined) {
         const updateLanguage = (language: string) => {
             const next = translator(language)
             canvas.setAttribute("aria-label", next("chartPreview"))
             localizeControls?.(next)
             panel?.localize(next)
+            exporter?.localize(next)
         }
         const observer = observeLanguage(container, updateLanguage)
         updateLanguage(languageOf(container))
@@ -555,6 +829,9 @@ function createControls(translate: Translate) {
             else player.pause()
         })
         timeline.addEventListener("input", () => player.seek(timeline.valueAsNumber))
+        editTime(display, player, () => translate)
+        player.addEventListener("exportstart", () => { button.disabled = timeline.disabled = true })
+        player.addEventListener("exportend", () => { button.disabled = timeline.disabled = false })
         player.addEventListener("play", toggle)
         player.addEventListener("pause", toggle)
         player.addEventListener("timeupdate", update)
@@ -567,4 +844,158 @@ function createControls(translate: Translate) {
             timeline.setAttribute("aria-label", translate("playbackPosition"))
         }
     }
+}
+
+function parseTime(text: string) {
+    const match = /^\s*(-)?(?:(\d+):)?(\d+(?:[.,]\d*)?)\s*$/.exec(text)
+    if (!match) return NaN
+    const seconds = Number(match[2] ?? 0) * 60 + Number(match[3].replace(",", "."))
+    return match[1] ? -seconds : seconds
+}
+
+// tapping the time readout lets the viewer type a time to go to, as m:ss or seconds
+function editTime(display: HTMLOutputElement, player: WatchPreview, translate: () => Translate) {
+    display.tabIndex = 0
+    display.setAttribute("role", "button")
+    display.style.cursor = "text"
+    const open = (event: Event) => {
+        event.preventDefault()
+        if (player.isExporting) return
+        const field = document.createElement("input")
+        field.type = "text"
+        field.inputMode = "decimal"
+        field.className = "value-input"
+        field.setAttribute("part", "time-input")
+        field.setAttribute("aria-label", translate()("seekTo"))
+        const time = player.currentTime
+        const seconds = Math.abs(time)
+        field.value = `${time < 0 ? "-" : ""}${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(2).padStart(5, "0")}`
+        field.style.width = `${Math.max(6, field.value.length)}ch`
+        let done = false
+        const close = (commit: boolean) => {
+            if (done) return
+            done = true
+            const value = parseTime(field.value)
+            if (commit && Number.isFinite(value)) void player.seek(value)
+            field.replaceWith(display)
+            display.focus()
+        }
+        field.addEventListener("keydown", key => {
+            if (key.key === "Enter") close(true)
+            else if (key.key === "Escape") close(false)
+        })
+        field.addEventListener("blur", () => close(true))
+        display.replaceWith(field)
+        field.focus()
+        field.select()
+    }
+    display.addEventListener("click", open)
+    display.addEventListener("keydown", key => {
+        if (key.key === "Enter" || key.key === " ") open(key)
+    })
+}
+
+function createExport(player: WatchPreview, translate: Translate) {
+    const details = document.createElement("details")
+    details.className = "export settings"
+    const summary = document.createElement("summary")
+    summary.setAttribute("part", "export-toggle")
+    const form = document.createElement("form")
+    form.className = "settings-panel"
+    form.setAttribute("part", "settings-panel export-panel")
+    const row = (input: HTMLElement, part: string) => {
+        const label = document.createElement("label")
+        label.setAttribute("part", "settings-row")
+        const name = document.createElement("span")
+        name.setAttribute("part", "settings-label")
+        input.setAttribute("part", `settings-input settings-select ${part}`)
+        label.append(name, input)
+        return { label, name }
+    }
+    const resolution = document.createElement("select")
+    resolution.append(...exportHeights.map(height => new Option(height === 2160 ? "2160p (4K)" : `${height}p`, String(height))))
+    resolution.value = "1080"
+    const rate = document.createElement("select")
+    rate.append(new Option("60 fps", "60"), new Option("30 fps", "30"))
+    const resolutionRow = row(resolution, "export-resolution")
+    const rateRow = row(rate, "export-fps")
+    const group = document.createElement("fieldset")
+    group.setAttribute("part", "settings-group")
+    group.append(resolutionRow.label, rateRow.label)
+    const progress = document.createElement("progress")
+    progress.setAttribute("part", "export-progress")
+    progress.max = 1
+    progress.hidden = true
+    const status = document.createElement("div")
+    status.setAttribute("role", "status")
+    status.setAttribute("part", "settings-note export-status")
+    const error = document.createElement("div")
+    error.setAttribute("role", "alert")
+    error.setAttribute("part", "settings-error")
+    const start = document.createElement("button")
+    start.type = "submit"
+    start.setAttribute("part", "settings-apply export-start")
+    const cancel = document.createElement("button")
+    cancel.type = "button"
+    cancel.hidden = true
+    cancel.setAttribute("part", "export-cancel")
+    const link = document.createElement("a")
+    link.setAttribute("part", "export-download")
+    link.hidden = true
+    form.append(group, progress, status, error, start, cancel, link)
+    details.append(summary, form)
+    let url = ""
+    let running = false
+    const release = () => {
+        if (url) URL.revokeObjectURL(url)
+        url = ""
+        link.hidden = true
+    }
+    cancel.addEventListener("click", () => player.cancelExport())
+    form.addEventListener("submit", async event => {
+        event.preventDefault()
+        if (running) return
+        running = true
+        release()
+        error.textContent = status.textContent = ""
+        start.hidden = true
+        cancel.hidden = false
+        group.disabled = true
+        progress.hidden = false
+        progress.value = 0
+        const height = Number(resolution.value), fps = Number(rate.value)
+        try {
+            const result = await player.exportVideo({ height, fps, onProgress: value => { progress.value = value } })
+            url = URL.createObjectURL(result.blob)
+            link.href = url
+            link.download = `chart-${height}p${fps}.mp4`
+            link.hidden = false
+            status.textContent = translate(result.audio ? "exportDone" : "exportNoAudio")
+            player.dispatchEvent(new CustomEvent("videoexport", { detail: result }))
+            link.click()
+        } catch (reason) {
+            if (!(reason instanceof DOMException && reason.name === "AbortError")) {
+                error.textContent = `${translate("exportFailed")}: ${reason instanceof Error ? reason.message : String(reason)}`
+            }
+        } finally {
+            running = false
+            start.hidden = false
+            cancel.hidden = true
+            group.disabled = false
+            progress.hidden = true
+        }
+    })
+    player.addEventListener("dispose", release, { once: true })
+    const localize = (next: Translate) => {
+        translate = next
+        summary.textContent = translate("exportVideo")
+        form.setAttribute("aria-label", translate("exportVideo"))
+        resolutionRow.name.textContent = translate("exportResolution")
+        rateRow.name.textContent = translate("exportFrameRate")
+        start.textContent = translate("exportStart")
+        cancel.textContent = translate("exportCancel")
+        link.textContent = translate("exportSave")
+    }
+    localize(translate)
+    return { element: details, localize }
 }

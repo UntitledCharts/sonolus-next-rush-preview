@@ -1,6 +1,7 @@
-import type { EngineMetadata, EngineOptions, ResourceSource, TapIndicators, TextureImage, WatchFrame, WatchTouch } from "./types.js"
+import { FrameData } from "./frame.js"
+import type { EngineMetadata, EngineOptions, ResourceSource, TapIndicators, TextureImage, WatchTouch } from "./types.js"
 
-type Operation = "load" | "load_replay" | "set_options" | "set_touches" | "frame" | "decode_json" | "zip_file"
+type Operation = "load" | "load_replay" | "set_options" | "set_aspect" | "set_touches" | "frame_binary" | "decode_json" | "zip_file"
 
 type WasmExports = WebAssembly.Exports & Record<Operation, (...args: number[]) => number> & {
     memory: WebAssembly.Memory
@@ -60,12 +61,10 @@ function parse<T>(bytes: Uint8Array<ArrayBuffer>): T {
     return JSON.parse(decoder.decode(bytes)) as T
 }
 
-export function decodeWatchFrame(bytes: Uint8Array<ArrayBuffer>): WatchFrame {
-    return parse<WatchFrame>(bytes)
-}
-
 export async function vm(module: WebAssembly.Module, progress: (value: number) => void = () => {}) {
-    const instance = await WebAssembly.instantiate(module, { env: { progress } })
+    // a reused instance reports the progress of whichever load is running
+    let report = progress
+    const instance = await WebAssembly.instantiate(module, { env: { progress: (value: number) => report(value) } })
     const exports = instance.exports as WasmExports
     function call<T>(name: Operation, args: number[], buffers: Uint8Array[], decode: (bytes: Uint8Array<ArrayBuffer>) => T): T {
         const allocations: [number, number][] = []
@@ -96,10 +95,15 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
             call("set_options", [], [encoder.encode(JSON.stringify(options))], parse<EngineMetadata>),
         setTouches: (settings: TapIndicators) =>
             call("set_touches", [], [encoder.encode(JSON.stringify(settings))], parse<WatchTouch[]>),
-        frame: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], decodeWatchFrame),
-        frameBytes: (time: number, seek: boolean) => call("frame", [time, Number(seek)], [], bytes => bytes.slice()),
+        setAspect: (aspect: number) => call("set_aspect", [aspect], [], parse<EngineMetadata>),
+        frame: (time: number, seek: boolean) => call("frame_binary", [time, Number(seek)], [], bytes => FrameData.from(bytes.slice())),
+        frameBytes: (time: number, seek: boolean) => call("frame_binary", [time, Number(seek)], [], bytes => bytes.slice()),
         json: <T>(data: Uint8Array) => call("decode_json", [], [data], parse<T>),
         clip: (archive: Uint8Array, filename: string) => call("zip_file", [], [archive, encoder.encode(filename)], bytes => bytes.slice()),
+        module,
+        onProgress(next: (value: number) => void) {
+            report = next
+        },
     }
 }
 

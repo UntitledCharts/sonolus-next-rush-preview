@@ -3,13 +3,14 @@ import type { BackgroundTexture } from "./background.js"
 import { CanvasSurface, QUAD_VERTICES, VERTEX_COMPONENTS } from "./canvas.js"
 import type { BatchKind, Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
 import { TouchLayer } from "./touches.js"
-import type { Atlas, AtlasData, AtlasSprite, SpriteTransform, TapIndicators, TextureImage, WatchDraw, WatchFrame } from "./types.js"
+import { DRAW_STRIDE, FrameData, PARTICLE_DRAW_STRIDE } from "./frame.js"
+import type { Atlas, AtlasData, TapIndicators, TextureImage, WatchFrame } from "./types.js"
 
 type Mapping = "projective" | "bilinear" | "affine"
 type TextureRegion = readonly [left: number, bottom: number, right: number, top: number]
 
 interface TextureAtlas {
-    data: AtlasData
+    sprites: (CompiledSprite | undefined)[]
     texture: TextureLayer
 }
 
@@ -99,35 +100,68 @@ in vec4 tint;
 out vec4 pixel;
 void main() { pixel = texture(atlas, texCoord) * tint; }`
 const blend = (a: number, b: number, t: number) => a + (b - a) * t
-function sample(quad: number[], u: number, v: number) {
-    return [0, 1].map(i => blend(blend(quad[i], quad[2 + i], v), blend(quad[6 + i], quad[4 + i], v), u))
+
+// Drawing runs for every sprite on every frame, so it works on these reused buffers instead of
+// allocating arrays, which keeps garbage collection from pausing playback on phones.
+const skinQuad = new Float64Array(8)
+const screenQuad = new Float64Array(8)
+const segmentQuad = new Float64Array(8)
+const weightBuffer = new Float64Array(4)
+const unitWeights: ArrayLike<number> = new Float64Array([1, 1, 1, 1])
+
+// Affine part of a 4x4 transform: x' = xx x + xy y + tx, y' = yx x + yy y + ty
+interface Affine { xx: number; xy: number; tx: number; yx: number; yy: number; ty: number }
+const affine = (matrix: ArrayLike<number>, at = 0): Affine => ({
+    xx: matrix[at], xy: matrix[at + 1], tx: matrix[at + 3], yx: matrix[at + 4], yy: matrix[at + 5], ty: matrix[at + 7],
+})
+
+/** A sprite's atlas rectangle in texture coordinates and its skin transform as coefficient rows. */
+export interface CompiledSprite {
+    x: number
+    y: number
+    w: number
+    h: number
+    // 8 rows of 8 corner coefficients and a constant, or null for the identity
+    transform: Float64Array | null
 }
 
-function transformPoint(x: number, y: number, matrix: number[]) {
-    return [x * matrix[0] + y * matrix[1] + matrix[3], x * matrix[4] + y * matrix[5] + matrix[7]]
-}
-
-function transform(quad: number[], matrix: number[]) {
-    const [x1, y1, x2, y2, x3, y3, x4, y4] = quad
-    const [xx, xy, , tx, yx, yy, , ty] = matrix
-    return [
-        x1 * xx + y1 * xy + tx, x1 * yx + y1 * yy + ty,
-        x2 * xx + y2 * xy + tx, x2 * yx + y2 * yy + ty,
-        x3 * xx + y3 * xy + tx, x3 * yx + y3 * yy + ty,
-        x4 * xx + y4 * xy + tx, x4 * yx + y4 * yy + ty,
-    ]
-}
-
-function skinTransform(quad: number[], matrix?: SpriteTransform) {
-    if (!matrix) return quad
-    return corners.map((corner, index) => {
-        const row = matrix[corner]
-        if (!row) return quad[index]
-        return corners.reduce((sum, term, i) => sum + (row[term] ?? 0) * quad[i], row.c ?? 0)
+export function compileSprites(atlas: AtlasData): (CompiledSprite | undefined)[] {
+    return atlas.sprites.map(sprite => {
+        if (!sprite) return undefined
+        let transform: Float64Array | null = null
+        const matrix = sprite.transform
+        if (matrix) {
+            transform = new Float64Array(72)
+            corners.forEach((corner, index) => {
+                const row = matrix[corner]
+                const at = index * 9
+                if (!row) {
+                    transform![at + index] = 1
+                    return
+                }
+                corners.forEach((term, i) => { transform![at + i] = row[term] ?? 0 })
+                transform![at + 8] = row.c ?? 0
+            })
+        }
+        return { x: sprite.x / atlas.width, y: sprite.y / atlas.height, w: sprite.w / atlas.width, h: sprite.h / atlas.height, transform }
     })
 }
 
-function projectiveWeights([ax, ay, bx, by, cx, cy, dx, dy]: number[]) {
+function applySkinTransform(source: ArrayLike<number>, at: number, transform: Float64Array | null, out: Float64Array) {
+    if (!transform) {
+        for (let i = 0; i < 8; i++) out[i] = source[at + i]
+        return
+    }
+    for (let row = 0; row < 8; row++) {
+        const r = row * 9
+        let sum = transform[r + 8]
+        for (let i = 0; i < 8; i++) sum += transform[r + i] * source[at + i]
+        out[row] = sum
+    }
+}
+
+function projectiveWeights(quad: ArrayLike<number>): ArrayLike<number> {
+    const ax = quad[0], ay = quad[1], bx = quad[2], by = quad[3], cx = quad[4], cy = quad[5], dx = quad[6], dy = quad[7]
     const x = cx - ax, y = cy - ay, u = dx - bx, v = dy - by
     const startX = bx - ax, startY = by - ay
     const determinant = x * v - y * u
@@ -135,7 +169,11 @@ function projectiveWeights([ax, ay, bx, by, cx, cy, dx, dy]: number[]) {
     const t = (startX * v - startY * u) / determinant
     const p = (startX * y - startY * x) / determinant
     if (t <= 0 || t >= 1 || p <= 0 || p >= 1) return unitWeights
-    return [2 * (1 - t), 2 * (1 - p), 2 * t, 2 * p]
+    weightBuffer[0] = 2 * (1 - t)
+    weightBuffer[1] = 2 * (1 - p)
+    weightBuffer[2] = 2 * t
+    weightBuffer[3] = 2 * p
+    return weightBuffer
 }
 
 class VertexBatch {
@@ -159,7 +197,8 @@ class VertexBatch {
         return this.data.subarray(0, this.length)
     }
 
-    quad(screen: number[], [left, bottom, right, top]: TextureRegion, color: number[], weights: number[], bilinear: boolean) {
+    quad(screen: ArrayLike<number>, left: number, bottom: number, right: number, top: number,
+        r: number, g: number, b: number, a: number, weights: ArrayLike<number>, bilinear: boolean) {
         const end = this.length + this.stride
         if (end > this.data.length) {
             const size = Math.max(end, this.data.length * 2)
@@ -169,8 +208,8 @@ class VertexBatch {
         }
 
         const data = this.data
-        const [x0, y0, x1, y1, x2, y2, x3, y3] = screen
-        const [r, g, b, a] = color
+        const x0 = screen[0], y0 = screen[1], x1 = screen[2], y1 = screen[3]
+        const x2 = screen[4], y2 = screen[5], x3 = screen[6], y3 = screen[7]
         let offset = this.length
         if (this.layout === "instanced") {
             let attributes = offset + 8
@@ -183,7 +222,7 @@ class VertexBatch {
                 }
                 attributes += 4
             } else {
-                data.set(screen, offset)
+                for (let i = 0; i < 8; i++) data[offset + i] = screen[i]
             }
             data[attributes] = left
             data[attributes + 1] = bottom
@@ -206,7 +245,7 @@ class VertexBatch {
                     data[offset] = x
                     data[offset + 1] = y
                     data[offset + 2] = a
-                    data.set(screen, offset + 3)
+                    for (let j = 0; j < 8; j++) data[offset + 3 + j] = screen[j]
                     data[offset + 11] = left
                     data[offset + 12] = bottom
                     data[offset + 13] = right
@@ -264,20 +303,27 @@ class VertexBatch {
     }
 }
 
-const unitWeights = [1, 1, 1, 1]
-const whiteTint = [1, 1, 1]
-
-function quadVertices(out: VertexBatch, quad: number[], uv: TextureRegion, color: number[], aspect: number, mapping: Mapping) {
-    if (!quad.every(Number.isFinite)) return
-    const [x0, y0, x1, y1, x2, y2, x3, y3] = quad
+function quadVertices(out: VertexBatch, quad: ArrayLike<number>, left: number, bottom: number, right: number, top: number,
+    r: number, g: number, b: number, a: number, aspect: number, mapping: Mapping) {
+    const x0 = quad[0], y0 = quad[1], x1 = quad[2], y1 = quad[3], x2 = quad[4], y2 = quad[5], x3 = quad[6], y3 = quad[7]
+    if (!(Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1)
+        && Number.isFinite(x2) && Number.isFinite(y2) && Number.isFinite(x3) && Number.isFinite(y3))) return
     if (Math.min(x0, x1, x2, x3) > aspect || Math.max(x0, x1, x2, x3) < -aspect
         || Math.min(y0, y1, y2, y3) > 1 || Math.max(y0, y1, y2, y3) < -1) return
     const weights = mapping === "projective" ? projectiveWeights(quad) : unitWeights
-    const screen = [x0 / aspect, y0, x1 / aspect, y1, x2 / aspect, y2, x3 / aspect, y3]
-    out.quad(screen, uv, color, weights, mapping === "bilinear")
+    const screen = screenQuad
+    screen[0] = x0 / aspect
+    screen[1] = y0
+    screen[2] = x1 / aspect
+    screen[3] = y1
+    screen[4] = x2 / aspect
+    screen[5] = y2
+    screen[6] = x3 / aspect
+    screen[7] = y3
+    out.quad(screen, left, bottom, right, top, r, g, b, a, weights, mapping === "bilinear")
 }
 
-function cover(quad: number[], image: number): TextureRegion {
+function cover(quad: ArrayLike<number>, image: number): TextureRegion {
     const width = Math.hypot(quad[6] - quad[0], quad[7] - quad[1])
     const height = Math.hypot(quad[2] - quad[0], quad[3] - quad[1])
     const target = height > 0 ? width / height : image
@@ -286,16 +332,24 @@ function cover(quad: number[], image: number): TextureRegion {
     return [u, 1 - v, 1 - u, v]
 }
 
-function curveOutside(quad: number[], controls: (number[] | undefined)[], matrix: number[], aspect: number) {
-    const [x1, y1, x2, y2, x3, y3, x4, y4] = quad
-    let left = Math.min(x1, x2, x3, x4), right = Math.max(x1, x2, x3, x4)
-    let bottom = Math.min(y1, y2, y3, y4), top = Math.max(y1, y2, y3, y4)
-    for (const control of controls) {
-        if (!control) continue
-        left = Math.min(left, control[0])
-        right = Math.max(right, control[0])
-        bottom = Math.min(bottom, control[1])
-        top = Math.max(top, control[1])
+function transformQuad(quad: Float64Array, m: Affine, out: Float64Array) {
+    for (let i = 0; i < 8; i += 2) {
+        const x = quad[i], y = quad[i + 1]
+        out[i] = x * m.xx + y * m.xy + m.tx
+        out[i + 1] = x * m.yx + y * m.yy + m.ty
+    }
+}
+
+// Whether a curve, bounded by its quad and control points, is entirely off screen.
+function curveOutside(q: Float64Array, controls: Float64Array, controlCount: number, m: Affine, aspect: number) {
+    let left = Math.min(q[0], q[2], q[4], q[6]), right = Math.max(q[0], q[2], q[4], q[6])
+    let bottom = Math.min(q[1], q[3], q[5], q[7]), top = Math.max(q[1], q[3], q[5], q[7])
+    for (let i = 0; i < controlCount; i++) {
+        if (Number.isNaN(controls[i * 2])) continue
+        left = Math.min(left, controls[i * 2])
+        right = Math.max(right, controls[i * 2])
+        bottom = Math.min(bottom, controls[i * 2 + 1])
+        top = Math.max(top, controls[i * 2 + 1])
     }
     function outside(x: number, y: number, offset: number, limit: number) {
         const x0 = left * x, x1 = right * x, y0 = bottom * y, y1 = top * y
@@ -305,56 +359,76 @@ function curveOutside(quad: number[], controls: (number[] | undefined)[], matrix
         const margin = 64 * Number.EPSILON * Math.max(1, Math.abs(x0), Math.abs(x1), Math.abs(y0), Math.abs(y1), Math.abs(offset))
         return Number.isFinite(min) && Number.isFinite(max) && (min - margin > limit || max + margin < -limit)
     }
-    return outside(matrix[0], matrix[1], matrix[3], aspect) || outside(matrix[4], matrix[5], matrix[7], 1)
+    return outside(m.xx, m.xy, m.tx, aspect) || outside(m.yx, m.yy, m.ty, 1)
 }
 
+// curve control points and their offsets from the edge midpoints, NaN where an edge is straight
+const controlPoints = new Float64Array(4)
+const controlOffsets = new Float64Array(4)
+const VERTICAL_EDGES = new Set([3, 4, 5])
+// position in the control array of the first and second edge, per edge code (B, BT, L, LR, R, T)
+const EDGE_SLOTS: readonly (readonly [number, number])[] = [
+    [-1, -1], [0, -1], [0, 2], [0, -1], [0, 2], [-1, 0], [-1, 0],
+]
+
 function drawSprite(
-    out: VertexBatch, command: Pick<WatchDraw, "quad" | "alpha" | "curve">, sprite: AtlasSprite | undefined,
-    atlas: AtlasData, matrix: number[], aspect: number, mapping: Mapping, tint = whiteTint,
+    out: VertexBatch, source: Float32Array, at: number, alpha: number, sprite: CompiledSprite | undefined,
+    m: Affine, aspect: number, mapping: Mapping, r = 1, g = 1, b = 1, edgeCode = 0, segments = 0, controlAt = 0,
 ) {
-    if (!sprite || !(command.alpha > 0)) return
-    const quad = skinTransform(command.quad, sprite.transform)
-    const x = sprite.x / atlas.width, y = sprite.y / atlas.height
-    const w = sprite.w / atlas.width, h = sprite.h / atlas.height
-    const color = [...tint, command.alpha]
-    if (!command.curve) {
-        quadVertices(out, transform(quad, matrix), [x, y + h, x + w, y], color, aspect, mapping)
+    if (!sprite || !(alpha > 0)) return
+    const q = skinQuad
+    applySkinTransform(source, at, sprite.transform, q)
+    const { x, y, w, h } = sprite
+    if (!edgeCode) {
+        transformQuad(q, m, segmentQuad)
+        quadVertices(out, segmentQuad, x, y + h, x + w, y, r, g, b, alpha, aspect, mapping)
         return
     }
 
-    const [edges, segments, cp] = command.curve
-    const vertical = edges.includes("L") || edges.includes("R")
-    const controls = [0, 1].map(which => {
-        const name = (vertical ? "LR" : "BT")[which]
-        const at = edges.indexOf(name) * 2
-        if (at >= 0) return sample(quad, (cp[at] + 1) / 2, (cp[at + 1] + 1) / 2)
-    })
-    if (Number.isInteger(segments) && curveOutside(quad, controls, matrix, aspect)) return
-    const offsets = controls.map((control, which) => {
-        if (!control) return
-        const middle = vertical ? sample(quad, which, 0.5) : sample(quad, 0.5, which)
-        return [control[0] - middle[0], control[1] - middle[1]]
-    })
-    function edge(which: 0 | 1, t: number) {
-        const [x, y] = vertical ? sample(quad, which, t) : sample(quad, t, which)
-        const offset = offsets[which]
-        if (!offset) return transformPoint(x, y, matrix)
-        const scale = 2 * t * (1 - t)
-        return transformPoint(x + scale * offset[0], y + scale * offset[1], matrix)
+    const vertical = VERTICAL_EDGES.has(edgeCode)
+    const sampleX = (u: number, v: number) => blend(blend(q[0], q[2], v), blend(q[6], q[4], v), u)
+    const sampleY = (u: number, v: number) => blend(blend(q[1], q[3], v), blend(q[7], q[5], v), u)
+    const slots = EDGE_SLOTS[edgeCode]
+    for (let which = 0; which < 2; which++) {
+        const slot = slots[which]
+        if (slot < 0) {
+            controlPoints[which * 2] = controlPoints[which * 2 + 1] = NaN
+            controlOffsets[which * 2] = controlOffsets[which * 2 + 1] = NaN
+            continue
+        }
+        const u = (source[controlAt + slot] + 1) / 2, v = (source[controlAt + slot + 1] + 1) / 2
+        const cx = sampleX(u, v), cy = sampleY(u, v)
+        controlPoints[which * 2] = cx
+        controlPoints[which * 2 + 1] = cy
+        controlOffsets[which * 2] = cx - (vertical ? sampleX(which, 0.5) : sampleX(0.5, which))
+        controlOffsets[which * 2 + 1] = cy - (vertical ? sampleY(which, 0.5) : sampleY(0.5, which))
     }
-
-    let first = edge(0, 0)
-    let second = edge(1, 0)
+    if (Number.isInteger(segments) && curveOutside(q, controlPoints, 2, m, aspect)) return
+    // writes the transformed point on an edge at t into segmentQuad[index], [index + 1]
+    const edge = (which: number, t: number, index: number) => {
+        let px = vertical ? sampleX(which, t) : sampleX(t, which)
+        let py = vertical ? sampleY(which, t) : sampleY(t, which)
+        const ox = controlOffsets[which * 2]
+        if (!Number.isNaN(ox)) {
+            const scale = 2 * t * (1 - t)
+            px += scale * ox
+            py += scale * controlOffsets[which * 2 + 1]
+        }
+        segmentQuad[index] = px * m.xx + py * m.xy + m.tx
+        segmentQuad[index + 1] = px * m.yx + py * m.yy + m.ty
+    }
+    // corner slots of the first and second edges at the start and end of a segment
+    const [firstStart, firstEnd, secondEnd, secondStart] = vertical ? [0, 2, 4, 6] : [0, 6, 4, 2]
     let previous = vertical ? y + h : x
     for (let i = 0; i < segments; i++) {
-        const t = (i + 1) / segments
-        const nextFirst = edge(0, t), nextSecond = edge(1, t)
+        const t0 = i / segments, t = (i + 1) / segments
+        edge(0, t0, firstStart)
+        edge(1, t0, secondStart)
+        edge(0, t, firstEnd)
+        edge(1, t, secondEnd)
         const next = vertical ? y + h * (1 - t) : x + w * t
-        const quad = vertical ? [...first, ...nextFirst, ...nextSecond, ...second] : [...first, ...second, ...nextSecond, ...nextFirst]
-        const uv: TextureRegion = vertical ? [x, previous, x + w, next] : [previous, y + h, next, y]
-        quadVertices(out, quad, uv, color, aspect, mapping)
-        first = nextFirst
-        second = nextSecond
+        if (vertical) quadVertices(out, segmentQuad, x, previous, x + w, next, r, g, b, alpha, aspect, mapping)
+        else quadVertices(out, segmentQuad, previous, y + h, next, y, r, g, b, alpha, aspect, mapping)
         previous = next
     }
 }
@@ -646,7 +720,7 @@ class WebGLSurface implements Surface {
         this.overlaySize = size
         const batch = this.overlayBatch
         batch.reset("projective")
-        batch.quad(viewportQuad, backgroundUv, [1, 1, 1, 1], unitWeights, false)
+        batch.quad(viewportQuad, ...backgroundUv, 1, 1, 1, 1, unitWeights, false)
         gl.blendFunc(gl.ONE, additive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA)
         try {
             this.draw(texture, batch.vertices(), "projective")
@@ -696,8 +770,8 @@ export class Graphics {
             this.batch = new VertexBatch("canvas")
             this.bilinear = true
         }
-        this.skin = skin && { data: skin.data, texture: this.surface.texture(skin.image, skin.data.interpolation) }
-        this.particle = particle && { data: particle.data, texture: this.surface.texture(particle.image, particle.data.interpolation) }
+        this.skin = skin && { sprites: compileSprites(skin.data), texture: this.surface.texture(skin.image, skin.data.interpolation) }
+        this.particle = particle && { sprites: compileSprites(particle.data), texture: this.surface.texture(particle.image, particle.data.interpolation) }
         this.composedBackground = Boolean(background?.layout)
         const backgroundImage = background?.layout
             ? composeBackground(background, "gl" in context ? context.gl.getParameter(context.gl.MAX_TEXTURE_SIZE) : this.surface.maxSize)
@@ -710,7 +784,8 @@ export class Graphics {
         return this.surface.maxSize
     }
 
-    frame(frame: WatchFrame, width: number, height: number, aspect: number, indicators?: TapIndicators) {
+    frame(source: FrameData | Partial<WatchFrame>, width: number, height: number, aspect: number, indicators?: TapIndicators) {
+        const frame = source instanceof FrameData ? source : FrameData.encode(source)
         const fit = Math.min(width, height * aspect)
         const w = Math.max(1, Math.round(fit)), h = Math.max(1, Math.round(fit / aspect))
         const viewport = { left: Math.floor((width - w) / 2), top: Math.ceil((height - h) / 2), width: w, height: h }
@@ -722,29 +797,39 @@ export class Graphics {
         }
     }
 
-    private paint(frame: WatchFrame, viewport: Viewport, aspect: number, indicators?: TapIndicators) {
+    private paint(frame: FrameData, viewport: Viewport, aspect: number, indicators?: TapIndicators) {
         const vertices = this.batch
+        const data = frame.data
         if (this.background) {
             vertices.reset()
-            const uv = this.composedBackground ? backgroundUv : cover(frame.background, this.backgroundAspect)
-            quadVertices(vertices, frame.background, uv, [1, 1, 1, 1], aspect, "projective")
+            const quad = data.subarray(frame.backgroundAt, frame.backgroundAt + 8)
+            const [left, bottom, right, top] = this.composedBackground ? backgroundUv : cover(quad, this.backgroundAspect)
+            quadVertices(vertices, quad, left, bottom, right, top, 1, 1, 1, 1, aspect, "projective")
             this.background.draw(vertices.vertices(), viewport)
         }
         if (this.skin) {
-            const { data, texture } = this.skin
+            const { sprites, texture } = this.skin
             const mapping = frame.projective ? "projective" : "bilinear"
             const kind = this.bilinear ? mapping : "projective"
+            const matrix = affine(data, frame.skinTransformAt)
             vertices.reset(kind)
-            for (const draw of frame.draws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.skinTransform, aspect, mapping)
+            for (let i = 0, at = frame.drawsAt; i < frame.drawCount; i++, at += DRAW_STRIDE) {
+                drawSprite(vertices, data, at + 2, data[at + 1], sprites[data[at]], matrix, aspect, mapping,
+                    1, 1, 1, data[at + 14], data[at + 15], at + 16)
+            }
             texture.draw(vertices.vertices(), viewport, kind)
         }
         if (this.particle) {
-            const { data, texture } = this.particle
+            const { sprites, texture } = this.particle
+            const matrix = affine(data, frame.particleTransformAt)
             vertices.reset("particle")
-            for (const draw of frame.particleDraws) drawSprite(vertices, draw, data.sprites[draw.sprite], data, frame.particleTransform, aspect, "affine", draw.color)
+            for (let i = 0, at = frame.particleDrawsAt; i < frame.particleDrawCount; i++, at += PARTICLE_DRAW_STRIDE) {
+                drawSprite(vertices, data, at + 1, data[at + 12], sprites[data[at]], matrix, aspect, "affine",
+                    data[at + 9], data[at + 10], data[at + 11])
+            }
             texture.draw(vertices.vertices(), viewport, "particle")
         }
-        if (indicators?.enabled && frame.touches.length) {
+        if (indicators?.enabled && frame.hasTouches) {
             const layer = this.touchLayer ??= new TouchLayer()
             const additive = layer.draw(frame.touches, indicators, viewport.width, viewport.height, aspect)
             this.surface.overlay(layer.canvas, viewport, additive)

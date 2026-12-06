@@ -203,7 +203,8 @@ test("renders an npm Next RUSH chart, seeks both ways, and adapts to its contain
         }, { controls: false })
         const { canvas } = player
         window.player = player
-        player.addEventListener("frame", event => { window.frame = event.detail })
+        // the frame is a view of the runtime's output; toJSON gives a plain copy for the test to read
+        player.addEventListener("frame", event => { window.frame = event.detail.toJSON() })
         await player.seek(1.8)
         const gl = canvas.getContext("webgl2")
         const pixels = new Uint8Array(canvas.width * canvas.height * 4)
@@ -527,13 +528,13 @@ test("loads chart and textures concurrently and applies settings from the Next R
     expect(await settings.getByRole("checkbox").count()).toBeGreaterThan(0)
     expect(await settings.getByRole("combobox").count()).toBeGreaterThan(0)
     await expect(settings.getByRole("checkbox", { name: "Haptic", exact: true })).toBeDisabled()
-    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeDisabled()
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toHaveCount(0)
     await expect(settings.getByRole("combobox", { name: "Preview Display Mode", exact: true })).toBeDisabled()
     await page.evaluate(() => { document.documentElement.lang = "ko-KR" })
     const korean = page.getByRole("form", { name: "엔진 설정" })
     await expect(korean.getByRole("slider", { name: "노트 속도", exact: true })).toHaveValue("6")
     await expect(korean.getByRole("slider", { name: "롱 노트 불투명도", exact: true })).toBeVisible()
-    await expect(korean.getByRole("combobox", { name: "진동 모드", exact: true }).locator("option[value='0']")).toHaveText("사용 안 함")
+    await expect(korean.getByRole("combobox", { name: "커스텀 점수 표시", exact: true }).locator("option[value='0']")).toHaveText("사용 안 함")
     await expect(page.getByRole("button", { name: "재생", exact: true })).toBeVisible()
     await page.evaluate(() => { document.documentElement.lang = "es-MX" })
     await expect(settings.getByRole("slider", { name: "Long Note Transparency", exact: true })).toBeVisible()
@@ -656,7 +657,7 @@ test("falls back to inline WASM, regular images, and WebGL 1 on a limited browse
             level: "/level", skin: { data: "/skin", texture: "/atlas" },
         })
         let frame
-        player.addEventListener("frame", event => { frame = event.detail })
+        player.addEventListener("frame", event => { frame = event.detail.toJSON() })
         await player.seek(1.8)
         const gl = player.canvas.getContext("webgl")
         const pixels = new Uint8Array(player.canvas.width * player.canvas.height * 4)
@@ -714,7 +715,9 @@ test("renders with Canvas 2D and keeps settings available when an engine reads d
     expect(result.draws.some(draw => sprites[draw.sprite].name.startsWith("#NOTE_"))).toBeTruthy()
     await page.getByText("Settings", { exact: true }).click()
     const settings = page.getByRole("form", { name: "Engine settings" })
-    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeEnabled()
+    await expect(settings.getByRole("combobox", { name: "Skill Mode", exact: true })).toBeEnabled()
+    // judgment haptics only happen in replays, so Watch autoplay leaves the option out
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toHaveCount(0)
     await page.evaluate(() => window.canvasPlayer.dispose())
 })
 
@@ -1334,4 +1337,405 @@ test("skips Canvas 2D triangles outside the viewport in a warped sprite", async 
     expect(result.calls).toBe(9)
     expect(result.center[0]).toBeGreaterThan(200)
     expect(result.top).toEqual([0, 0, 0, 255])
+})
+
+test("locks a replay to its recorded options until the viewer's Watch options override them", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview, mountWatchPreview } = await import("/index.js")
+        const nodes = []
+        const value = value => nodes.push({ value }) - 1
+        const call = (func, ...args) => nodes.push({ func, args }) - 1
+        const set = (offset, result) => call("Set", value(1004), value(offset), result)
+        const preprocess = call("Execute", set(0, call("BeatToTime", value(4))), set(2, call("Get", value(2002), value(1))))
+        const json = data => new Blob([JSON.stringify(data)])
+        const configuration = {
+            options: [
+                { name: "#SPEED", type: "slider", def: 1, min: 0.5, max: 2, step: 0.1 },
+                { name: "Lane Count", type: "slider", def: 3, min: 1, max: 12, step: 1 },
+                { name: "Watch Only", type: "toggle", def: 0 },
+                { name: "Replay Only", type: "toggle", def: 0 },
+            ],
+        }
+        const source = replay => ({
+            watch: json({
+                nodes, updateSpawn: value(0), archetypes: [{ name: "Note", preprocess: { index: preprocess }, imports: [] }],
+                skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+            }),
+            configuration: json(configuration),
+            level: json({ entities: [
+                { archetype: "#BPM_CHANGE", data: [{ name: "#BEAT", value: 0 }, { name: "#BPM", value: 120 }] },
+                { archetype: "Note" },
+            ] }),
+            runtime: { options: { "#SPEED": 1, "Lane Count": 4 } },
+            replay: !replay ? null : {
+                data: json({
+                    duration: 3, inputOffset: 0, entities: [{ data: [] }, { data: [] }],
+                    inputs: { entityIndex: [], judgment: [], accuracy: [] },
+                }),
+                configuration: json({ options: [2, 9], optionNames: ["#SPEED", "Lane Count"] }),
+            },
+        })
+        const optionModes = { "Watch Only": "watch", "Replay Only": "replay" }
+        let frame
+        const watch = frame => [...frame.background.slice(0, 1), frame.background[2]]
+        const player = await WatchPreview.create(document.querySelector("canvas"), source(true), { worker: false, optionModes })
+        player.addEventListener("frame", ({ detail }) => { frame = detail })
+        await player.seek(0)
+        const states = []
+        const state = () => states.push({
+            locked: player.optionsLocked, override: player.overrideReplayOptions, frame: watch(frame),
+            active: player.getOptions()["Lane Count"], viewer: player.getWatchOptions()["Lane Count"],
+        })
+        state()
+        await player.setOptions({ "Lane Count": 6 })
+        await player.seek(0)
+        state()
+        let changes = 0
+        player.addEventListener("optionschange", () => changes++)
+        await player.setOverrideReplayOptions(true)
+        await player.seek(0)
+        state()
+        await player.setOptions({ "Lane Count": 7 })
+        await player.seek(0)
+        state()
+        await player.setOverrideReplayOptions(false)
+        await player.seek(0)
+        state()
+        const recorded = player.getRecordedOptions()
+        const shown = ["Watch Only", "Replay Only", "Lane Count"].map(name => player.isOptionShown(name))
+        player.dispose()
+
+        const overridden = await WatchPreview.create(document.querySelector("canvas"), source(true), { worker: false, overrideReplayOptions: true })
+        overridden.addEventListener("frame", ({ detail }) => { frame = detail })
+        await overridden.seek(0)
+        const initial = { override: overridden.overrideReplayOptions, frame: watch(frame) }
+        overridden.dispose()
+
+        const autoplay = await WatchPreview.create(document.querySelector("canvas"), source(false), { worker: false, optionModes })
+        const autoplayShown = ["Watch Only", "Replay Only"].map(name => autoplay.isOptionShown(name))
+        autoplay.dispose()
+
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.append(container)
+        window.mounted = await mountWatchPreview(container, source(true), { optionModes })
+        return { states, changes, recorded, shown, initial, autoplayShown }
+    })
+    expect(result.states).toEqual([
+        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 4 },
+        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 6 },
+        { locked: false, override: true, frame: [1, 6], active: 6, viewer: 6 },
+        { locked: false, override: true, frame: [1, 7], active: 7, viewer: 7 },
+        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 7 },
+    ])
+    expect(result.changes).toBe(3)
+    expect(result.recorded).toEqual({ "#SPEED": 2, "Lane Count": 9, "Watch Only": 0, "Replay Only": 0 })
+    expect(result.shown).toEqual([false, true, true])
+    expect(result.initial).toEqual({ override: true, frame: [1, 4] })
+    expect(result.autoplayShown).toEqual([true, false])
+
+    await page.getByText("Settings", { exact: true }).click()
+    const settings = page.getByRole("form", { name: "Engine settings" })
+    const lanes = settings.getByRole("slider", { name: "Lane Count", exact: true })
+    const override = settings.getByRole("checkbox", { name: "Use my settings", exact: true })
+    await expect(lanes).toHaveValue("9")
+    await expect(lanes).toBeDisabled()
+    await expect(settings.getByText("The replay's recorded settings are in use.")).toBeVisible()
+    await expect(settings.getByRole("checkbox", { name: "Watch Only", exact: true })).toHaveCount(0)
+    await expect(settings.getByRole("checkbox", { name: "Replay Only", exact: true })).toBeVisible()
+    await override.check()
+    await expect(lanes).toBeEnabled()
+    await expect(lanes).toHaveValue("4")
+    await expect(settings.getByRole("slider", { name: "Speed", exact: true })).toBeDisabled()
+    await override.uncheck()
+    await expect(lanes).toHaveValue("9")
+    expect(await page.evaluate(() => window.mounted.getWatchOptions()["Lane Count"])).toBe(4)
+    await page.evaluate(() => window.mounted.dispose())
+})
+
+test("takes typed values on sliders and follows site theme variables without changing the default look", async ({ page }) => {
+    await page.goto(base)
+    await page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        window.player = await mountWatchPreview(container, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        })
+        window.container = container
+    })
+    const timeline = page.getByRole("slider", { name: "Playback position", exact: true })
+    await expect(timeline).toHaveCSS("accent-color", "rgb(147, 171, 255)")
+    await page.evaluate(() => window.container.style.setProperty("--sonolus-preview-accent", "rgb(10, 200, 30)"))
+    await expect(timeline).toHaveCSS("accent-color", "rgb(10, 200, 30)")
+    // ::part rules a site already has still win over the theme variables
+    await page.addStyleTag({ content: ".sonolus-next-rush-preview::part(timeline) { accent-color: rgb(1, 2, 3) }" })
+    await expect(timeline).toHaveCSS("accent-color", "rgb(1, 2, 3)")
+
+    await page.getByText("Settings", { exact: true }).click()
+    const settings = page.getByRole("form", { name: "Engine settings" })
+    const speed = settings.getByRole("slider", { name: "Note speed", exact: true })
+    const readout = speed.locator("xpath=following-sibling::*[1]")
+    await readout.click()
+    const field = settings.getByRole("spinbutton", { name: "Enter a value", exact: true })
+    await expect(field).toBeFocused()
+    await field.fill("8.5")
+    await field.press("Enter")
+    await expect(field).toHaveCount(0)
+    await expect(speed).toHaveValue("8.5")
+    await settings.getByRole("button", { name: "Apply", exact: true }).click()
+    await expect.poll(() => page.evaluate(() => window.player.getOptions()["#NOTE_SPEED"])).toBe(8.5)
+    await page.getByText("Settings", { exact: true }).click()
+    await readout.click()
+    await field.fill("3")
+    await field.press("Escape")
+    await expect(speed).toHaveValue("8.5")
+    const volume = page.getByRole("slider", { name: "Music volume", exact: true })
+    await volume.locator("xpath=following-sibling::*[1]").click()
+    await page.getByRole("spinbutton", { name: "Enter a value", exact: true }).fill("40")
+    await page.getByRole("spinbutton", { name: "Enter a value", exact: true }).blur()
+    await expect.poll(() => page.evaluate(() => window.player.bgmVolume)).toBeCloseTo(0.4)
+
+    await page.locator('[part~="time-display"]').click()
+    const time = page.getByRole("textbox", { name: "Go to time", exact: true })
+    await time.fill("0:03")
+    await time.press("Enter")
+    await expect.poll(() => page.evaluate(() => window.player.currentTime)).toBeCloseTo(3, 1)
+    await page.evaluate(() => window.player.dispose())
+})
+
+test("exports the chart as an MP4 video with its sound track and restores the player", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { mountWatchPreview, exportSize } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        const player = await mountWatchPreview(container, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" }, bgm: "/bgm.wav",
+            effect: { data: "/effect", audio: "/audio.zip" },
+        }, { exportVideo: true })
+        window.player = player
+        await player.seek(1.5)
+        const before = { time: player.currentTime, width: player.canvas.width, height: player.canvas.height }
+        const progress = []
+        const events = []
+        player.addEventListener("exportstart", () => events.push("start"))
+        player.addEventListener("exportend", () => events.push("end"))
+        const started = performance.now()
+        const video = await player.exportVideo({ height: 480, fps: 30, onProgress: value => progress.push(value) })
+        const elapsed = performance.now() - started
+        const head = new Uint8Array(await video.blob.slice(0, 12).arrayBuffer())
+        const bytes = new Uint8Array(await video.blob.arrayBuffer())
+        const text = new TextDecoder("latin1").decode(bytes)
+        const element = document.createElement("video")
+        element.muted = true
+        element.src = URL.createObjectURL(video.blob)
+        const playable = await new Promise(resolve => {
+            element.onloadedmetadata = () => resolve({ width: element.videoWidth, height: element.videoHeight, duration: element.duration })
+            element.onerror = () => resolve({ error: element.error?.message ?? "error" })
+        })
+        const controller = new AbortController()
+        const cancelled = player.exportVideo({ height: 720, fps: 30, signal: controller.signal })
+        controller.abort()
+        const aborted = await cancelled.then(() => "", error => error.name)
+        const after = { time: player.currentTime, width: player.canvas.width, height: player.canvas.height }
+        let sizes
+        try { exportSize(4000) } catch (error) { sizes = error.message }
+        return {
+            before, after, events, elapsed, aborted, playable, sizes,
+            info: { width: video.width, height: video.height, fps: video.fps, audio: video.audio, codec: video.codec },
+            ftyp: new TextDecoder().decode(head.subarray(4, 8)), moov: text.includes("moov"), size: video.blob.size,
+            progress: { first: progress[0], last: progress.at(-1), ordered: progress.every((v, i) => i === 0 || v >= progress[i - 1]) },
+            exportSizes: [480, 720, 1080, 1440, 2160].map(height => exportSize(height)),
+        }
+    })
+    expect(result.info).toMatchObject({ width: 854, height: 480, fps: 30, audio: true })
+    expect(result.ftyp).toBe("ftyp")
+    expect(result.moov).toBe(true)
+    expect(result.progress).toMatchObject({ last: 1, ordered: true })
+    expect(result.events).toEqual(["start", "end", "start", "end"])
+    expect(result.aborted).toBe("AbortError")
+    expect(result.after).toEqual(result.before)
+    expect(result.sizes).toContain("480 to 2160")
+    expect(result.exportSizes).toEqual([
+        { width: 854, height: 480 }, { width: 1280, height: 720 }, { width: 1920, height: 1080 },
+        { width: 2560, height: 1440 }, { width: 3840, height: 2160 },
+    ])
+    if (!result.playable.error) {
+        expect(result.playable.width).toBe(854)
+        expect(result.playable.height).toBe(480)
+        expect(result.playable.duration).toBeGreaterThan(5)
+    }
+    await page.evaluate(() => window.player.dispose())
+})
+
+test("remembers the viewer's replay override for replays opened later", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview, getReplayOverridePreference, setReplayOverridePreference } = await import("/index.js")
+        const nodes = []
+        const value = value => nodes.push({ value }) - 1
+        const call = (func, ...args) => nodes.push({ func, args }) - 1
+        const preprocess = call("Set", value(1004), value(2), call("Get", value(2002), value(1)))
+        const json = data => new Blob([JSON.stringify(data)])
+        const source = () => ({
+            watch: json({
+                nodes, updateSpawn: value(0), archetypes: [{ name: "Note", preprocess: { index: preprocess }, imports: [] }],
+                skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+            }),
+            configuration: json({ options: [
+                { name: "#SPEED", type: "slider", def: 1, min: 0.5, max: 2, step: 0.1 },
+                { name: "Lane Count", type: "slider", def: 3, min: 1, max: 12, step: 1 },
+            ] }),
+            level: json({ entities: [{ archetype: "Note" }] }),
+            runtime: { options: { "Lane Count": 4 } },
+            replay: {
+                data: json({ duration: 3, inputOffset: 0, entities: [{ data: [] }], inputs: { entityIndex: [], judgment: [], accuracy: [] } }),
+                configuration: json({ options: [9], optionNames: ["Lane Count"] }),
+            },
+        })
+        async function open(options) {
+            const player = await WatchPreview.create(document.querySelector("canvas"), source(), { worker: false, ...options })
+            let lanes
+            player.addEventListener("frame", ({ detail }) => { lanes = detail.background[2] })
+            await player.seek(0)
+            const state = { override: player.overrideReplayOptions, lanes }
+            return { player, state }
+        }
+        const first = await open()
+        const initial = { ...first.state, stored: getReplayOverridePreference() }
+        await first.player.setOverrideReplayOptions(true)
+        first.player.dispose()
+        const second = await open()
+        const remembered = { ...second.state, stored: localStorage.getItem("sonolus-next-rush-preview:override-replay") }
+        second.player.dispose()
+        const explicit = await open({ overrideReplayOptions: false })
+        const site = explicit.state
+        explicit.player.dispose()
+        const local = await open({ rememberReplayOverride: false })
+        await local.player.setOverrideReplayOptions(false)
+        local.player.dispose()
+        const kept = getReplayOverridePreference()
+        setReplayOverridePreference(false)
+        const third = await open()
+        const off = third.state
+        third.player.dispose()
+        return { initial, remembered, site, kept, off }
+    })
+    expect(result.initial).toEqual({ override: false, lanes: 9, stored: false })
+    expect(result.remembered).toEqual({ override: true, lanes: 4, stored: "1" })
+    expect(result.site).toEqual({ override: false, lanes: 9 })
+    expect(result.kept).toBe(true)
+    expect(result.off).toEqual({ override: false, lanes: 9 })
+})
+
+test("reuses a disposed player's worker and engine, and keeps preprocessed states for options it returns to", async ({ page }) => {
+    await page.addInitScript(() => {
+        window.workers = []
+        window.frameRequests = []
+        const Base = window.Worker
+        window.Worker = class extends Base {
+            constructor(...args) {
+                super(...args)
+                this.terminated = false
+                window.workers.push(this)
+            }
+            postMessage(message, transfer) {
+                if (message?.type === "frame") window.frameRequests.push([message.time, message.seek])
+                return super.postMessage(message, transfer)
+            }
+            terminate() {
+                this.terminated = true
+                return super.terminate()
+            }
+        }
+    })
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        const canvas = document.querySelector("canvas")
+        async function open(options) {
+            const start = performance.now()
+            const player = await WatchPreview.create(canvas, source, options)
+            const loaded = performance.now() - start
+            let draws
+            player.addEventListener("frame", ({ detail }) => { draws = JSON.stringify(detail.draws) })
+            await player.seek(2)
+            return { player, loaded, draws: () => draws }
+        }
+        const first = await open()
+        const drawn = first.draws()
+        first.player.dispose()
+        const kept = window.workers.length === 1 && !window.workers[0].terminated
+        const provided = new Worker(new URL("/worker.js", location.href), { type: "module" })
+        const second = await open({ worker: provided })
+        const reused = { workers: window.workers.length, providedTerminated: provided.terminated, same: second.draws() === drawn }
+
+        await second.player.setOptions({ "#NOTE_SPEED": 9 })
+        await second.player.seek(2)
+        const changed = second.draws()
+        const start = performance.now()
+        await second.player.setOptions({ "#NOTE_SPEED": 6 })
+        const back = performance.now() - start
+        await second.player.seek(2)
+        const restored = second.draws() === drawn && changed !== drawn
+
+        window.frameRequests.length = 0
+        await second.player.play()
+        await new Promise(resolve => setTimeout(resolve, 600))
+        second.player.pause()
+        const playing = window.frameRequests.filter(([, seek]) => !seek).map(([time]) => time)
+        const forward = playing.every((time, i) => i === 0 || time >= playing[i - 1])
+        second.player.dispose()
+
+        const before = window.workers.length
+        const fresh = await open({ reuseEngine: false })
+        const notReused = window.workers.length === before + 1
+        fresh.player.dispose()
+        const inline = await open({ worker: false })
+        inline.player.dispose()
+        const inlineAgain = await open({ worker: false })
+        const inlineSame = inlineAgain.draws() === drawn
+        inlineAgain.player.dispose()
+        return { kept, reused, restored, back, forward, frames: playing.length, notReused, inlineSame }
+    })
+    expect(result.kept).toBe(true)
+    expect(result.reused).toEqual({ workers: 2, providedTerminated: true, same: true })
+    expect(result.restored).toBe(true)
+    expect(result.forward).toBe(true)
+    expect(result.frames).toBeGreaterThan(5)
+    expect(result.notReused).toBe(true)
+    expect(result.inlineSame).toBe(true)
+})
+
+test("draws at no more than the maximum pixel ratio", async ({ browser }) => {
+    const context = await browser.newContext({ deviceScaleFactor: 3 })
+    const page = await context.newPage()
+    await page.goto(base)
+    const sizes = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        const canvas = document.querySelector("canvas")
+        const capped = await WatchPreview.create(canvas, source, { maxPixelRatio: 2, worker: false })
+        const limited = [canvas.width, canvas.height]
+        capped.dispose()
+        const full = await WatchPreview.create(canvas, source, { worker: false })
+        const native = [canvas.width, canvas.height]
+        full.dispose()
+        return { limited, native }
+    })
+    expect(sizes).toEqual({ limited: [960, 540], native: [1440, 810] })
+    await context.close()
 })

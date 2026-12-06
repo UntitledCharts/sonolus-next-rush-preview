@@ -141,10 +141,74 @@ impl ShiftedMemory {
     }
 }
 
+// values a compiled subtree may hold at once; deeper ones run recursively
+const STACK: usize = 64;
+
+fn stack_depth(shifted_memory: &[ShiftedMemory], code: &[Ins]) -> usize {
+    let mut depth = 0usize;
+    let mut max = 0;
+    for ins in code {
+        let (pops, pushes) = match *ins {
+            Ins::Pop => (1, 0),
+            Ins::ReadAt(_) | Ins::ReadTemporaryAt | Ins::Write(..) | Ins::WriteTemporary(_) => {
+                (1, 1)
+            }
+            Ins::WriteTemporaryAndReturn(..) | Ins::Select(..) | Ins::Unary(_) => (1, 1),
+            Ins::WriteAt(_) | Ins::WriteTemporaryAt | Ins::Binary(_) => (2, 1),
+            Ins::DirectMemory(.., value) => (usize::from(value), 1),
+            Ins::ShiftedMemory(index) => {
+                let memory = &shifted_memory[index as usize];
+                let value = memory.value.is_some() && !matches!(memory.mode, Memory::Get);
+                (1 + usize::from(value), 1)
+            }
+            Ins::Memory(.., count) | Ins::Eager(_, count) => (usize::from(count), 1),
+            _ => (0, 1),
+        };
+        depth = depth - pops + pushes;
+        max = max.max(depth);
+    }
+    max
+}
+
+// One step of a straight subtree compiled to run on a value stack, in the order `straight` runs it.
+#[derive(Clone, Copy)]
+enum Ins {
+    Push(f32),
+    Pop,
+    Read(i32, i32),
+    ReadAt(i32),
+    ReadTemporary(i32),
+    ReadTemporaryAt,
+    Write(i32, i32),
+    WriteAt(i32),
+    WriteTemporary(i32),
+    WriteTemporaryAt,
+    WriteTemporaryAndReturn(i32, f32),
+    WriteValue(i32, i32, f32),
+    DirectMemory(Memory, i32, i32, bool),
+    ShiftedMemory(u32),
+    Scalar(Op, Scalar, Scalar),
+    Binary(Op),
+    Select(f32, f32),
+    Memory(Memory, Address, u8),
+    Unary(Op),
+    Eager(Op, u8),
+}
+
 pub struct Program {
     nodes: Vec<Node>,
     shifted_memory: Vec<ShiftedMemory>,
+    code: Vec<Ins>,
+    // where each compiled straight subtree starts in `code` and how many steps it has, or u32::MAX
+    entries: Vec<(u32, u32)>,
+    // For a subtree without branches, loops or faults: its step count in the low 32 bits and its
+    // height above them, so `eval` can charge it once and run it without per-node checks. 0 otherwise.
+    straight: Vec<u64>,
 }
+
+// a subtree is only run straight when it cannot come near the call depth limit
+const STRAIGHT_MARGIN: usize = 4;
+const STRAIGHT_MAX_STEPS: u64 = 1 << 24;
 
 // Keep the value and control-flow tag in one WebAssembly return register.
 #[derive(Clone, Copy)]
@@ -256,9 +320,9 @@ impl Program {
                 Ok(match node {
                     RawNode::Value { value } => Node::Value(value),
                     RawNode::Call { func, args } => {
-                        let found = match opcodes.get(func.as_str()) {
+                        let found = match opcodes.get(&*func) {
                             Some(&found) => found,
-                            None => *opcodes.entry(func.clone()).or_insert(opcode(&func)),
+                            None => *opcodes.entry(func.to_string()).or_insert(opcode(&func)),
                         };
                         let (op, min, max) = found.ok_or_else(|| {
                             format!("Unsupported Watch instruction {func} at node {i}")
@@ -385,9 +449,577 @@ impl Program {
                 nodes[index] = Node::ScalarBinary(*op, left, right);
             }
         }
-        Ok(Self {
+        let mut program = Self {
             nodes,
             shifted_memory,
+            code: Vec::new(),
+            entries: Vec::new(),
+            straight: Vec::new(),
+        };
+        program.straight = program.straight_costs();
+        program.compile_straight();
+        Ok(program)
+    }
+
+    fn straight_costs(&self) -> Vec<u64> {
+        const UNKNOWN: u64 = u64::MAX;
+        const VISITING: u64 = u64::MAX - 1;
+        let mut costs = vec![UNKNOWN; self.nodes.len()];
+        // nodes are visited after their children, without recursion, so deep trees cannot overflow the stack
+        let mut stack = Vec::new();
+        for root in 0..self.nodes.len() {
+            if costs[root] != UNKNOWN {
+                continue;
+            }
+            stack.push(root);
+            while let Some(&node) = stack.last() {
+                if costs[node] == UNKNOWN {
+                    costs[node] = VISITING;
+                    let before = stack.len();
+                    self.children(node, |child| {
+                        if costs[child] == UNKNOWN {
+                            stack.push(child);
+                        }
+                    });
+                    if stack.len() > before {
+                        continue;
+                    }
+                }
+                stack.pop();
+                if costs[node] == VISITING {
+                    costs[node] = self.straight_cost(node, &costs).unwrap_or(0);
+                }
+            }
+        }
+        costs
+    }
+
+    // Compiles the straight subtrees that branching code runs, so they run as one loop.
+    fn compile_straight(&mut self) {
+        let count = self.nodes.len();
+        let mut entered = vec![false; count];
+        for node in 0..count {
+            if self.straight[node] == 0 {
+                self.children(node, |child| entered[child] = true);
+            }
+        }
+        // callbacks start at nodes no other node uses
+        let mut used = vec![false; count];
+        for node in 0..count {
+            self.children(node, |child| used[child] = true);
+        }
+        let mut code = Vec::new();
+        let mut entries = vec![(u32::MAX, 0); count];
+        for node in 0..count {
+            if self.straight[node] == 0 || !(entered[node] || !used[node]) {
+                continue;
+            }
+            let start = code.len();
+            self.emit(node, &mut code);
+            if code.len() - start < 2
+                || code.len() > u32::MAX as usize / 2
+                || stack_depth(&self.shifted_memory, &code[start..]) > STACK
+            {
+                // a single step gains nothing over the recursive path
+                code.truncate(start);
+                continue;
+            }
+            entries[node] = (start as u32, (code.len() - start) as u32);
+        }
+        self.code = code;
+        self.entries = entries;
+    }
+
+    fn emit(&self, node: usize, code: &mut Vec<Ins>) {
+        match &self.nodes[node] {
+            Node::Value(value) => code.push(Ins::Push(*value)),
+            Node::Call(op, args) => {
+                use Op::*;
+                match op {
+                    Execute | Execute0 => {
+                        for (i, &arg) in args.iter().enumerate() {
+                            self.emit(arg, code);
+                            if i + 1 < args.len() || matches!(op, Execute0) {
+                                code.push(Ins::Pop);
+                            }
+                        }
+                        if args.is_empty() || matches!(op, Execute0) {
+                            code.push(Ins::Push(0.0));
+                        }
+                    }
+                    Add | Subtract | Multiply | Divide | Mod | Rem | Power => {
+                        let Some((&first, rest)) = args.split_first() else {
+                            let value = flag(matches!(op, Multiply | Divide | Power));
+                            return code.push(Ins::Push(value));
+                        };
+                        self.emit(first, code);
+                        for &arg in rest {
+                            self.emit(arg, code);
+                            code.push(Ins::Binary(*op));
+                        }
+                    }
+                    Memory(mode, address) => {
+                        let args = &args[..args.len().min(5)];
+                        for &arg in args {
+                            self.emit(arg, code);
+                        }
+                        code.push(Ins::Memory(*mode, *address, args.len() as u8));
+                    }
+                    _ if args.len() == 1 && Self::is_unary(*op) => {
+                        self.emit(args[0], code);
+                        code.push(Ins::Unary(*op));
+                    }
+                    _ => {
+                        let args = &args[..args.len().min(19)];
+                        for &arg in args {
+                            self.emit(arg, code);
+                        }
+                        code.push(Ins::Eager(*op, args.len() as u8));
+                    }
+                }
+            }
+            Node::Select(test, yes, no) => {
+                self.emit(*test, code);
+                code.push(Ins::Select(*yes, *no));
+            }
+            Node::Sequence(body, value) => {
+                for &instruction in body.iter() {
+                    self.emit(instruction, code);
+                    code.push(Ins::Pop);
+                }
+                code.push(Ins::Push(*value));
+            }
+            Node::ScalarBinary(op, left, right) => code.push(Ins::Scalar(*op, *left, *right)),
+            Node::Read(block, at) => match at {
+                Offset::Fixed(at) => code.push(Ins::Read(*block, *at)),
+                Offset::Node(at) => {
+                    self.emit(*at, code);
+                    code.push(Ins::ReadAt(*block));
+                }
+            },
+            Node::ReadTemporary(at) => match at {
+                Offset::Fixed(at) => code.push(Ins::ReadTemporary(*at)),
+                Offset::Node(at) => {
+                    self.emit(*at, code);
+                    code.push(Ins::ReadTemporaryAt);
+                }
+            },
+            Node::Write(block, at, value) => match at {
+                Offset::Fixed(at) => {
+                    self.emit(*value, code);
+                    code.push(Ins::Write(*block, *at));
+                }
+                Offset::Node(at) => {
+                    self.emit(*at, code);
+                    self.emit(*value, code);
+                    code.push(Ins::WriteAt(*block));
+                }
+            },
+            Node::WriteTemporary(at, value) => match at {
+                Offset::Fixed(at) => {
+                    self.emit(*value, code);
+                    code.push(Ins::WriteTemporary(*at));
+                }
+                Offset::Node(at) => {
+                    self.emit(*at, code);
+                    self.emit(*value, code);
+                    code.push(Ins::WriteTemporaryAt);
+                }
+            },
+            Node::WriteTemporaryAndReturn(at, input, result) => {
+                self.emit(*input, code);
+                code.push(Ins::WriteTemporaryAndReturn(*at, *result));
+            }
+            Node::WriteValue(block, at, value) => code.push(Ins::WriteValue(*block, *at, *value)),
+            Node::DirectMemory(op, block, at, value) => {
+                if let Some(value) = value {
+                    self.emit(*value, code);
+                }
+                code.push(Ins::DirectMemory(*op, *block, *at, value.is_some()));
+            }
+            Node::ShiftedMemory(index) => {
+                let memory = &self.shifted_memory[*index];
+                self.emit(memory.index, code);
+                if let Some(value) = memory.value
+                    && !matches!(memory.mode, Memory::Get)
+                {
+                    self.emit(value, code);
+                }
+                code.push(Ins::ShiftedMemory(*index as u32));
+            }
+        }
+    }
+
+    // Runs a compiled straight subtree, the same way `straight` would.
+    fn run_code(&self, start: usize, len: usize, state: &mut State) -> f32 {
+        let mut stack = [0.0f32; STACK];
+        let mut top = 0usize;
+        macro_rules! pop {
+            () => {{
+                top -= 1;
+                stack[top]
+            }};
+        }
+        for ins in &self.code[start..start + len] {
+            let value = match *ins {
+                Ins::Push(value) => value,
+                Ins::Pop => {
+                    top -= 1;
+                    continue;
+                }
+                Ins::Read(block, at) => state.read(block, i64::from(at)),
+                Ins::ReadAt(block) => {
+                    let at = i64::from(pop!() as i32);
+                    state.read(block, at)
+                }
+                Ins::ReadTemporary(at) => state.read_temporary(at),
+                Ins::ReadTemporaryAt => {
+                    let at = i64::from(pop!() as i32);
+                    state.read_temporary(at as i32)
+                }
+                Ins::Write(block, at) => {
+                    let value = pop!();
+                    state.write(block, i64::from(at), value);
+                    value
+                }
+                Ins::WriteAt(block) => {
+                    let value = pop!();
+                    let at = i64::from(pop!() as i32);
+                    state.write(block, at, value);
+                    value
+                }
+                Ins::WriteTemporary(at) => {
+                    let value = pop!();
+                    state.write_temporary(at, value);
+                    value
+                }
+                Ins::WriteTemporaryAt => {
+                    let value = pop!();
+                    let at = i64::from(pop!() as i32);
+                    state.write_temporary(at as i32, value);
+                    value
+                }
+                Ins::WriteTemporaryAndReturn(at, result) => {
+                    let value = pop!();
+                    state.write_temporary(at, value);
+                    result
+                }
+                Ins::WriteValue(block, at, value) => {
+                    if block == TEMPORARY_BLOCK {
+                        state.write_temporary(at, value);
+                    } else {
+                        state.write(block, i64::from(at), value);
+                    }
+                    value
+                }
+                Ins::DirectMemory(op, block, at, has_value) => {
+                    let value = if has_value { pop!() } else { 0.0 };
+                    access_memory(state, op, block, i64::from(at), value)
+                }
+                Ins::ShiftedMemory(index) => {
+                    let memory = &self.shifted_memory[index as usize];
+                    if matches!(memory.mode, Memory::Get) {
+                        let at = memory.offset(pop!());
+                        state.read(memory.block, at)
+                    } else {
+                        let value = if memory.value.is_some() { pop!() } else { 0.0 };
+                        let at = memory.offset(pop!());
+                        access_memory(state, memory.mode, memory.block, at, value)
+                    }
+                }
+                Ins::Scalar(op, left, right) => binary(op, left.read(state), right.read(state)),
+                Ins::Binary(op) => {
+                    let right = pop!();
+                    let left = pop!();
+                    binary(op, left, right)
+                }
+                Ins::Select(yes, no) => {
+                    if pop!() != 0.0 {
+                        yes
+                    } else {
+                        no
+                    }
+                }
+                Ins::Memory(mode, address, count) => {
+                    let mut values = [0.0; 5];
+                    top -= usize::from(count);
+                    values[..usize::from(count)]
+                        .copy_from_slice(&stack[top..top + usize::from(count)]);
+                    memory(state, mode, address, &values)
+                }
+                Ins::Unary(op) => {
+                    let x = pop!();
+                    Self::unary(op, x, state)
+                }
+                Ins::Eager(op, count) => {
+                    let mut values = [0.0; 19];
+                    top -= usize::from(count);
+                    values[..usize::from(count)]
+                        .copy_from_slice(&stack[top..top + usize::from(count)]);
+                    self.eager(op, &values, usize::from(count), state)
+                }
+            };
+            stack[top] = value;
+            top += 1;
+        }
+        stack[top - 1]
+    }
+
+    fn children(&self, node: usize, mut visit: impl FnMut(usize)) {
+        let offset = |offset: &Offset, visit: &mut dyn FnMut(usize)| {
+            if let Offset::Node(node) = offset {
+                visit(*node);
+            }
+        };
+        match &self.nodes[node] {
+            Node::Value(_) | Node::ScalarBinary(..) | Node::WriteValue(..) => (),
+            Node::Call(_, args) | Node::Sequence(args, _) => args.iter().copied().for_each(visit),
+            Node::Select(test, ..) => visit(*test),
+            Node::Read(_, at) | Node::ReadTemporary(at) => offset(at, &mut visit),
+            Node::Write(_, at, value) | Node::WriteTemporary(at, value) => {
+                offset(at, &mut visit);
+                visit(*value);
+            }
+            Node::WriteTemporaryAndReturn(_, input, _) => visit(*input),
+            Node::DirectMemory(.., value) => value.iter().copied().for_each(visit),
+            Node::ShiftedMemory(index) => {
+                let memory = &self.shifted_memory[*index];
+                visit(memory.index);
+                memory.value.iter().copied().for_each(visit);
+            }
+        }
+    }
+
+    // The steps `eval` charges for a node and its height, when every node under it is straight.
+    fn straight_cost(&self, node: usize, costs: &[u64]) -> Option<u64> {
+        let child = |node: usize| -> Option<(u64, u64)> {
+            let cost = *costs.get(node)?;
+            // 0 is not straight, and a node still being visited is part of a cycle
+            if cost == 0 || cost >= u64::MAX - 1 {
+                return None;
+            }
+            Some((cost & 0xffff_ffff, cost >> 32))
+        };
+        let offset = |offset: &Offset| match offset {
+            Offset::Fixed(_) => Some((2, 0)),
+            Offset::Node(node) => child(*node).map(|(steps, height)| (steps + 1, height)),
+        };
+        let all = |nodes: &[usize]| {
+            nodes.iter().try_fold((0, 0), |(steps, height), &node| {
+                let (s, h) = child(node)?;
+                Some((steps + s, u64::max(height, h)))
+            })
+        };
+        let (steps, height) = match &self.nodes[node] {
+            Node::Value(_) => (1, 0),
+            Node::Call(op, args) => {
+                use Op::*;
+                if matches!(
+                    op,
+                    If | And
+                        | Or
+                        | Block
+                        | Break
+                        | While
+                        | DoWhile
+                        | JumpLoop
+                        | Switch
+                        | SwitchWithDefault
+                        | SwitchInteger
+                        | SwitchIntegerWithDefault
+                        | Spawn
+                ) {
+                    return None;
+                }
+                let (steps, height) = all(args)?;
+                (1 + steps, height)
+            }
+            Node::Select(test, ..) => {
+                let (steps, height) = child(*test)?;
+                (2 + steps, height)
+            }
+            Node::Sequence(body, _) => {
+                let (steps, height) = all(body)?;
+                (2 + steps, height)
+            }
+            Node::ScalarBinary(_, left, right) => (1 + (left.steps() + right.steps()) as u64, 0),
+            Node::Read(_, at) | Node::ReadTemporary(at) => {
+                let (steps, height) = offset(at)?;
+                (1 + steps, height)
+            }
+            Node::Write(_, at, value) | Node::WriteTemporary(at, value) => {
+                let (offset_steps, offset_height) = offset(at)?;
+                let (steps, height) = child(*value)?;
+                (1 + offset_steps + steps, u64::max(offset_height, height))
+            }
+            Node::WriteTemporaryAndReturn(_, input, _) => {
+                let (steps, height) = child(*input)?;
+                (5 + steps, height + 1)
+            }
+            Node::WriteValue(..) => (4, 0),
+            Node::DirectMemory(.., value) => {
+                let (steps, height) = value.map_or(Some((0, 0)), child)?;
+                (3 + steps, height)
+            }
+            Node::ShiftedMemory(index) => {
+                let memory = &self.shifted_memory[*index];
+                let (index_steps, index_height) = child(memory.index)?;
+                let (value_steps, value_height) = match memory.value {
+                    Some(value) if !matches!(memory.mode, Memory::Get) => child(value)?,
+                    _ => (0, 0),
+                };
+                (
+                    4 + index_steps + value_steps,
+                    u64::max(index_height, value_height),
+                )
+            }
+        };
+        let height = height + 1;
+        (steps < STRAIGHT_MAX_STEPS && height + (STRAIGHT_MARGIN as u64) < MAX_DEPTH as u64)
+            .then_some(steps | (height << 32))
+    }
+
+    // Runs a straight subtree whose steps were already charged. Nothing in it can fault or branch.
+    fn straight(&self, node: usize, state: &mut State) -> f32 {
+        let offset = |state: &mut State, offset: Offset| match offset {
+            Offset::Fixed(offset) => i64::from(offset),
+            Offset::Node(node) => i64::from(self.straight(node, state) as i32),
+        };
+        match &self.nodes[node] {
+            Node::Value(value) => *value,
+            Node::Call(op, args) => {
+                use Op::*;
+                match op {
+                    Execute | Execute0 => {
+                        let mut value = 0.0;
+                        for &arg in args.iter() {
+                            value = self.straight(arg, state);
+                        }
+                        if matches!(op, Execute) { value } else { 0.0 }
+                    }
+                    Add | Subtract | Multiply | Divide | Mod | Rem | Power => {
+                        let Some((&first, rest)) = args.split_first() else {
+                            return flag(matches!(op, Multiply | Divide | Power));
+                        };
+                        let mut value = self.straight(first, state);
+                        for &arg in rest {
+                            value = binary(*op, value, self.straight(arg, state));
+                        }
+                        value
+                    }
+                    Memory(mode, address) => {
+                        let mut values = [0.0; 5];
+                        for (&id, value) in args.iter().zip(&mut values) {
+                            *value = self.straight(id, state);
+                        }
+                        memory(state, *mode, *address, &values)
+                    }
+                    _ => {
+                        let mut values = [0.0; 19];
+                        for (&id, value) in args.iter().zip(&mut values) {
+                            *value = self.straight(id, state);
+                        }
+                        self.eager(*op, &values, args.len(), state)
+                    }
+                }
+            }
+            Node::Select(test, yes, no) => {
+                if self.straight(*test, state) != 0.0 {
+                    *yes
+                } else {
+                    *no
+                }
+            }
+            Node::Sequence(body, value) => {
+                for &instruction in body.iter() {
+                    self.straight(instruction, state);
+                }
+                *value
+            }
+            Node::ScalarBinary(op, left, right) => binary(*op, left.read(state), right.read(state)),
+            Node::Read(block, at) => {
+                let at = offset(state, *at);
+                state.read(*block, at)
+            }
+            Node::Write(block, at, value) => {
+                let at = offset(state, *at);
+                let value = self.straight(*value, state);
+                state.write(*block, at, value);
+                value
+            }
+            Node::ReadTemporary(at) => {
+                let at = offset(state, *at);
+                state.read_temporary(at as i32)
+            }
+            Node::WriteTemporaryAndReturn(at, input, result) => {
+                let input = self.straight(*input, state);
+                state.write_temporary(*at, input);
+                *result
+            }
+            Node::WriteTemporary(at, value) => {
+                let at = offset(state, *at);
+                let value = self.straight(*value, state);
+                state.write_temporary(at as i32, value);
+                value
+            }
+            Node::WriteValue(block, at, value) => {
+                if *block == TEMPORARY_BLOCK {
+                    state.write_temporary(*at, *value);
+                } else {
+                    state.write(*block, i64::from(*at), *value);
+                }
+                *value
+            }
+            Node::DirectMemory(op, block, at, value) => {
+                let value = value.map_or(0.0, |node| self.straight(node, state));
+                access_memory(state, *op, *block, i64::from(*at), value)
+            }
+            Node::ShiftedMemory(index) => {
+                let memory = &self.shifted_memory[*index];
+                let at = memory.offset(self.straight(memory.index, state));
+                if matches!(memory.mode, self::Memory::Get) {
+                    return state.read(memory.block, at);
+                }
+                let value = memory.value.map_or(0.0, |node| self.straight(node, state));
+                access_memory(state, memory.mode, memory.block, at, value)
+            }
+        }
+    }
+
+    // Charges a straight subtree's steps at once, when the budget and call depth leave room for it.
+    #[inline(always)]
+    fn try_straight<const LOADING: bool>(
+        &self,
+        node: usize,
+        state: &mut State,
+        depth: usize,
+    ) -> Option<f32> {
+        let cost = *self.straight.get(node)?;
+        if cost == 0 || depth + (cost >> 32) as usize + STRAIGHT_MARGIN >= MAX_DEPTH {
+            return None;
+        }
+        let steps = (cost & 0xffff_ffff) as usize;
+        if LOADING {
+            // progress is reported once the steps are charged, as `steps` would
+            let total = state.instructions + steps;
+            if total > state.instruction_limit {
+                return None;
+            }
+            if total / PROGRESS_STEP != state.instructions / PROGRESS_STEP {
+                let completed = total / PROGRESS_STEP * PROGRESS_STEP;
+                crate::report_progress(
+                    (state.loaded + completed as u64) as f64 / state.load_estimate as f64,
+                );
+            }
+            state.instructions = total;
+        } else {
+            state.instructions_remaining = state.instructions_remaining.checked_sub(steps)?;
+        }
+        let (start, len) = self.entries[node];
+        Some(if start == u32::MAX {
+            self.straight(node, state)
+        } else {
+            self.run_code(start as usize, len as usize, state)
         })
     }
 
@@ -518,6 +1150,9 @@ impl Program {
     }
 
     fn eval<const LOADING: bool>(&self, node: usize, state: &mut State, depth: usize) -> Eval {
+        if let Some(value) = self.try_straight::<LOADING>(node, state, depth) {
+            return Eval::number(value);
+        }
         checked!(Self::steps::<LOADING>(state, 1));
         if depth > MAX_DEPTH {
             return Eval::fault(state, "Watch call depth limit exceeded");
@@ -777,43 +1412,66 @@ impl Program {
         })
     }
 
-    fn eager(&self, op: Op, a: &[f32; 19], count: usize, state: &mut State) -> f32 {
+    // the instructions with one argument that only read it and the chart's timing
+    fn is_unary(op: Op) -> bool {
         use Op::*;
-        let [x, y, z, w, q, ..] = *a;
-        let unlerp = || (z - x) / (y - x);
+        matches!(
+            op,
+            Abs | Arccos
+                | Arcsin
+                | Arctan
+                | BeatToBPM
+                | BeatToStartingBeat
+                | BeatToStartingTime
+                | BeatToTime
+                | Ceil
+                | Cos
+                | Cosh
+                | Degree
+                | Ease(_)
+                | Floor
+                | Frac
+                | Log
+                | Negate
+                | Not
+                | Radian
+                | Round
+                | Sign
+                | Sin
+                | Sinh
+                | Tan
+                | Tanh
+                | TimeToScaledTime
+                | TimeToTimeScale
+                | TimeToStartingTime
+                | TimeToStartingScaledTime
+                | Trunc
+        )
+    }
+
+    #[inline(always)]
+    fn unary(op: Op, x: f32, state: &State) -> f32 {
+        use Op::*;
         match op {
             Abs => x.abs(),
             Arccos => x.acos(),
             Arcsin => x.asin(),
             Arctan => x.atan(),
-            Arctan2 => x.atan2(y),
             BeatToBPM => state.timing.bpm(x).0,
             BeatToStartingBeat => state.timing.bpm(x).1,
             BeatToStartingTime => state.timing.bpm(x).2,
             BeatToTime => state.timing.beat_time(x) as f32,
             Ceil => x.ceil(),
-            Clamp => clamp(x, y, z),
             Cos => x.cos(),
             Cosh => x.cosh(),
-            Copy => {
-                state.copy(x as i32, y as i64, z as i32, w as i64, q as i64);
-                0.0
-            }
             Degree => x.to_degrees(),
             Ease(ease) => ease.at(x),
-            Equal | NotEqual | Greater | GreaterOr | Less | LessOr | Min | Max => binary(op, x, y),
             Floor => x.floor(),
             Frac => x - x.floor(),
-            Lerp => lerp(x, y, z),
-            LerpClamped => lerp(x, y, clamp(z, 0.0, 1.0)),
             Log => x.ln(),
             Negate => -x,
             Not => flag(x == 0.0),
             Radian => x.to_radians(),
-            Random => lerp(x, y, state.random()),
-            RandomInteger => x.trunc() + ((y.trunc() - x.trunc()) * state.random()).floor(),
-            Remap => lerp(z, w, (q - x) / (y - x)),
-            RemapClamped => lerp(z, w, clamp((q - x) / (y - x), 0.0, 1.0)),
             Round => x.round_ties_even(),
             Sign => flag(x > 0.0) - flag(x < 0.0),
             Sin => x.sin(),
@@ -825,6 +1483,31 @@ impl Program {
             TimeToStartingTime => state.timing.scale(x).2,
             TimeToStartingScaledTime => state.timing.scale(x).3,
             Trunc => x.trunc(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn eager(&self, op: Op, a: &[f32; 19], count: usize, state: &mut State) -> f32 {
+        use Op::*;
+        let [x, y, z, w, q, ..] = *a;
+        let unlerp = || (z - x) / (y - x);
+        if Self::is_unary(op) {
+            return Self::unary(op, x, state);
+        }
+        match op {
+            Arctan2 => x.atan2(y),
+            Clamp => clamp(x, y, z),
+            Copy => {
+                state.copy(x as i32, y as i64, z as i32, w as i64, q as i64);
+                0.0
+            }
+            Equal | NotEqual | Greater | GreaterOr | Less | LessOr | Min | Max => binary(op, x, y),
+            Lerp => lerp(x, y, z),
+            LerpClamped => lerp(x, y, clamp(z, 0.0, 1.0)),
+            Random => lerp(x, y, state.random()),
+            RandomInteger => x.trunc() + ((y.trunc() - x.trunc()) * state.random()).floor(),
+            Remap => lerp(z, w, (q - x) / (y - x)),
+            RemapClamped => lerp(z, w, clamp((q - x) / (y - x), 0.0, 1.0)),
             Unlerp => unlerp(),
             UnlerpClamped => clamp(unlerp(), 0.0, 1.0),
             StreamGetNextKey | StreamGetPreviousKey | StreamGetValue | StreamHas => {
@@ -897,6 +1580,7 @@ impl Program {
     }
 }
 
+#[inline(always)]
 fn binary(op: Op, x: f32, y: f32) -> f32 {
     use Op::*;
     match op {

@@ -11,7 +11,34 @@ export interface CreateOptions {
     bgmVolume?: number
     sfxVolume?: number
     tapIndicators?: Partial<TapIndicators>
+    /**
+     * In a replay with recorded options, play it with the viewer's Watch options instead,
+     * apart from the recorded speed. Defaults to the viewer's last choice, which is false until
+     * they turn it on: the replay plays as recorded.
+     */
+    overrideReplayOptions?: boolean
+    /**
+     * Remember the viewer's override choice in this browser, so later replays start the same way.
+     * Defaults to true. Pass false when the site stores it itself.
+     */
+    rememberReplayOverride?: boolean
+    /**
+     * Keep the engine's worker for the next player when this one is disposed, so a chart with the
+     * same engine loads without reading the engine again. A kept worker that no player takes is
+     * stopped after a minute. Defaults to true.
+     */
+    reuseEngine?: boolean
+    /**
+     * The most device pixels to draw per CSS pixel. Phones with 3× screens draw far fewer pixels at
+     * 2 with little visible difference. Defaults to no limit, the screen's own ratio.
+     */
+    maxPixelRatio?: number
+    /** Marks engine options that only apply in Watch or only in replays, merged over `defaultOptionModes`. */
+    optionModes?: Record<string, OptionMode>
 }
+
+/** Where an engine option has an effect: `watch` for autoplay only, `replay` for replays only. */
+export type OptionMode = "watch" | "replay" | "both"
 
 export type TapIndicatorSkin = "sonolus" | "thin" | "glow" | "filled" | "dot" | "solid"
 
@@ -32,6 +59,8 @@ export interface MountOptions extends CreateOptions {
     controls?: boolean
     settings?: boolean
     locale?: string
+    /** Shows a video export button where the browser can encode video. Off by default, so the controls keep their layout. */
+    exportVideo?: boolean
 }
 
 export interface AtlasSource {
@@ -69,6 +98,7 @@ export interface PreviewSource {
     background?: ResourceSource | BackgroundSource
     wasm?: ResourceSource
     runtime?: {
+        overrideReplay?: boolean
         duration?: number
         audioOffset?: number
         inputOffset?: number
@@ -144,6 +174,7 @@ export interface EngineMetadata {
     hapticTimes?: number[]
     optionUsage?: boolean[]
     replayOptions?: number[]
+    recordedOptions?: number[]
     touches?: boolean
 }
 
