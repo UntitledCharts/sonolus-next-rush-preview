@@ -17,6 +17,15 @@ export interface AudioTrackInfo {
     description?: AllowSharedBufferSource
 }
 
+export interface EncodedAudioTrack {
+    frames: Uint8Array[]
+    /** Samples in each frame. */
+    frameLength: number
+    description: Uint8Array
+    /** Samples of encoder priming at the start. */
+    delay: number
+}
+
 interface Sample {
     size: number
     duration: number
@@ -65,6 +74,12 @@ const bytesOf = (source?: AllowSharedBufferSource) => {
     return new Uint8Array(source as ArrayBuffer).slice()
 }
 
+function copy(chunk: EncodedVideoChunk | EncodedAudioChunk) {
+    const data = new Uint8Array(chunk.byteLength)
+    chunk.copyTo(data)
+    return data
+}
+
 const matrix = (w: Writer) => w.u32(0x10000).u32(0).u32(0).u32(0).u32(0x10000).u32(0).u32(0).u32(0).u32(0x40000000)
 
 // an MPEG-4 descriptor with its tag and a four-byte length
@@ -78,6 +93,8 @@ function descriptor(tag: number, body: Uint8Array) {
 class Track {
     readonly samples: Sample[] = []
     description?: Uint8Array
+    // encoder priming at the start, which players skip
+    delay = 0
     constructor(readonly kind: "video" | "audio", readonly id: number, readonly timescale: number) {}
 }
 
@@ -107,8 +124,8 @@ export class Mp4Muxer {
         if (metadata?.decoderConfig?.description && !this.video.description) {
             this.video.description = bytesOf(metadata.decoderConfig.description)
         }
-        this.add(this.video, chunk, Math.round(chunk.timestamp * VIDEO_TIMESCALE / 1e6),
-            Math.round((chunk.duration ?? 1e6 / this.videoInfo.fps) * VIDEO_TIMESCALE / 1e6))
+        this.add(this.video, copy(chunk), Math.round(chunk.timestamp * VIDEO_TIMESCALE / 1e6),
+            Math.round((chunk.duration ?? 1e6 / this.videoInfo.fps) * VIDEO_TIMESCALE / 1e6), chunk.type === "key")
     }
 
     addAudio(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadata) {
@@ -116,13 +133,20 @@ export class Mp4Muxer {
         if (!track) return
         if (metadata?.decoderConfig?.description && !track.description) track.description = bytesOf(metadata.decoderConfig.description)
         const rate = track.timescale
-        this.add(track, chunk, Math.round(chunk.timestamp * rate / 1e6), Math.round((chunk.duration ?? 0) * rate / 1e6))
+        this.add(track, copy(chunk), Math.round(chunk.timestamp * rate / 1e6), Math.round((chunk.duration ?? 0) * rate / 1e6), true)
     }
 
-    private add(track: Track, chunk: EncodedVideoChunk | EncodedAudioChunk, time: number, duration: number) {
-        const data = new Uint8Array(chunk.byteLength)
-        chunk.copyTo(data)
-        track.samples.push({ size: data.length, duration, time, key: chunk.type === "key", offset: this.written })
+    /** Adds the whole sound track as frames encoded outside WebCodecs, the first `delay` samples being encoder priming. */
+    addAudioFrames({ frames, frameLength, description, delay }: EncodedAudioTrack) {
+        const track = this.audio
+        if (!track) return
+        track.description = description
+        track.delay = delay
+        frames.forEach((frame, i) => this.add(track, frame, i * frameLength, frameLength, true))
+    }
+
+    private add(track: Track, data: Uint8Array, time: number, duration: number, key: boolean) {
+        track.samples.push({ size: data.length, duration, time, key, offset: this.written })
         this.written += data.length
         this.pending.push(data)
         this.pendingSize += data.length
@@ -142,7 +166,7 @@ export class Mp4Muxer {
         const mediaSize = this.written - this.header.length
         const mediaHeader = new Writer().u32(1).ascii("mdat").u64(mediaSize).array
         const tracks = [this.video, this.audio].filter((track): track is Track => Boolean(track?.samples.length))
-        const durations = tracks.map(track => this.trackDuration(track) / track.timescale)
+        const durations = tracks.map(track => (this.trackDuration(track) - track.delay) / track.timescale)
         const movieDuration = Math.max(0, ...durations)
         const moov = box("moov",
             fullBox("mvhd", 0, 0, matrix(new Writer().u32(0).u32(0).u32(1000).u32(Math.round(movieDuration * 1000))
@@ -171,8 +195,9 @@ export class Mp4Muxer {
         const header = video ? fullBox("vmhd", 0, 1, new Writer().zeros(8)) : fullBox("smhd", 0, 0, new Writer().zeros(4))
         const dinf = box("dinf", fullBox("dref", 0, 0, new Writer().u32(1), fullBox("url ", 0, 1, new Writer())))
         const { table, shift } = this.sampleTable(track)
-        const edit = shift > 0 ? [box("edts", fullBox("elst", 0, 0, new Writer().u32(1)
-            .u32(Math.round(movieDuration * 1000)).u32(shift).u16(1).u16(0)))] : []
+        const start = shift + track.delay
+        const edit = start > 0 ? [box("edts", fullBox("elst", 0, 0, new Writer().u32(1)
+            .u32(Math.round(movieDuration * 1000)).u32(start).u16(1).u16(0)))] : []
         return box("trak", tkhd, ...edit, box("mdia", mdhd, hdlr, box("minf", header, dinf, table)))
     }
 

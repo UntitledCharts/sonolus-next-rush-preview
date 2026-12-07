@@ -24,6 +24,8 @@ const terms: Record<string, string[]> = {
     exportStart: ["Export", "내보내기", "書き出す", "Xuất", "Exporter", "Экспортировать"],
     exportSave: ["Save video", "동영상 저장", "動画を保存", "Lưu video", "Enregistrer la vidéo", "Сохранить видео"],
     exportFailed: ["Could not export the video", "동영상을 내보내지 못했습니다", "動画を書き出せませんでした", "Không xuất được video", "Impossible d'exporter la vidéo", "Не удалось экспортировать видео"],
+    fpsCounter: ["FPS counter", "FPS 카운터", "FPS カウンター", "Bộ đếm FPS", "Compteur FPS", "Счётчик FPS"],
+    seconds: ["{0} s", "{0}초", "{0}秒", "{0} giây", "{0} s", "{0} с"],
     seekTo: ["Go to time", "시간으로 이동", "時間へ移動", "Đến thời điểm", "Aller à l'instant", "Перейти ко времени"],
     exportCancel: ["Cancel", "취소", "キャンセル", "Hủy", "Annuler", "Отмена"],
     exporting: ["Exporting…", "내보내는 중…", "書き出し中…", "Đang xuất…", "Exportation…", "Экспорт…"],

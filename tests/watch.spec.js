@@ -21,7 +21,7 @@ function flashEffect(name) {
     }] }] }
 }
 
-function wav(seconds = 0.1) {
+function wav(seconds = 0.1, frequency = 0) {
     const samples = Math.round(seconds * 8000)
     const data = Buffer.alloc(44 + samples * 2)
     data.write("RIFF", 0)
@@ -36,6 +36,7 @@ function wav(seconds = 0.1) {
     data.writeUInt16LE(16, 34)
     data.write("data", 36)
     data.writeUInt32LE(samples * 2, 40)
+    for (let i = 0; frequency && i < samples; i++) data.writeInt16LE(Math.round(Math.sin(2 * Math.PI * frequency * i / 8000) * 12000), 44 + i * 2)
     return data
 }
 
@@ -71,6 +72,7 @@ function zip(files) {
 }
 
 const root = fileURLToPath(new URL("../dist/", import.meta.url))
+const ffmpegRoot = fileURLToPath(new URL("../node_modules/@ffmpeg/core/dist/esm/", import.meta.url))
 const colors = ["#297ada", "#ee467d", "#72e68c", "#eee85f", "#ecbdff"]
 const chart = uscToLevelData({
     offset: 0.5,
@@ -156,6 +158,13 @@ test.beforeAll(async () => {
         }))
         if (path === "/audio.zip") return send("application/zip", zip({ "hit.wav": wav() }))
         if (path === "/bgm.wav") return send("audio/wav", wav(8))
+        if (path === "/tone.wav") return send("audio/wav", wav(8, 440))
+        if (path.startsWith("/ffmpeg/")) {
+            const file = path.slice("/ffmpeg/".length)
+            if (file === "ffmpeg-core.js" || file === "ffmpeg-core.wasm") {
+                return send(file.endsWith(".wasm") ? "application/wasm" : "text/javascript", await readFile(resolve(ffmpegRoot, file)))
+            }
+        }
         try {
             const file = resolve(root, `.${path}`)
             if (!file.startsWith(root.endsWith(sep) ? root : root + sep)) throw new Error()
@@ -1571,6 +1580,215 @@ test("exports the chart as an MP4 video with its sound track and restores the pl
         expect(result.playable.height).toBe(480)
         expect(result.playable.duration).toBeGreaterThan(5)
     }
+    await page.evaluate(() => window.player.dispose())
+})
+
+test("stamps the watermark on every exported video, drawn on the page or in the worker", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview, mountWatchPreview } = await import("/index.js")
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        // pixels lit by the white text in the bottom corners of the frame at 4 seconds, which the stage's colors never are
+        const corners = async blob => {
+            const element = document.createElement("video")
+            element.muted = true
+            element.src = URL.createObjectURL(blob)
+            await new Promise(resolve => { element.onloadeddata = resolve; element.onerror = resolve })
+            element.currentTime = 4
+            await new Promise(resolve => { element.onseeked = resolve; setTimeout(resolve, 2000) })
+            const still = new OffscreenCanvas(854, 480)
+            const context = still.getContext("2d")
+            context.drawImage(element, 0, 0)
+            const white = x => {
+                const data = context.getImageData(x, 430, 254, 50).data
+                let count = 0
+                for (let i = 0; i < data.length; i += 4) {
+                    if (Math.min(data[i], data[i + 1], data[i + 2]) > 200) count++
+                }
+                return count
+            }
+            return { stamped: white(0), clear: white(600) }
+        }
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        const mounted = await mountWatchPreview(container, source, { controls: false })
+        const worker = await corners((await mounted.exportVideo({ height: 480, fps: 30 })).blob)
+        mounted.dispose()
+        const canvas = document.createElement("canvas")
+        canvas.style.cssText = "width:480px;height:270px"
+        document.body.append(canvas)
+        const inline = await WatchPreview.create(canvas, source, { worker: false })
+        const onPage = await corners((await inline.exportVideo({ height: 480, fps: 30 })).blob)
+        inline.dispose()
+        return { worker, onPage }
+    })
+    for (const corners of [result.worker, result.onPage]) {
+        expect(corners.stamped).toBeGreaterThan(40)
+        expect(corners.clear).toBeLessThan(corners.stamped / 4)
+    }
+})
+
+test("jumps 5 seconds with the arrow keys and with double taps on either half of the picture", async ({ browser }) => {
+    const context = await browser.newContext({ hasTouch: true })
+    const page = await context.newPage()
+    await page.goto(base)
+    await page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        window.player = await mountWatchPreview(container, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" }, bgm: "/bgm.wav",
+        })
+    })
+    const time = () => page.evaluate(() => window.player.currentTime)
+    const indicator = page.locator('[part~="seek-indicator"]')
+    const canvas = page.locator('[part~="canvas"]')
+    await page.evaluate(() => window.player.seek(0))
+
+    await canvas.click()
+    await page.keyboard.press("ArrowRight")
+    expect(await time()).toBeCloseTo(5)
+    await expect(indicator).toHaveText("+5 s")
+    await page.keyboard.press("ArrowLeft")
+    await page.keyboard.press("ArrowLeft")
+    expect(await time()).toBeCloseTo(-2)
+    await expect(indicator).toHaveText("-10 s")
+    await expect(indicator).toBeHidden()
+
+    // the timeline jumps too, other sliders keep their arrow keys
+    await page.getByRole("slider", { name: "Playback position", exact: true }).focus()
+    await page.keyboard.press("ArrowRight")
+    expect(await time()).toBeCloseTo(3)
+    await page.getByText("Settings", { exact: true }).click()
+    const volume = page.getByRole("slider", { name: "Music volume", exact: true })
+    await volume.focus()
+    await page.keyboard.press("ArrowLeft")
+    expect(await time()).toBeCloseTo(3)
+    await expect.poll(() => page.evaluate(() => window.player.bgmVolume)).toBeLessThan(1)
+    await page.getByText("Settings", { exact: true }).click()
+
+    await page.evaluate(() => window.player.seek(-2))
+    const box = await canvas.boundingBox()
+    const right = [box.x + box.width * 0.8, box.y + box.height / 2]
+    const left = [box.x + box.width * 0.2, box.y + box.height / 2]
+    await page.touchscreen.tap(...right)
+    await page.waitForTimeout(800)
+    expect(await time()).toBeCloseTo(-2)
+    await page.touchscreen.tap(...right)
+    await page.touchscreen.tap(...right)
+    expect(await time()).toBeCloseTo(3)
+    // taps right after a double tap keep jumping
+    await page.touchscreen.tap(...right)
+    await expect(indicator).toHaveText("+10 s")
+    await page.waitForTimeout(800)
+    const end = await time()
+    await page.touchscreen.tap(...left)
+    await page.touchscreen.tap(...left)
+    expect(await time()).toBeCloseTo(end - 5)
+    await expect(indicator).toHaveText("-5 s")
+    // a double click is not a double tap
+    await page.waitForTimeout(800)
+    await canvas.dblclick({ position: { x: box.width * 0.8, y: box.height / 2 } })
+    expect(await time()).toBeCloseTo(end - 5)
+    await page.evaluate(() => window.player.dispose())
+    await context.close()
+})
+
+test("encodes the sound track with ffmpeg where WebCodecs cannot encode audio", async ({ page }) => {
+    test.setTimeout(120000)
+    await page.addInitScript(() => { delete globalThis.AudioEncoder })
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const canvas = document.createElement("canvas")
+        canvas.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(canvas)
+        const player = await WatchPreview.create(canvas, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" }, bgm: "/tone.wav",
+        }, { worker: false })
+        const progress = []
+        const video = await player.exportVideo({
+            height: 480, fps: 30, ffmpeg: { core: "/ffmpeg/ffmpeg-core.js", wasm: "/ffmpeg/ffmpeg-core.wasm" },
+            onProgress: value => progress.push(value),
+        })
+        player.dispose()
+        const bytes = new Uint8Array(await video.blob.arrayBuffer())
+        // where each edit list starts its track, in the track's units
+        const starts = []
+        for (let i = 4; i + 20 <= bytes.length; i++) {
+            if (bytes[i] === 0x65 && bytes[i + 1] === 0x6c && bytes[i + 2] === 0x73 && bytes[i + 3] === 0x74) {
+                starts.push(new DataView(bytes.buffer, i + 16, 4).getInt32(0))
+            }
+        }
+        const element = document.createElement("video")
+        element.muted = true
+        element.src = URL.createObjectURL(video.blob)
+        await new Promise(resolve => { element.onloadedmetadata = resolve; element.onerror = resolve })
+        const audio = await new OfflineAudioContext(2, 1, 48000).decodeAudioData(bytes.buffer.slice(0))
+        const channel = audio.getChannelData(0)
+        let peak = 0
+        for (const sample of channel) peak = Math.max(peak, Math.abs(sample))
+        return {
+            audio: video.audio, starts, peak, decoded: audio.duration, duration: element.duration,
+            onset: channel.findIndex(sample => Math.abs(sample) > 0.05) / audio.sampleRate,
+            ordered: progress.every((value, i) => i === 0 || value >= progress[i - 1]), last: progress.at(-1),
+        }
+    })
+    expect(result.audio).toBe(true)
+    // ffmpeg's priming frame is cut by the edit list, so the music starts 1.5 seconds in, as it plays
+    expect(result.starts).toContain(1024)
+    expect(result.onset).toBeCloseTo(1.5, 2)
+    expect(result.peak).toBeGreaterThan(0.1)
+    expect(Math.abs(result.decoded - result.duration)).toBeLessThan(0.1)
+    expect(result.ordered).toBe(true)
+    expect(result.last).toBe(1)
+})
+
+test("shows the FPS counter while the chart plays once the viewer turns it on", async ({ page }) => {
+    await page.goto(base)
+    const mount = () => page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        window.player?.dispose()
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        window.player = await mountWatchPreview(container, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" }, bgm: "/bgm.wav",
+        }, { locale: "en" })
+    })
+    await mount()
+    const counter = page.locator('[part~="fps-counter"]')
+    const toggle = page.locator('[part~="fps-counter-toggle"]')
+    const play = page.locator('[part~="play-toggle"]')
+    await page.locator('[part~="settings-toggle"]').click()
+    await expect(page.locator('[part~="fps-counter-row"]')).toHaveText("FPS counter")
+    await expect(toggle).not.toBeChecked()
+    await play.click()
+    await page.waitForTimeout(700)
+    await expect(counter).toBeHidden()
+    await toggle.check()
+    await expect(counter).toHaveText(/^\d+ FPS$/)
+    expect(Number((await counter.textContent()).split(" ")[0])).toBeGreaterThan(0)
+    expect(await page.evaluate(() => window.player.frameRate)).toBeGreaterThan(0)
+    await play.click()
+    await expect(counter).toBeHidden()
+    expect(await page.evaluate(() => window.player.frameRate)).toBe(0)
+    // the choice is remembered for players mounted later
+    await mount()
+    await page.locator('[part~="settings-toggle"]').click()
+    await expect(toggle).toBeChecked()
+    await toggle.uncheck()
+    await play.click()
+    await page.waitForTimeout(700)
+    await expect(counter).toBeHidden()
     await page.evaluate(() => window.player.dispose())
 })
 

@@ -5,6 +5,11 @@ import { tapIndicatorChoices } from "./touches.js"
 
 let currentTranslate: Translate = text => text
 
+export interface FpsCounterToggle {
+    readonly enabled: boolean
+    set(enabled: boolean): void
+}
+
 /**
  * Lets the readout beside a slider take a typed number: tapping it swaps in a number field until the
  * value is entered. The readout looks as before until then.
@@ -227,7 +232,7 @@ function tapIndicatorGroup(player: WatchPreview, report: (error: unknown) => voi
     }
 }
 
-export function createSettings(player: WatchPreview, translate: Translate) {
+export function createSettings(player: WatchPreview, translate: Translate, counter: FpsCounterToggle) {
     const categories = new Map(player.optionCategories.map(category => [category.name, category.title]))
     const groups = new Map<string, HTMLFieldSetElement>()
     const legends = new Map<string, HTMLLegendElement>()
@@ -335,6 +340,18 @@ export function createSettings(player: WatchPreview, translate: Translate) {
     updateVolume()
     player.addEventListener("volumechange", updateVolume)
     form.prepend(mixer)
+    // a setting of the page, applied at once, above every group
+    const fpsRow = document.createElement("label")
+    fpsRow.setAttribute("part", "settings-row fps-counter-row")
+    const fpsName = document.createElement("span")
+    fpsName.setAttribute("part", "settings-label")
+    const fpsInput = document.createElement("input")
+    fpsInput.type = "checkbox"
+    fpsInput.setAttribute("part", "settings-input settings-checkbox fps-counter-toggle")
+    fpsInput.checked = counter.enabled
+    fpsInput.addEventListener("change", () => counter.set(fpsInput.checked))
+    fpsRow.append(fpsName, fpsInput)
+    form.prepend(fpsRow)
     const error = document.createElement("div")
     error.setAttribute("role", "alert")
     error.setAttribute("part", "settings-error")
@@ -388,6 +405,7 @@ export function createSettings(player: WatchPreview, translate: Translate) {
         form.setAttribute("aria-label", translate("engineSettings"))
         apply.textContent = translate(apply.disabled ? "applying" : "apply")
         mixerHeading.textContent = translate("mixer")
+        fpsName.textContent = translate("fpsCounter")
         for (const input of volumes) input.localize(translate)
         taps?.localize(translate)
         for (const [key, legend] of legends) legend.textContent = translate(categories.get(key) ?? key, key)

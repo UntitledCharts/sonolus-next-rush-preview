@@ -74,13 +74,17 @@ The WebGL renderer maps a sprite's texture with a full inverse only where the sp
 
 ### Customize playback controls
 
-Style the built-in controls with CSS `::part()`. The available parts are `player`, `canvas`, `controls`, `play-toggle`, `timeline`, `time-display`, and `time-input`. Tap the time display to type a time to jump to, as `m:ss` or in seconds.
+Style the built-in controls with CSS `::part()`. The available parts are `player`, `canvas`, `controls`, `play-toggle`, `timeline`, `time-display`, `time-input`, `seek-indicator`, and `fps-counter`. Tap the time display to type a time to jump to, as `m:ss` or in seconds.
+
+While the player has focus, **←** and **→** jump back and forward 5 seconds, including on the timeline. Other sliders and fields keep their own arrow keys. On a touch screen, double-tap the left or right half of the picture to do the same. Taps on that side right after a double tap keep jumping, and `::part(seek-indicator)` shows the total jump on that side.
 
 ```css
 .sonolus-next-rush-preview::part(timeline) {
     accent-color: #f46c91;
 }
 ```
+
+**FPS counter** at the top of **Settings** shows the playback frame rate in the bottom left corner of the picture while the chart plays, styled by `::part(fps-counter)`. It never shows in exported videos, and the choice is remembered in this browser. Sites with their own controls can read `preview.frameRate`, the frames drawn per second over the last second of playback, or 0 while paused.
 
 To build your own controls, mount with `mountWatchPreview(container, source, { controls: false })`. Connect your controls to the returned player's `play()`, `pause()`, and `seek(seconds)` methods and read `currentTime`, `duration`, and `paused` to update their state.
 
@@ -97,7 +101,7 @@ The controls follow the nearest HTML `lang` attribute, including changes while m
 
 Use `source.runtime.options` for initial overrides. A custom settings UI can read `preview.engineOptions`, `preview.optionCategories`, `preview.getOptions()`, and `preview.isOptionAvailable(name)`. Call `await preview.setOptions({ "#NOTE_SPEED": 7 })` to apply changes by engine option name. The player emits `optionschange` after applying the settings. To show option titles, values, and category names the way the built-in panel does, pass them to `translateEngineText(text, language)`, which reads Sonolus `##LOCALIZE:` text and names standard options. Pass `{ settings: false }` to `mountWatchPreview()` to hide the built-in panel.
 
-Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-unavailable)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-color)`, `::part(settings-value)`, `::part(settings-apply)`, and `::part(settings-error)`. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`, and the tap indicator group exposes `::part(tap-indicators)`.
+Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-unavailable)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-color)`, `::part(settings-value)`, `::part(settings-apply)`, and `::part(settings-error)`. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`, and the tap indicator group exposes `::part(tap-indicators)`. The FPS counter's row and checkbox are `::part(fps-counter-row)` and `::part(fps-counter-toggle)`.
 
 ```css
 .sonolus-next-rush-preview::part(settings-panel) { background: #262642; }
@@ -153,7 +157,7 @@ Sites can restyle the built-in UI with CSS custom properties on the container or
 
 ### Export video
 
-`await preview.exportVideo({ height: 1080 })` renders the whole chart with the current settings into an MP4 file at 16:9 and resolves with `{ blob, width, height, fps, codec, audio }`. Choose `height` from 480 to 2160 (`exportHeights` lists 480, 720, 1080, 1440, and 2160), and `fps` of 30 or 60. The defaults are 1080p at 60 fps. The export uses WebCodecs with the device's hardware encoder where it has one, trying H.264, HEVC, VP9, then AV1. It mixes the music and sound effects offline at 48 kHz in AAC or Opus. Frames are drawn on the player's own canvas and encoded as they are drawn, so memory stays low on phones even for 4K. The runtime works out the next frame while the current one is encoded.
+`await preview.exportVideo({ height: 1080 })` renders the whole chart with the current settings into an MP4 file at 16:9 and resolves with `{ blob, width, height, fps, codec, audio }`. Every exported video carries a small "Rendered by UntitledCharts.com" watermark in its bottom left corner. Choose `height` from 480 to 2160 (`exportHeights` lists 480, 720, 1080, 1440, and 2160), and `fps` of 30 or 60. The defaults are 1080p at 60 fps. The export uses WebCodecs with the device's hardware encoder where it has one, trying H.264, HEVC, VP9, then AV1. It mixes the music and sound effects offline at 48 kHz in AAC or Opus. Where WebCodecs cannot encode audio, as in Safari before 26, the export loads ffmpeg.wasm once it starts and encodes AAC with it. By default that is `@ffmpeg/core` 0.12.10 from jsDelivr, about 32 MB. Pass `ffmpeg: { core, wasm }` with the URLs of its `dist/esm/ffmpeg-core.js` and `ffmpeg-core.wasm` to host it yourself, or `ffmpeg: false` to export those videos without sound. `@ffmpeg/core` is GPL-licensed and is not part of this package. Frames are drawn on the player's own canvas and encoded as they are drawn, so memory stays low on phones even for 4K. The runtime works out the next frame while the current one is encoded.
 
 Playback pauses during the export, and the player returns to its position and size afterwards. Pass `onProgress` to follow progress from 0 to 1, and an `AbortSignal` as `signal`, or call `preview.cancelExport()`, to stop. The promise then rejects with an `AbortError`. `exportstart` and `exportend` fire around it, and `preview.isExporting` is true in between. `exportSupported()` tells you whether the browser can export. `audio: false` leaves out the sound track, and `bitrate` sets the video bit rate.
 

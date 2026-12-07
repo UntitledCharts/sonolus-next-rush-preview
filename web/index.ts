@@ -10,19 +10,22 @@ import { encodeVideo, exportHeights, exportSize, exportSupported } from "./expor
 import type { FrameSource } from "./export.js"
 import type { ExportedVideo, ExportVideoOptions } from "./export.js"
 import type { FrameData } from "./frame.js"
-import { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
+import { getFpsCounterPreference, getReplayOverridePreference, setFpsCounterPreference, setReplayOverridePreference } from "./preferences.js"
 import { createSettings } from "./settings.js"
+import type { FpsCounterToggle } from "./settings.js"
 import { defaultTapIndicators, resolveTapIndicators } from "./touches.js"
 import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TextureImage } from "./types.js"
 
 export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
 export type { ExportedVideo, ExportVideoOptions } from "./export.js"
+export type { FfmpegSource } from "./ffmpeg.js"
 export { exportHeights, exportSize, exportSupported } from "./export.js"
 export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
 export { translateEngineText } from "./localization.js"
 export { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
 
 const startTime = -2
+const seekStep = 5
 
 /**
  * Next RUSH options that only matter in one mode. Automatic sound effects and vibration follow a
@@ -239,6 +242,9 @@ export class WatchPreview extends EventTarget {
     private indicators: TapIndicators = { ...defaultTapIndicators }
     private touchesRecorded = false
     private replayed = false
+    // when each frame of the last second of playback was drawn
+    private drawTimes: number[] = []
+    private playedSince = 0
 
     private constructor(
         readonly canvas: HTMLCanvasElement,
@@ -509,6 +515,7 @@ export class WatchPreview extends EventTarget {
                     if (this.disposed || !this.drawable) return
                     this.lastFrame = frame
                     this.graphics?.frame(frame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators)
+                    if (this.playing) this.drawTimes.push(performance.now())
                     this.audio?.update(frame.audio)
                     // the frame reads its fields from the runtime's output only when a listener asks for them
                     this.dispatchEvent(new CustomEvent("frame", { detail: frame }))
@@ -568,6 +575,8 @@ export class WatchPreview extends EventTarget {
         if (this.position >= this.duration) this.seek(startTime)
         this.playing = true
         this.lastTick = 0
+        this.drawTimes = []
+        this.playedSince = performance.now()
         this.rebase()
         this.holdScreen()
         document.addEventListener("visibilitychange", this.holdScreen)
@@ -634,11 +643,21 @@ export class WatchPreview extends EventTarget {
             navigator.vibrate(15)
         }
     }
+    /** Frames drawn per second over the last second of playback, or 0 while paused. */
+    get frameRate() {
+        if (!this.playing) return 0
+        const now = performance.now()
+        const times = this.drawTimes
+        while (times.length && times[0] <= now - 1000) times.shift()
+        // right after playback starts, a short span would make a few frames look like a high rate
+        return times.length * 1000 / Math.max(250, Math.min(1000, now - this.playedSince))
+    }
     pause() {
         this.transition++
         this.audio?.release()
         if (!this.playing) return
         this.playing = false
+        this.drawTimes = []
         cancelAnimationFrame(this.request)
         document.removeEventListener("visibilitychange", this.holdScreen)
         this.releaseScreen()
@@ -704,11 +723,11 @@ export class WatchPreview extends EventTarget {
                 start: startTime,
                 end: this.duration,
                 prepare: (time, first) => engine.exportFrame!(time, first, view),
-                capture: (prepared, init) => {
+                capture: (prepared, stamp) => {
                     const { bitmap, audio } = prepared as ExportedFrame
                     events.push(...audio)
                     try {
-                        return new VideoFrame(bitmap, init)
+                        return stamp(bitmap)
                     } finally {
                         bitmap.close()
                     }
@@ -717,13 +736,13 @@ export class WatchPreview extends EventTarget {
                 start: startTime,
                 end: this.duration,
                 prepare: (time, first) => engine.frame(time, first),
-                capture: (prepared, init) => {
+                capture: (prepared, stamp) => {
                     const frame = prepared as FrameData
                     if (this.disposed) throw new Error("The preview was disposed")
                     graphics!.frame(frame, width, height, aspect, this.indicators)
                     for (const event of frame.audio) if (event.op !== "play") events.push(event)
                     // read in the same task as the draw, before the browser can clear the canvas
-                    return new VideoFrame(this.canvas, init)
+                    return stamp(this.canvas)
                 },
             }
             return await encodeVideo(source, this.audio && options.audio !== false ? () => ({
@@ -805,6 +824,11 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
         .settings-panel progress { width:100%; accent-color:var(--sonolus-preview-accent, #93abff) }
         .settings-panel a { color:var(--sonolus-preview-accent, #93abff) }
         .value-input { box-sizing:content-box; min-width:0; margin:0; padding:0 2px; font:inherit; color:inherit; text-align:right; background:var(--sonolus-preview-input-background, transparent); border:1px solid var(--sonolus-preview-border, #525c72); border-radius:3px }
+        .player:focus-visible { outline:2px solid var(--sonolus-preview-accent, #93abff); outline-offset:-2px }
+        .seek-indicator { position:absolute; top:40%; transform:translateY(-50%); padding:6px 12px; border-radius:999px; background:rgba(0,0,0,.55); color:#fff; font-weight:600; font-variant-numeric:tabular-nums; pointer-events:none }
+        .seek-indicator[data-side=back] { left:10% }
+        .seek-indicator[data-side=forward] { right:10% }
+        .fps-counter { grid-area:1/1; align-self:end; justify-self:start; position:relative; margin:0 0 8px 8px; padding:2px 6px; border-radius:4px; background:rgba(0,0,0,.55); color:#fff; font-weight:600; font-variant-numeric:tabular-nums; pointer-events:none }
         [hidden] { display:none !important }
         @container (max-width:230px) { .controls > output, .controls > .value-input { display:none } }
     `
@@ -832,7 +856,9 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
     }
     player.addEventListener("dispose", () => host.remove(), { once: true })
     const localizeControls = playback?.connect(player)
-    const panel = playback && settings ? createSettings(player, translate) : null
+    const localizeShortcuts = playback ? seekShortcuts(view, canvas, player, translate) : undefined
+    const counter = playback && settings ? fpsCounter(canvas, player) : null
+    const panel = counter ? createSettings(player, translate, counter) : null
     if (panel) playback?.element.append(panel.element)
     const exporter = playback && exportVideo && exportSupported() ? createExport(player, translate) : null
     if (exporter) playback?.element.append(exporter.element)
@@ -846,6 +872,7 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
             const next = translator(language)
             canvas.setAttribute("aria-label", next("chartPreview"))
             localizeControls?.(next)
+            localizeShortcuts?.(next)
             panel?.localize(next)
             exporter?.localize(next)
         }
@@ -909,6 +936,104 @@ function createControls(translate: Translate) {
             toggle()
             timeline.setAttribute("aria-label", translate("playbackPosition"))
         }
+    }
+}
+
+// While the player has focus, ← and → jump back and forward. On a touch screen, a double tap on either half
+// of the picture does the same, and taps right after it keep jumping. The jump so far shows on that side.
+function seekShortcuts(view: HTMLElement, canvas: HTMLCanvasElement, player: WatchPreview, translate: Translate) {
+    const indicator = document.createElement("div")
+    indicator.className = "seek-indicator"
+    indicator.setAttribute("part", "seek-indicator")
+    indicator.setAttribute("aria-hidden", "true")
+    indicator.hidden = true
+    view.append(indicator)
+    view.tabIndex = 0
+    view.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight")
+    // a double tap jumps instead of zooming the page
+    canvas.style.touchAction = "manipulation"
+    let side = 0
+    let total = 0
+    let hide: ReturnType<typeof setTimeout> | undefined
+    let lastTap = { time: -Infinity, side: 0 }
+    let tapsJumpUntil = -Infinity
+    const jump = (direction: number) => {
+        if (player.isExporting) return
+        total = direction === side ? total + seekStep : seekStep
+        side = direction
+        void player.seek(player.currentTime + direction * seekStep)
+        indicator.dataset.side = direction < 0 ? "back" : "forward"
+        indicator.textContent = `${direction < 0 ? "-" : "+"}${translate("seconds").replace("{0}", String(total))}`
+        indicator.hidden = false
+        clearTimeout(hide)
+        hide = setTimeout(() => {
+            indicator.hidden = true
+            side = 0
+        }, 700)
+    }
+    view.addEventListener("keydown", event => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+        // sliders and fields keep their arrow keys, the timeline jumps like the picture
+        if (event.target instanceof Element && event.target.closest("input:not([part~=timeline]), select, textarea")) return
+        event.preventDefault()
+        jump(event.key === "ArrowLeft" ? -1 : 1)
+    })
+    canvas.addEventListener("pointerup", event => {
+        if (event.pointerType === "mouse" || !event.isPrimary) return
+        const bounds = canvas.getBoundingClientRect()
+        const direction = event.clientX - bounds.left < bounds.width / 2 ? -1 : 1
+        const time = event.timeStamp
+        const double = time - lastTap.time < 300 && direction === lastTap.side
+        if (double || (time < tapsJumpUntil && direction === side)) {
+            lastTap = { time: -Infinity, side: 0 }
+            tapsJumpUntil = time + 700
+            jump(direction)
+        } else {
+            lastTap = { time, side: direction }
+        }
+    })
+    player.addEventListener("dispose", () => clearTimeout(hide), { once: true })
+    return (next: Translate) => {
+        translate = next
+    }
+}
+
+// The playback frame rate in the bottom left corner of the picture, where exported videos carry the watermark.
+// It shows only while the chart plays, never in an export.
+function fpsCounter(canvas: HTMLCanvasElement, player: WatchPreview): FpsCounterToggle {
+    const counter = document.createElement("div")
+    counter.className = "fps-counter"
+    counter.setAttribute("part", "fps-counter")
+    counter.setAttribute("aria-hidden", "true")
+    counter.hidden = true
+    // before the controls, so their panels open over it
+    canvas.after(counter)
+    let enabled = getFpsCounterPreference()
+    let timer: ReturnType<typeof setInterval> | undefined
+    const refresh = () => {
+        clearInterval(timer)
+        counter.hidden = true
+        if (!enabled || player.paused) return
+        // it appears once there is a second of frames to count
+        timer = setInterval(() => {
+            counter.textContent = `${Math.round(player.frameRate)} FPS`
+            counter.hidden = false
+        }, 500)
+    }
+    player.addEventListener("play", refresh)
+    player.addEventListener("pause", refresh)
+    player.addEventListener("dispose", () => clearInterval(timer), { once: true })
+    refresh()
+    return {
+        get enabled() {
+            return enabled
+        },
+        set(value: boolean) {
+            enabled = value
+            setFpsCounterPreference(value)
+            refresh()
+        },
     }
 }
 

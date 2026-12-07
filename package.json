@@ -1,6 +1,6 @@
 {
   "name": "@untitledcharts/sonolus-next-rush-preview",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "exports": {
     ".": {
@@ -21,6 +21,7 @@
     "hooks": "git config core.hooksPath .githooks"
   },
   "devDependencies": {
+    "@ffmpeg/core": "0.12.10",
     "@playwright/test": "1.61.1",
     "@sonolus/core": "7.15.4",
     "binaryen": "132.0.0",

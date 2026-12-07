@@ -1,3 +1,4 @@
+import type { FfmpegSource } from "./ffmpeg.js"
 import { Mp4Muxer } from "./mp4.js"
 import type { AudioEvent } from "./types.js"
 
@@ -10,6 +11,12 @@ export interface ExportVideoOptions {
     bitrate?: number
     /** Leave out the sound track. */
     audio?: boolean
+    /**
+     * Where ffmpeg.wasm loads from in browsers whose WebCodecs cannot encode audio, such as Safari before 26.
+     * It loads only then, once an export starts. Defaults to `@ffmpeg/core` 0.12.10 on jsDelivr; false
+     * exports those videos without sound.
+     */
+    ffmpeg?: FfmpegSource | false
     signal?: AbortSignal
     onProgress?: (value: number) => void
 }
@@ -20,7 +27,7 @@ export interface ExportedVideo {
     height: number
     fps: number
     codec: string
-    /** False when the browser could not encode audio and the video is silent. */
+    /** False when the video has no sound track. */
     audio: boolean
 }
 
@@ -132,15 +139,20 @@ function planSounds(mix: AudioMix, end: number) {
 
 const SEGMENT = 10
 
-/** Mixes the sound track in short offline renders and feeds them to the encoder, from `start` to `end` in level time. */
-export async function encodeAudio(encoder: AudioEncoder, mix: AudioMix, start: number, end: number, sampleRate: number,
-    channels: number, signal: AbortSignal | undefined, progress: (value: number) => void) {
+/**
+ * Mixes the sound track from `start` to `end` in level time in short offline renders, passing each to `write` as
+ * planar samples with its first sample's place in the track.
+ */
+async function mixAudio(mix: AudioMix, start: number, end: number, sampleRate: number, channels: number,
+    signal: AbortSignal | undefined, progress: (value: number) => void,
+    write: (data: Float32Array<ArrayBuffer>, frames: number, offset: number) => Promise<void> | void) {
     const Offline = globalThis.OfflineAudioContext ?? (globalThis as typeof globalThis & {
         webkitOfflineAudioContext?: typeof OfflineAudioContext
     }).webkitOfflineAudioContext
     if (!Offline) throw new Error("This browser cannot render audio offline")
     const sounds = planSounds(mix, end)
     let first = 0
+    let offset = 0
     for (let from = start; from < end; from += SEGMENT) {
         signal?.throwIfAborted()
         const to = Math.min(end, from + SEGMENT)
@@ -181,22 +193,68 @@ export async function encodeAudio(encoder: AudioEncoder, mix: AudioMix, start: n
         for (let channel = 0; channel < channels; channel++) {
             data.set(rendered.getChannelData(Math.min(channel, rendered.numberOfChannels - 1)).subarray(0, frames), channel * frames)
         }
-        encoder.encode(new AudioData({
-            format: "f32-planar", sampleRate, numberOfChannels: channels, numberOfFrames: frames,
-            timestamp: Math.round((from - start) * 1e6), data,
-        }))
+        await write(data, frames, offset)
+        offset += frames
         progress((to - start) / (end - start))
-        while (encoder.encodeQueueSize > 2) await new Promise(resolve => setTimeout(resolve, 5))
     }
+}
+
+function interleave(data: Float32Array, frames: number, channels: number) {
+    const out = new Int16Array(frames * channels)
+    for (let channel = 0; channel < channels; channel++) {
+        const plane = data.subarray(channel * frames, (channel + 1) * frames)
+        for (let i = 0; i < frames; i++) {
+            const sample = Math.max(-1, Math.min(1, plane[i]))
+            out[i * channels + channel] = sample < 0 ? sample * 0x8000 : sample * 0x7fff
+        }
+    }
+    return out
+}
+
+async function loadAacEncoder(source: FfmpegSource | undefined) {
+    const { AacEncoder, defaultFfmpeg } = await import("./ffmpeg.js")
+    return new AacEncoder(source ?? defaultFfmpeg)
 }
 
 export interface FrameSource<F> {
     /** Computes the frame at `time` (level time), the first call with `first` set. Calls come in time order. */
     prepare(time: number, first: boolean): Promise<F>
-    /** Draws a prepared frame and returns its picture, read in the same task as the draw. */
-    capture(frame: F, init: VideoFrameInit): VideoFrame
+    /** Draws a prepared frame and passes its picture to `stamp` in the same task as the draw. */
+    capture(frame: F, stamp: (picture: CanvasImageSource) => VideoFrame): VideoFrame
     start: number
     end: number
+}
+
+const watermarkText = "Rendered by UntitledCharts.com"
+
+/** Copies each picture into a video frame with the watermark small in its bottom left corner, clear of the engine's UI. */
+function watermark(width: number, height: number) {
+    const canvas = new OffscreenCanvas(width, height)
+    const context = canvas.getContext("2d", { alpha: false })
+    if (!context) throw new Error("This browser cannot draw video frames")
+    const size = Math.max(10, Math.round(height / 45))
+    const font = `600 ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`
+    context.font = font
+    const metrics = context.measureText(watermarkText)
+    const ascent = Math.ceil(metrics.actualBoundingBoxAscent)
+    // room for the shadow around the text
+    const pad = Math.ceil(size / 2)
+    const label = new OffscreenCanvas(Math.ceil(metrics.width) + pad * 2, ascent + Math.ceil(metrics.actualBoundingBoxDescent) + pad * 2)
+    const text = label.getContext("2d")
+    if (!text) throw new Error("This browser cannot draw video frames")
+    text.font = font
+    text.fillStyle = "rgba(255, 255, 255, 0.8)"
+    text.shadowColor = "rgba(0, 0, 0, 0.7)"
+    text.shadowBlur = size / 3
+    text.fillText(watermarkText, pad, pad + ascent)
+    const margin = Math.round(height / 40)
+    const x = margin - pad
+    const y = height - margin - label.height + pad
+    return (picture: CanvasImageSource, init: VideoFrameInit) => {
+        context.drawImage(picture, 0, 0, width, height)
+        context.drawImage(label, x, y)
+        return new VideoFrame(canvas, init)
+    }
 }
 
 function queueDrained(encoder: VideoEncoder, limit: number) {
@@ -221,18 +279,24 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
     const videoConfig = await chooseVideoConfig(width, height, fps, options.bitrate)
     const sampleRate = 48000, channels = 2
     const audioConfig = audioMix ? await chooseAudioConfig(sampleRate, channels) : null
-    const muxer = new Mp4Muxer(
-        { codec: videoConfig.codec, width, height, fps },
-        audioConfig ? { codec: audioConfig.codec === "opus" ? "opus" : "mp4a", sampleRate, channels } : undefined,
-    )
     let failure: Error | null = null
     const fail = (error: Error) => { failure ??= error }
+    const ffmpeg = options.ffmpeg
+    // loads while the frames are encoded, and a failure to load stops the export early
+    const fallback = audioMix && !audioConfig && ffmpeg !== false ? await loadAacEncoder(ffmpeg) : null
+    fallback?.ready.catch((error: unknown) => fail(error instanceof Error ? error : new Error(String(error))))
+    const muxer = new Mp4Muxer(
+        { codec: videoConfig.codec, width, height, fps },
+        audioConfig ? { codec: audioConfig.codec === "opus" ? "opus" : "mp4a", sampleRate, channels }
+            : fallback ? { codec: "mp4a", sampleRate, channels } : undefined,
+    )
     const video = new VideoEncoder({ output: (chunk, metadata) => muxer.addVideo(chunk, metadata), error: fail })
     video.configure(videoConfig)
     const audio = audioConfig ? new AudioEncoder({ output: (chunk, metadata) => muxer.addAudio(chunk, metadata), error: fail }) : null
     audio?.configure(audioConfig!)
+    const stamp = watermark(width, height)
     const total = Math.max(1, Math.ceil((source.end - source.start) * fps))
-    const videoShare = audio ? 0.92 : 1
+    const videoShare = fallback ? 0.85 : audio ? 0.92 : 1
     let next: Promise<F> | null = null
     try {
         const keyInterval = fps * 2
@@ -243,7 +307,8 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
             if (failure) throw failure
             const prepared: F = await next!
             next = i + 1 < total ? source.prepare(source.start + (i + 1) / fps, false) : null
-            const frame = source.capture(prepared, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) })
+            const init = { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) }
+            const frame = source.capture(prepared, picture => stamp(picture, init))
             try {
                 video.encode(frame, { keyFrame: i % keyInterval === 0 })
             } finally {
@@ -254,19 +319,40 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
         }
         await video.flush()
         next = null
+        // sounds that frames started while playing are only known once every frame has run
+        const end = source.start + total / fps
         if (audio && audioMix) {
-            // sounds that frames started while playing are only known once every frame has run
-            await encodeAudio(audio, audioMix(), source.start, source.start + total / fps, sampleRate, channels, signal,
-                value => onProgress?.(videoShare + value * (1 - videoShare)))
+            await mixAudio(audioMix(), source.start, end, sampleRate, channels, signal,
+                value => onProgress?.(videoShare + value * (1 - videoShare)), async (data, frames, offset) => {
+                    audio.encode(new AudioData({
+                        format: "f32-planar", sampleRate, numberOfChannels: channels, numberOfFrames: frames,
+                        timestamp: Math.round(offset * 1e6 / sampleRate), data,
+                    }))
+                    while (audio.encodeQueueSize > 2) await new Promise(resolve => setTimeout(resolve, 5))
+                })
             await audio.flush()
+        } else if (fallback && audioMix) {
+            const parts: Int16Array[] = []
+            await mixAudio(audioMix(), source.start, end, sampleRate, channels, signal,
+                value => onProgress?.(videoShare + value * 0.05), (data, frames) => { parts.push(interleave(data, frames, channels)) })
+            const pcm = new Int16Array(parts.reduce((sum, part) => sum + part.length, 0))
+            let at = 0
+            for (const part of parts.splice(0)) {
+                pcm.set(part, at)
+                at += part.length
+            }
+            const seconds = at / channels / sampleRate
+            muxer.addAudioFrames(await fallback.encode(pcm, sampleRate, channels, signal,
+                time => onProgress?.(videoShare + 0.05 + Math.min(1, time / seconds) * (0.95 - videoShare))))
         }
         if (failure) throw failure
         onProgress?.(1)
-        return { blob: muxer.finish(), width, height, fps, codec: videoConfig.codec, audio: Boolean(audio) }
+        return { blob: muxer.finish(), width, height, fps, codec: videoConfig.codec, audio: Boolean(audio || fallback) }
     } finally {
         // a frame asked for before a cancel is not needed any more
         next?.catch(() => undefined)
         if (video.state !== "closed") video.close()
         if (audio && audio.state !== "closed") audio.close()
+        fallback?.close()
     }
 }
