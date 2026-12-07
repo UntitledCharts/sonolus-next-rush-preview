@@ -90,6 +90,13 @@ export interface BackgroundSource {
     configuration?: ResourceSource
 }
 
+export interface MvSource {
+    /** The video file. Its sound is never played. */
+    video: ResourceSource
+    /** Seconds into the music at which the video starts. Defaults to 0. */
+    offset?: number
+}
+
 export interface ReplaySource {
     data: ResourceSource
     configuration?: ResourceSource
@@ -107,6 +114,8 @@ export interface PreviewSource {
     effect?: EffectSource
     bgm?: ResourceSource
     background?: ResourceSource | BackgroundSource
+    /** A music video shown in place of the background. */
+    mv?: MvSource | null
     wasm?: ResourceSource
     runtime?: {
         overrideReplay?: boolean

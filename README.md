@@ -163,6 +163,12 @@ Playback pauses during the export, and the player returns to its position and si
 
 `mountWatchPreview(container, source, { exportVideo: true })` adds an export button with a resolution and frame rate picker, progress, cancel, and download link. It is off by default so existing layouts do not change. Its parts are `export-toggle`, `export-panel`, `export-resolution`, `export-fps`, `export-progress`, `export-status`, `export-start`, `export-cancel`, and `export-download`. When an export finishes, the player dispatches `videoexport` with the result as its `detail`.
 
+### Music video
+
+Pass `mv: { video, offset }` in the source, or call `await preview.setMv({ video, offset })` at any time, to show a music video in place of the background. `video` is any resource source, such as a URL or a `File` the viewer picked. The video follows the music: at time `t` it shows the picture `t × speed + bgmOffset − offset` seconds into it, at the level speed, so `offset` is the point in the music where the video starts and defaults to 0. Its sound is never played. The picture covers the engine's background area without the background's blur or overlay, and it is pure black wherever the video has no picture, such as before the music reaches it and after it ends. `preview.setMv(null)` shows the background again, and `preview.hasMv` tells whether a music video is shown.
+
+During playback, any video the browser can play works. Video exports decode it frame by frame with WebCodecs, so the exported picture matches the chart exactly. Exports read MP4 and MOV files, fragmented or not, and WebM and Matroska files, in H.264, HEVC, VP8, VP9, or AV1 where the browser can decode them.
+
 ### Frame events
 
 The `frame` event's `detail` reads the draws, particles, audio, and touches of the drawn frame. The runtime sends frames as packed float32 data, and these fields are built only when read, so the event costs nothing unless a listener uses it. Call `detail.toJSON()` for a plain copy to keep or send elsewhere.

@@ -1792,6 +1792,270 @@ test("shows the FPS counter while the chart plays once the viewer turns it on", 
     await page.evaluate(() => window.player.dispose())
 })
 
+// A four second music video: a second each of red, green, blue and white, made with the export's own encoder and muxer.
+// The page keeps it as window.mvFile, and window.color names the color of a pixel.
+async function makeMv() {
+    const { Mp4Muxer } = await import("/mp4.js")
+    const { chooseVideoConfig } = await import("/export.js")
+    const width = 320, height = 180, fps = 30
+    const config = await chooseVideoConfig(width, height, fps)
+    const muxer = new Mp4Muxer({ codec: config.codec, width, height, fps })
+    let failure = null
+    const encoder = new VideoEncoder({ output: (chunk, metadata) => muxer.addVideo(chunk, metadata), error: error => { failure = error } })
+    encoder.configure(config)
+    const canvas = new OffscreenCanvas(width, height)
+    const context = canvas.getContext("2d")
+    const colors = ["#ff0000", "#00ff00", "#0000ff", "#ffffff"]
+    for (let i = 0; i < 4 * fps; i++) {
+        context.fillStyle = colors[Math.floor(i / fps)]
+        context.fillRect(0, 0, width, height)
+        const frame = new VideoFrame(canvas, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) })
+        encoder.encode(frame, { keyFrame: i % fps === 0 })
+        frame.close()
+    }
+    await encoder.flush()
+    encoder.close()
+    if (failure) throw failure
+    window.mvFile = muxer.finish()
+    window.color = ([r, g, b]) => Math.max(r, g, b) < 40 ? "black" : Math.min(r, g, b) > 200 ? "white"
+        : r > 150 && g < 100 && b < 100 ? "red" : g > 150 && r < 100 && b < 100 ? "green" : b > 150 && r < 100 && g < 100 ? "blue" : `${r},${g},${b}`
+    // a chart with nothing in it and ten seconds long, so the picture is all background
+    const json = data => new Blob([JSON.stringify(data)])
+    window.emptyChart = {
+        watch: json({ nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [], skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] } }),
+        level: json({ entities: [] }),
+        configuration: new Uint8Array(),
+        runtime: { duration: 10 },
+    }
+}
+
+test("shows a music video in place of the background, black where it has no picture", async ({ page }) => {
+    test.setTimeout(60000)
+    await page.goto(base)
+    await page.evaluate(makeMv)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const backdrop = document.createElement("canvas")
+        backdrop.width = backdrop.height = 8
+        const fill = backdrop.getContext("2d")
+        fill.fillStyle = "#808000"
+        fill.fillRect(0, 0, 8, 8)
+        const background = await new Promise(resolve => backdrop.toBlob(resolve))
+        const canvas = document.createElement("canvas")
+        canvas.style.cssText = "display:block;width:160px;height:90px"
+        document.body.replaceChildren(canvas)
+        const player = await WatchPreview.create(canvas, { ...window.emptyChart, background, mv: { video: window.mvFile } },
+            { renderer: "canvas2d", worker: false })
+        const context = canvas.getContext("2d")
+        const sample = () => window.color([...context.getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data])
+        // a paused player shows the video's frame once the video has seeked there
+        const at = async (time, expected) => {
+            await player.seek(time)
+            const until = performance.now() + 3000
+            while (sample() !== expected && performance.now() < until) await new Promise(resolve => setTimeout(resolve, 20))
+            return sample()
+        }
+        const seen = {}
+        for (const [time, expected] of [[-1, "black"], [0.5, "red"], [1.5, "green"], [2.5, "blue"], [3.5, "white"], [4.5, "black"]]) {
+            seen[time] = await at(time, expected)
+        }
+        // the offset is where in the music the video starts
+        await player.setMv({ video: window.mvFile, offset: 1 })
+        seen.offset = await at(1.5, "red")
+        const videos = document.querySelectorAll("video").length
+        await player.setMv(null)
+        seen.removed = await at(1.5, "128,128,0")
+        player.dispose()
+        return { seen, videos, hasMv: player.hasMv }
+    })
+    expect(result.seen).toEqual({ "-1": "black", 0.5: "red", 1.5: "green", 2.5: "blue", 3.5: "white", 4.5: "black", offset: "red", removed: "128,128,0" })
+    expect(result.videos).toBe(0)
+})
+
+test("shows a music video while the chart plays, and black once it ends", async ({ page }) => {
+    test.setTimeout(60000)
+    await page.goto(base)
+    await page.evaluate(makeMv)
+    await page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:320px;height:180px"
+        document.body.replaceChildren(container)
+        window.player = await mountWatchPreview(container, { ...window.emptyChart, mv: { video: window.mvFile } }, { controls: false })
+    })
+    const canvas = page.locator("canvas")
+    const shot = async () => page.evaluate(async png => {
+        const image = await createImageBitmap(new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))]))
+        const context = new OffscreenCanvas(image.width, image.height).getContext("2d")
+        context.drawImage(image, 0, 0)
+        return window.color([...context.getImageData(image.width >> 1, image.height >> 1, 1, 1).data])
+    }, (await canvas.screenshot()).toString("base64"))
+    expect(await shot()).toBe("black")
+    await page.evaluate(() => window.player.seek(0.3))
+    await page.evaluate(() => window.player.play())
+    await page.waitForTimeout(700)
+    expect(await shot()).toBe("green")
+    await page.waitForTimeout(1000)
+    expect(await shot()).toBe("blue")
+    await page.evaluate(() => window.player.seek(5))
+    await page.waitForTimeout(500)
+    expect(await shot()).toBe("black")
+    // playing past its end leaves it black, and does not start it over
+    await page.evaluate(() => window.player.seek(3.6))
+    await page.waitForTimeout(800)
+    expect(await shot()).toBe("black")
+    await page.waitForTimeout(500)
+    expect(await shot()).toBe("black")
+    await page.evaluate(() => window.player.dispose())
+})
+
+test("exports the music video frame by frame, drawn on the page or in the worker", async ({ page }) => {
+    test.setTimeout(60000)
+    await page.goto(base)
+    await page.evaluate(makeMv)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview, mountWatchPreview } = await import("/index.js")
+        const source = { ...window.emptyChart, mv: { video: window.mvFile } }
+        // the export starts 2 seconds before the music, where the video starts
+        const colors = async blob => {
+            const element = document.createElement("video")
+            element.muted = true
+            element.src = URL.createObjectURL(blob)
+            await new Promise(resolve => { element.onloadeddata = resolve; element.onerror = resolve })
+            const seen = []
+            for (const time of [1, 2.5, 3.5, 4.5, 5.5, 6.5]) {
+                element.currentTime = time
+                await new Promise(resolve => { element.onseeked = resolve; setTimeout(resolve, 2000) })
+                const context = new OffscreenCanvas(854, 480).getContext("2d")
+                context.drawImage(element, 0, 0)
+                seen.push(window.color([...context.getImageData(427, 200, 1, 1).data]))
+            }
+            return seen
+        }
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        const mounted = await mountWatchPreview(container, source, { controls: false })
+        const worker = await colors((await mounted.exportVideo({ height: 480, fps: 30, audio: false })).blob)
+        mounted.dispose()
+        const canvas = document.createElement("canvas")
+        canvas.style.cssText = "width:480px;height:270px"
+        document.body.append(canvas)
+        const inline = await WatchPreview.create(canvas, source)
+        const onPage = await colors((await inline.exportVideo({ height: 480, fps: 30, audio: false })).blob)
+        inline.dispose()
+        return { worker, onPage }
+    })
+    const expected = ["black", "red", "green", "blue", "white", "black"]
+    expect(result.worker).toEqual(expected)
+    expect(result.onPage).toEqual(expected)
+})
+
+test("reads music videos from MP4, fragmented MP4, MOV, Matroska and WebM files", async ({ page }) => {
+    test.setTimeout(120000)
+    await page.goto(base)
+    await page.evaluate(makeMv)
+    const result = await page.evaluate(async () => {
+        const { demuxVideo } = await import("/demux.js")
+        const { MvFrames } = await import("/mv.js")
+        // ffmpeg rewrites the test video into other containers
+        const worker = new Worker(URL.createObjectURL(new Blob([`
+            self.onmessage = async ({ data }) => {
+                try {
+                    const { default: create } = await import(data.core)
+                    const out = {}
+                    for (const [name, args] of data.outputs) {
+                        // a fresh instance for each file, as one instance does not always survive several runs
+                        const core = await create({ mainScriptUrlOrBlob: data.core + "#" + btoa(JSON.stringify({ wasmURL: data.wasm, workerURL: "" })) })
+                        core.FS.writeFile("in.mp4", new Uint8Array(data.input))
+                        const code = core.exec("-i", "in.mp4", ...args, name)
+                        if (code !== 0) throw new Error(name + ": ffmpeg exited with " + code)
+                        out[name] = core.FS.readFile(name)
+                    }
+                    self.postMessage(out)
+                } catch (error) {
+                    self.postMessage({ error: String(error) })
+                }
+            }
+        `], { type: "text/javascript" })), { type: "module" })
+        const files = await new Promise(resolve => {
+            worker.onmessage = ({ data }) => resolve(data)
+            window.mvFile.arrayBuffer().then(input => worker.postMessage({
+                core: new URL("/ffmpeg/ffmpeg-core.js", location.href).href, wasm: new URL("/ffmpeg/ffmpeg-core.wasm", location.href).href, input,
+                outputs: [
+                    ["fragmented.mp4", ["-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof"]],
+                    ["video.mov", ["-c", "copy"]],
+                    ["video.mkv", ["-c", "copy"]],
+                    ["live.webm", ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-g", "30", "-live", "1"]],
+                ],
+            }))
+        })
+        worker.terminate()
+        if (files.error) throw new Error(files.error)
+        // the browser's own recorder writes VP9 WebM with sizes left open, as it records live
+        files["recorded.webm"] = await new Promise(resolve => {
+            const canvas = document.createElement("canvas")
+            canvas.width = 320
+            canvas.height = 180
+            const context = canvas.getContext("2d")
+            const colors = ["#ff0000", "#00ff00", "#0000ff", "#ffffff"]
+            const paint = time => {
+                context.fillStyle = colors[Math.min(3, Math.floor(time))]
+                context.fillRect(0, 0, 320, 180)
+            }
+            paint(0)
+            const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: "video/webm;codecs=vp9" })
+            const parts = []
+            recorder.ondataavailable = event => parts.push(event.data)
+            recorder.onstop = () => resolve(new Blob(parts))
+            recorder.start()
+            const began = performance.now()
+            const timer = setInterval(() => {
+                const time = (performance.now() - began) / 1000
+                if (time < 4) return paint(time)
+                clearInterval(timer)
+                recorder.stop()
+            }, 5)
+        })
+        const original = await demuxVideo(window.mvFile)
+        const summary = track => ({ count: track.samples.length, keys: track.samples.filter(sample => sample.key).length })
+        const results = { original: { ...summary(original), codec: original.config.codec } }
+        for (const [name, bytes] of Object.entries(files)) {
+            const blob = new Blob([bytes])
+            const track = await demuxVideo(blob)
+            const frames = await MvFrames.open(blob)
+            const seen = []
+            for (const time of [-0.5, 0.5, 1.5, 2.5, 3.5, 4.5]) {
+                const frame = await frames.at(time)
+                if (!frame) {
+                    seen.push(null)
+                    continue
+                }
+                const context = new OffscreenCanvas(frame.displayWidth, frame.displayHeight).getContext("2d")
+                context.drawImage(frame, 0, 0)
+                frame.close()
+                seen.push(window.color([...context.getImageData(160, 90, 1, 1).data]))
+            }
+            frames.close()
+            const times = track.samples.map(sample => sample.time).sort((a, b) => a - b)
+            results[name] = { ...summary(track), codec: track.config.codec, seen, first: times[0], last: times.at(-1) }
+        }
+        return results
+    })
+    expect(result.original).toEqual({ count: 120, keys: 4, codec: expect.stringMatching(/^avc1\./) })
+    for (const name of ["fragmented.mp4", "video.mov", "video.mkv", "live.webm", "recorded.webm"]) {
+        const file = result[name]
+        expect(file.seen, name).toEqual([null, "red", "green", "blue", "white", null])
+        expect(file.first, name).toBeCloseTo(0, 1)
+        // a live recording has as many frames as the page could draw
+        if (name === "recorded.webm") continue
+        expect(file.count, name).toBe(120)
+        expect(file.last, name).toBeCloseTo(119 / 30, 2)
+    }
+    expect(result["live.webm"].codec).toBe("vp8")
+    expect(result["recorded.webm"].codec).toMatch(/^vp09\./)
+})
+
 test("remembers the viewer's replay override for replays opened later", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {

@@ -40,10 +40,19 @@ export interface TextureLayer {
     dispose(): void
 }
 
+/** A picture that changes every frame, such as a music video's. */
+export type BackdropImage = HTMLVideoElement | ImageBitmap | VideoFrame
+
+export interface BackdropLayer {
+    draw(image: BackdropImage, width: number, height: number, vertices: VertexArray, viewport: Viewport): void
+    dispose(): void
+}
+
 export interface Surface {
     readonly maxSize: number
     begin(width: number, height: number, viewport: Viewport): void
     texture(image: TextureImage, smooth?: boolean): TextureLayer
+    backdrop(): BackdropLayer
     overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region): void
     finish?(): void
     dispose?(): void
@@ -69,7 +78,7 @@ interface Point {
 }
 
 interface ImageTile {
-    image: AnyCanvas
+    image: CanvasImageSource
     left: number
     top: number
 }
@@ -99,7 +108,7 @@ function vertexAt(quad: Vertex[], u: number, v: number): Vertex {
     return { x: at("x"), y: at("y"), w: at("w"), u: at("u"), v: at("v") }
 }
 
-function drawPolygon(ctx: CanvasRenderingContext2D, image: AnyCanvas, polygon: Point[]) {
+function drawPolygon(ctx: CanvasRenderingContext2D, image: CanvasImageSource, polygon: Point[]) {
     const [a, b, c] = polygon
     const u1 = b.u - a.u, v1 = b.v - a.v, u2 = c.u - a.u, v2 = c.v - a.v
     const determinant = u1 * v2 - u2 * v1
@@ -193,6 +202,22 @@ export class CanvasSurface implements Surface {
         ctx.globalCompositeOperation = additive ? "lighter" : "source-over"
         ctx.drawImage(image, viewport.left + region.left, viewport.top + region.top)
         ctx.restore()
+    }
+
+    backdrop(): BackdropLayer {
+        const ctx = this.ctx
+        return {
+            draw(image, width, height, vertices, viewport) {
+                const quad = Array.from({ length: QUAD_VERTICES }, (_, corner) => {
+                    const i = corner * VERTEX_COMPONENTS
+                    return { x: vertices[i], y: vertices[i + 1], w: vertices[i + 3], u: vertices[i + 4], v: vertices[i + 5] }
+                })
+                ctx.imageSmoothingEnabled = true
+                ctx.globalAlpha = 1
+                paintQuad(ctx, { image, left: 0, top: 0 }, quad, viewport, width, height, false)
+            },
+            dispose() {},
+        }
     }
 
     texture(image: TextureImage, smooth = false): TextureLayer {

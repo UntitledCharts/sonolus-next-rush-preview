@@ -40,6 +40,10 @@ export interface View {
     height: number
     aspect: number
     indicators: TapIndicators
+    /** Whether a music video takes the background's place. */
+    mv: boolean
+    /** The music video's new picture, null for black, or left out to keep the last one. */
+    backdrop?: ImageBitmap | null
 }
 
 /** What a worker needs to draw on a canvas the page handed it. */
@@ -113,6 +117,8 @@ function atlas<T extends AtlasData>(bridge: Bridge, bytes: Uint8Array | null, ke
     }
     return data
 }
+
+const backdrop = (view: View): Transferable[] => view.backdrop ? [view.backdrop] : []
 
 // Instances kept after a player is disposed. The runtime inside keeps the last engine it read,
 // so the next chart with the same engine skips reading and compiling it.
@@ -336,13 +342,13 @@ export function workerEngine(worker: Worker, keep = false): Engine {
             return call<number>({ type: "attach", scene }, [scene.canvas, ...images])
         },
         render(time, seek, view) {
-            return call<Uint8Array<ArrayBuffer>>({ type: "render", time, seek, view }).then(FrameData.from)
+            return call<Uint8Array<ArrayBuffer>>({ type: "render", time, seek, view }, backdrop(view)).then(FrameData.from)
         },
         redraw(view, touches) {
-            return call<void>({ type: "redraw", view, touches })
+            return call<void>({ type: "redraw", view, touches }, backdrop(view))
         },
         exportFrame(time, first, view) {
-            return call<ExportedFrame>({ type: "exportFrame", time, first, view })
+            return call<ExportedFrame>({ type: "exportFrame", time, first, view }, backdrop(view))
         },
         dispose() {
             disposed = true

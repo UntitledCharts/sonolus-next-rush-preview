@@ -20,6 +20,8 @@ let bridgeModule = -1
 let surface: OffscreenCanvas | null = null
 let graphics: Graphics | null = null
 let shown: FrameData | null = null
+// the music video's picture last drawn, kept for redraws
+let backdrop: ImageBitmap | null = null
 
 function transferables(value: unknown): Transferable[] {
     if (value instanceof Uint8Array && value.buffer instanceof ArrayBuffer) return [value.buffer]
@@ -67,6 +69,8 @@ function detach() {
     graphics = null
     surface = null
     shown = null
+    backdrop?.close()
+    backdrop = null
 }
 
 function attach(scene: Scene) {
@@ -83,7 +87,11 @@ function paint(frame: FrameData, view: View) {
         surface.width = view.width
         surface.height = view.height
     }
-    graphics.frame(frame, view.width, view.height, view.aspect, view.indicators)
+    if (view.backdrop !== undefined || !view.mv) {
+        if (backdrop !== view.backdrop) backdrop?.close()
+        backdrop = view.backdrop ?? null
+    }
+    graphics.frame(frame, view.width, view.height, view.aspect, view.indicators, view.mv ? backdrop : undefined)
 }
 
 scope.addEventListener("message", event => {

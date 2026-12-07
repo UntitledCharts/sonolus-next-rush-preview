@@ -41,6 +41,15 @@ export async function read(source?: ResourceSource, ownBuffer = false): Promise<
     return new Uint8Array(await response.arrayBuffer())
 }
 
+/** Reads a resource as a Blob, which a browser can keep out of memory, for large files such as videos. */
+export async function readBlob(source: ResourceSource): Promise<Blob> {
+    const resource = await resolveSource(source)
+    if (resource instanceof Blob) return resource
+    if (resource instanceof Uint8Array || resource instanceof ArrayBuffer) return new Blob([resource as BlobPart])
+    if (resource == null) throw new Error("The resource is empty")
+    return (await fetchResource(resource)).blob()
+}
+
 export function compile(source: ResourceSource) {
     if (typeof source !== "string" && !(source instanceof URL)) {
         return read(source).then(WebAssembly.compile)

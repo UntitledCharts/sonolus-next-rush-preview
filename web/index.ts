@@ -10,13 +10,14 @@ import { encodeVideo, exportHeights, exportSize, exportSupported } from "./expor
 import type { FrameSource } from "./export.js"
 import type { ExportedVideo, ExportVideoOptions } from "./export.js"
 import type { FrameData } from "./frame.js"
+import { Mv, MvFrames } from "./mv.js"
 import { getFpsCounterPreference, getReplayOverridePreference, setFpsCounterPreference, setReplayOverridePreference } from "./preferences.js"
 import { createSettings } from "./settings.js"
 import type { FpsCounterToggle } from "./settings.js"
 import { defaultTapIndicators, resolveTapIndicators } from "./touches.js"
-import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TextureImage } from "./types.js"
+import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, MvSource, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TextureImage } from "./types.js"
 
-export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
+export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, MvSource, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
 export type { ExportedVideo, ExportVideoOptions } from "./export.js"
 export type { FfmpegSource } from "./ffmpeg.js"
 export { exportHeights, exportSize, exportSupported } from "./export.js"
@@ -107,6 +108,7 @@ export class WatchPreview extends EventTarget {
         player.modes = { ...defaultOptionModes, ...optionModes }
         const background = backgroundResources(source.background)
         const images = [image(source.skin?.texture), image(source.particle?.texture), image(background?.image)] as const
+        const mvLoad = source.mv ? Mv.load(source.mv) : null
         let loading = true
         try {
             player.measure()
@@ -133,11 +135,13 @@ export class WatchPreview extends EventTarget {
                     aspect: player.aspect,
                 }, value => { if (loading) onProgress?.(Math.min(0.99, value)) })
             })
-            const [loaded, [skin, particle, backgroundImage], music] = await Promise.all([
+            const [loaded, [skin, particle, backgroundImage], music, mv] = await Promise.all([
                 engineReady,
                 Promise.all(images),
                 source.bgm ? read(source.bgm).then(decodeAudio) : null,
+                mvLoad,
             ])
+            player.attachMv(mv)
             player.audio = await loadAudio(music, loaded.clips)
             player.bgmVolume = bgmGain
             player.sfxVolume = sfxGain
@@ -184,6 +188,7 @@ export class WatchPreview extends EventTarget {
             return player
         } catch (error) {
             player.dispose()
+            void mvLoad?.then(mv => mv.dispose(), () => undefined)
             throw error
         } finally {
             loading = false
@@ -242,6 +247,12 @@ export class WatchPreview extends EventTarget {
     private indicators: TapIndicators = { ...defaultTapIndicators }
     private touchesRecorded = false
     private replayed = false
+    private mv: Mv | null = null
+    // the music video's picture last drawn, null where it has none
+    private mvShown: HTMLVideoElement | null = null
+    private mvLoads = 0
+    // the picture changed while a frame was being drawn
+    private mvStale = false
     // when each frame of the last second of playback was drawn
     private drawTimes: number[] = []
     private playedSince = 0
@@ -372,7 +383,7 @@ export class WatchPreview extends EventTarget {
         this.lastFrame = this.lastFrame.withTouches(touches)
         try {
             if (this.remote) await this.engine.redraw!(this.view(), touches)
-            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, next)
+            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, next, this.backdrop)
         } catch (error) {
             reportError(this, error)
         }
@@ -480,7 +491,72 @@ export class WatchPreview extends EventTarget {
         return this.graphics?.maxSize ?? (this.remote ? this.remoteMaxSize : 4096)
     }
     private view(width = this.pixelWidth, height = this.pixelHeight, aspect = this.aspect): View {
-        return { width, height, aspect, indicators: this.indicators }
+        return { width, height, aspect, indicators: this.indicators, mv: this.mv !== null }
+    }
+    // the music video's picture for drawing on the page: undefined without one, so the background shows
+    private get backdrop() {
+        return this.mv ? this.mvShown : undefined
+    }
+    /** Whether a music video takes the background's place. */
+    get hasMv() {
+        return this.mv !== null
+    }
+    /**
+     * Shows a music video in place of the background, or the background again with null. The video follows the
+     * music from `offset` seconds into it, at the level speed, and the picture is black wherever it has none. Its
+     * sound is never played.
+     */
+    async setMv(source: MvSource | null): Promise<void> {
+        if (this.disposed) throw new Error("The preview was disposed")
+        if (this.exporting) throw new Error("A video is being exported")
+        const load = ++this.mvLoads
+        const next = source ? await Mv.load(source) : null
+        if (this.disposed || this.exporting || load !== this.mvLoads) {
+            next?.dispose()
+            if (this.exporting) throw new Error("A video is being exported")
+            return
+        }
+        this.attachMv(next)
+        await this.repaintMv()
+    }
+    private attachMv(next: Mv | null) {
+        this.mv?.video.removeEventListener("seeked", this.mvSeeked)
+        this.mv?.dispose()
+        this.mv = next
+        this.mvShown = null
+        next?.video.addEventListener("seeked", this.mvSeeked)
+    }
+    // the music video's time at a level time: it follows the music
+    private mvTime(time: number) {
+        return time * this.levelSpeed + this.bgmOffset - (this.mv?.offset ?? 0)
+    }
+    private syncMv() {
+        if (!this.mv) return undefined
+        this.mvShown = this.mv.sync(this.mvTime(this.position), this.playing, this.levelSpeed)
+        return this.mvShown
+    }
+    // a worker gets its own copy of the picture
+    private async workerBackdrop(picture: HTMLVideoElement | null | undefined) {
+        if (!picture) return picture
+        return createImageBitmap(picture).catch(() => null)
+    }
+    private mvSeeked = () => {
+        void this.repaintMv()
+    }
+    // while paused, the picture changes once the video has seeked
+    private async repaintMv() {
+        if (this.drawing) {
+            this.mvStale = true
+            return
+        }
+        if (this.playing || this.exporting || !this.lastFrame || !this.drawable) return
+        const picture = this.syncMv()
+        try {
+            if (this.remote) await this.engine?.redraw!({ ...this.view(), backdrop: await this.workerBackdrop(picture) ?? null })
+            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, picture)
+        } catch (error) {
+            reportError(this, error)
+        }
     }
     private resize() {
         if (this.exporting || !this.measure() || !this.drawable || !this.lastFrame) return
@@ -489,7 +565,7 @@ export class WatchPreview extends EventTarget {
             return
         }
         try {
-            this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators)
+            this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, this.backdrop)
         } catch (error) {
             reportError(this, error)
         }
@@ -511,10 +587,11 @@ export class WatchPreview extends EventTarget {
                 this.wanted = false
                 this.wantedSeek = false
                 try {
-                    const frame = await this.nextFrame(seeking)
+                    const picture = this.syncMv()
+                    const frame = await this.nextFrame(seeking, picture)
                     if (this.disposed || !this.drawable) return
                     this.lastFrame = frame
-                    this.graphics?.frame(frame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators)
+                    this.graphics?.frame(frame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, picture)
                     if (this.playing) this.drawTimes.push(performance.now())
                     this.audio?.update(frame.audio)
                     // the frame reads its fields from the runtime's output only when a listener asks for them
@@ -526,14 +603,21 @@ export class WatchPreview extends EventTarget {
             }
         } finally {
             this.drawing = false
+            if (this.mvStale) {
+                this.mvStale = false
+                void this.repaintMv()
+            }
         }
     }
     // Asks the engine for the frame at the playback position. While playing in a worker, the next
     // frame is asked for at once, so the worker works it out while this one is drawn.
-    private async nextFrame(seeking: boolean): Promise<FrameData> {
+    private async nextFrame(seeking: boolean, picture: HTMLVideoElement | null | undefined): Promise<FrameData> {
         const engine = this.engine!
         // a worker that draws shows each frame as soon as it is worked out, so it is not asked ahead
-        if (this.remote) return engine.render!(this.position, seeking, this.view())
+        if (this.remote) {
+            const backdrop = await this.workerBackdrop(picture)
+            return engine.render!(this.position, seeking, backdrop === undefined ? this.view() : { ...this.view(), backdrop })
+        }
         const prefetched = this.prefetch
         this.prefetch = null
         let time = this.position
@@ -658,6 +742,7 @@ export class WatchPreview extends EventTarget {
         if (!this.playing) return
         this.playing = false
         this.drawTimes = []
+        this.mv?.pause()
         cancelAnimationFrame(this.request)
         document.removeEventListener("visibilitychange", this.holdScreen)
         this.releaseScreen()
@@ -711,7 +796,12 @@ export class WatchPreview extends EventTarget {
         const aspect = width / height
         const layout = Math.abs(aspect - this.aspect) > 1e-6
         const events: AudioEvent[] = [...this.prepAudio]
+        let frames: MvFrames | null = null
         try {
+            // the music video is decoded frame by frame, as playing it would skip frames
+            if (this.mv) frames = await MvFrames.open(this.mv.file)
+            const mv = frames
+            const picture = (time: number) => mv ? mv.at(this.mvTime(time)) : Promise.resolve(undefined)
             if (layout) this.configure(await engine.setAspect(aspect))
             const view = this.view(width, height, aspect)
             if (!remote) {
@@ -719,10 +809,20 @@ export class WatchPreview extends EventTarget {
                 this.canvas.height = height
             }
             // in a worker, each frame is drawn there and comes back as a picture
-            const source: FrameSource<FrameData | ExportedFrame> = remote ? {
+            const source: FrameSource<PageFrame | ExportedFrame> = remote ? {
                 start: startTime,
                 end: this.duration,
-                prepare: (time, first) => engine.exportFrame!(time, first, view),
+                prepare: async (time, first) => {
+                    const frame = await picture(time)
+                    if (frame === undefined) return engine.exportFrame!(time, first, view)
+                    let backdrop: ImageBitmap | null = null
+                    try {
+                        backdrop = frame && await createImageBitmap(frame)
+                    } finally {
+                        frame?.close()
+                    }
+                    return engine.exportFrame!(time, first, { ...view, backdrop })
+                },
                 capture: (prepared, stamp) => {
                     const { bitmap, audio } = prepared as ExportedFrame
                     events.push(...audio)
@@ -735,14 +835,21 @@ export class WatchPreview extends EventTarget {
             } : {
                 start: startTime,
                 end: this.duration,
-                prepare: (time, first) => engine.frame(time, first),
+                prepare: async (time, first) => {
+                    const [frame, backdrop] = await Promise.all([engine.frame(time, first), picture(time)])
+                    return { frame, backdrop }
+                },
                 capture: (prepared, stamp) => {
-                    const frame = prepared as FrameData
-                    if (this.disposed) throw new Error("The preview was disposed")
-                    graphics!.frame(frame, width, height, aspect, this.indicators)
-                    for (const event of frame.audio) if (event.op !== "play") events.push(event)
-                    // read in the same task as the draw, before the browser can clear the canvas
-                    return stamp(this.canvas)
+                    const { frame, backdrop } = prepared as PageFrame
+                    try {
+                        if (this.disposed) throw new Error("The preview was disposed")
+                        graphics!.frame(frame, width, height, aspect, this.indicators, backdrop)
+                        for (const event of frame.audio) if (event.op !== "play") events.push(event)
+                        // read in the same task as the draw, before the browser can clear the canvas
+                        return stamp(this.canvas)
+                    } finally {
+                        backdrop?.close()
+                    }
                 },
             }
             return await encodeVideo(source, this.audio && options.audio !== false ? () => ({
@@ -755,6 +862,7 @@ export class WatchPreview extends EventTarget {
                 sfxVolume: this.sfxLevel,
             }) : null, { ...options, width, height, fps, signal })
         } finally {
+            frames?.close()
             outer?.removeEventListener("abort", stop)
             this.exporting = null
             if (!this.disposed) {
@@ -779,6 +887,8 @@ export class WatchPreview extends EventTarget {
         this.cancelExport()
         this.pause()
         this.disposed = true
+        this.mvLoads++
+        this.attachMv(null)
         this.observer?.disconnect()
         this.audio?.dispose()
         this.graphics?.dispose()
@@ -788,6 +898,12 @@ export class WatchPreview extends EventTarget {
         for (const resolve of this.seekWaiters.splice(0)) resolve()
         this.dispatchEvent(new Event("dispose"))
     }
+}
+
+// a frame worked out for an export on the page, with the music video's picture behind it
+interface PageFrame {
+    frame: FrameData
+    backdrop: VideoFrame | null | undefined
 }
 
 function reportError(player: WatchPreview, error: unknown) {

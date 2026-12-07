@@ -1,7 +1,7 @@
 import { composeBackground } from "./background.js"
 import type { BackgroundTexture } from "./background.js"
 import { CanvasSurface, QUAD_VERTICES, VERTEX_COMPONENTS, context2d } from "./canvas.js"
-import type { AnyCanvas, BatchKind, Region, Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
+import type { AnyCanvas, BackdropImage, BackdropLayer, BatchKind, Region, Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
 import { TouchLayer } from "./touches.js"
 import { DRAW_STRIDE, FrameData, PARTICLE_DRAW_STRIDE } from "./frame.js"
 import type { Atlas, AtlasData, TapIndicators, TextureImage, WatchFrame } from "./types.js"
@@ -356,6 +356,12 @@ function cover(quad: ArrayLike<number>, image: number): TextureRegion {
     const u = image > target ? (1 - target / image) / 2 : 0
     const v = image < target ? (1 - image / target) / 2 : 0
     return [u, 1 - v, 1 - u, v]
+}
+
+function backdropSize(image: BackdropImage): [number, number] {
+    if ("videoWidth" in image) return [image.videoWidth, image.videoHeight]
+    if ("displayWidth" in image) return [image.displayWidth, image.displayHeight]
+    return [image.width, image.height]
 }
 
 function transformQuad(quad: Float64Array, m: Affine, out: Float64Array) {
@@ -730,6 +736,27 @@ class WebGLSurface implements Surface {
         }
     }
 
+    backdrop(): BackdropLayer {
+        const gl = this.gl
+        const texture = gl.createTexture()
+        if (!texture) throw new Error("Could not create WebGL texture")
+        gl.bindTexture(gl.TEXTURE_2D, texture)
+        for (const direction of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, direction, gl.CLAMP_TO_EDGE)
+        for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, filter, gl.LINEAR)
+        let size = ""
+        return {
+            draw: (image, width, height, vertices) => {
+                gl.bindTexture(gl.TEXTURE_2D, texture)
+                const next = `${width}x${height}`
+                if (next === size) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image)
+                else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
+                size = next
+                this.draw(texture, vertices, "projective")
+            },
+            dispose: () => gl.deleteTexture(texture),
+        }
+    }
+
     // the layer comes premultiplied from Canvas 2D and sits on the viewport's pixels at `region`
     overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region) {
         const gl = this.gl
@@ -795,6 +822,7 @@ export class Graphics {
     private readonly backgroundAspect: number
     private readonly composedBackground: boolean
     private touchLayer: TouchLayer | null = null
+    private backdropLayer: BackdropLayer | null = null
 
     constructor(context: GraphicsContext, skin: Atlas | null, particle: Atlas | null, background: BackgroundTexture | null) {
         if ("gl" in context) {
@@ -821,23 +849,38 @@ export class Graphics {
         return this.surface.maxSize
     }
 
-    frame(source: FrameData | Partial<WatchFrame>, width: number, height: number, aspect: number, indicators?: TapIndicators) {
+    /**
+     * Draws a frame. With `backdrop` set, a music video's picture takes the background's place, and null leaves
+     * it black.
+     */
+    frame(source: FrameData | Partial<WatchFrame>, width: number, height: number, aspect: number, indicators?: TapIndicators,
+        backdrop?: BackdropImage | null) {
         const frame = source instanceof FrameData ? source : FrameData.encode(source)
         const fit = Math.min(width, height * aspect)
         const w = Math.max(1, Math.round(fit)), h = Math.max(1, Math.round(fit / aspect))
         const viewport = { left: Math.floor((width - w) / 2), top: Math.ceil((height - h) / 2), width: w, height: h }
         this.surface.begin(width, height, viewport)
         try {
-            this.paint(frame, viewport, aspect, indicators)
+            this.paint(frame, viewport, aspect, indicators, backdrop)
         } finally {
             this.surface.finish?.()
         }
     }
 
-    private paint(frame: FrameData, viewport: Viewport, aspect: number, indicators?: TapIndicators) {
+    private paint(frame: FrameData, viewport: Viewport, aspect: number, indicators?: TapIndicators, backdrop?: BackdropImage | null) {
         const vertices = this.batch
         const data = frame.data
-        if (this.background) {
+        if (backdrop !== undefined) {
+            const [width, height] = backdrop ? backdropSize(backdrop) : [0, 0]
+            if (width > 0 && height > 0) {
+                vertices.reset()
+                const quad = data.subarray(frame.backgroundAt, frame.backgroundAt + 8)
+                const [left, bottom, right, top] = cover(quad, width / height)
+                quadVertices(vertices, quad, left, bottom, right, top, 1, 1, 1, 1, aspect, "projective")
+                this.backdropLayer ??= this.surface.backdrop()
+                this.backdropLayer.draw(backdrop!, width, height, vertices.vertices(), viewport)
+            }
+        } else if (this.background) {
             vertices.reset()
             const quad = data.subarray(frame.backgroundAt, frame.backgroundAt + 8)
             const [left, bottom, right, top] = this.composedBackground ? backgroundUv : cover(quad, this.backgroundAspect)
@@ -873,7 +916,7 @@ export class Graphics {
         }
     }
     dispose() {
-        for (const texture of [this.skin?.texture, this.particle?.texture, this.background]) texture?.dispose()
+        for (const texture of [this.skin?.texture, this.particle?.texture, this.background, this.backdropLayer]) texture?.dispose()
         this.touchLayer?.dispose()
         this.surface.dispose?.()
     }
