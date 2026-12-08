@@ -3,7 +3,10 @@ use crate::{
     math::{Ease, clamp, lerp},
     runtime::{OPTION_BLOCK, State, TEMPORARY_BLOCK},
 };
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
+
+mod jit;
+pub(crate) use jit::Layout as JitLayout;
 
 const MAX_DEPTH: usize = 256;
 pub(crate) const PROGRESS_STEP: usize = 1 << 22;
@@ -143,6 +146,7 @@ impl ShiftedMemory {
 
 // values a compiled subtree may hold at once; deeper ones run recursively
 const STACK: usize = 64;
+const SMALL_STACK: usize = 16;
 
 fn stack_depth(shifted_memory: &[ShiftedMemory], code: &[Ins]) -> usize {
     let mut depth = 0usize;
@@ -200,10 +204,25 @@ pub struct Program {
     shifted_memory: Vec<ShiftedMemory>,
     code: Vec<Ins>,
     // where each compiled straight subtree starts in `code` and how many steps it has, or u32::MAX
-    entries: Vec<(u32, u32)>,
+    // and whether it fits the small stack
+    entries: Vec<(u32, u32, bool)>,
     // For a subtree without branches, loops or faults: its step count in the low 32 bits and its
     // height above them, so `eval` can charge it once and run it without per-node checks. 0 otherwise.
     straight: Vec<u64>,
+    jit: RefCell<JitState>,
+}
+
+/// What compiled code needs from the program and what the runtime knows about it.
+#[derive(Default)]
+struct JitState {
+    // operations compiled code hands back to the runtime, by index
+    ops: Vec<Op>,
+    // the callbacks of the module made last, in its order, waiting to be attached
+    pending: Vec<(usize, Option<u64>)>,
+    // per node: the function table index of its compiled callback and the most steps it can take
+    compiled: HashMap<usize, (u32, Option<u64>)>,
+    // whether a module was made, so it is not made again
+    built: bool,
 }
 
 // a subtree is only run straight when it cannot come near the call depth limit
@@ -455,6 +474,7 @@ impl Program {
             code: Vec::new(),
             entries: Vec::new(),
             straight: Vec::new(),
+            jit: RefCell::default(),
         };
         program.straight = program.straight_costs();
         program.compile_straight();
@@ -509,22 +529,24 @@ impl Program {
             self.children(node, |child| used[child] = true);
         }
         let mut code = Vec::new();
-        let mut entries = vec![(u32::MAX, 0); count];
+        let mut entries = vec![(u32::MAX, 0, false); count];
         for node in 0..count {
             if self.straight[node] == 0 || !(entered[node] || !used[node]) {
                 continue;
             }
             let start = code.len();
             self.emit(node, &mut code);
-            if code.len() - start < 2
-                || code.len() > u32::MAX as usize / 2
-                || stack_depth(&self.shifted_memory, &code[start..]) > STACK
-            {
+            let depth = stack_depth(&self.shifted_memory, &code[start..]);
+            if code.len() - start < 2 || code.len() > u32::MAX as usize / 2 || depth > STACK {
                 // a single step gains nothing over the recursive path
                 code.truncate(start);
                 continue;
             }
-            entries[node] = (start as u32, (code.len() - start) as u32);
+            entries[node] = (
+                start as u32,
+                (code.len() - start) as u32,
+                depth <= SMALL_STACK,
+            );
         }
         self.code = code;
         self.entries = entries;
@@ -651,8 +673,9 @@ impl Program {
     }
 
     // Runs a compiled straight subtree, the same way `straight` would.
-    fn run_code(&self, start: usize, len: usize, state: &mut State) -> f32 {
-        let mut stack = [0.0f32; STACK];
+    // N is the stack's size: most code needs few values, and a small stack costs less to set up
+    fn run_code<const N: usize>(&self, start: usize, len: usize, state: &mut State) -> f32 {
+        let mut stack = [0.0f32; N];
         let mut top = 0usize;
         macro_rules! pop {
             () => {{
@@ -1015,11 +1038,13 @@ impl Program {
         } else {
             state.instructions_remaining = state.instructions_remaining.checked_sub(steps)?;
         }
-        let (start, len) = self.entries[node];
+        let (start, len, small) = self.entries[node];
         Some(if start == u32::MAX {
             self.straight(node, state)
+        } else if small {
+            self.run_code::<SMALL_STACK>(start as usize, len as usize, state)
         } else {
-            self.run_code(start as usize, len as usize, state)
+            self.run_code::<STACK>(start as usize, len as usize, state)
         })
     }
 
@@ -1089,6 +1114,17 @@ impl Program {
     }
 
     pub fn run(&self, index: usize, state: &mut State) -> Result<f32> {
+        // compiled code runs callbacks outside loading, which reports its progress as it goes
+        #[cfg(target_arch = "wasm32")]
+        if state.load_estimate == 0 {
+            let compiled = self.jit.borrow().compiled.get(&index).copied();
+            // a callback without loops only runs compiled where its steps cannot run out
+            if let Some((function, bound)) = compiled
+                && bound.is_none_or(|bound| bound <= state.instruction_limit as u64)
+            {
+                return self.run_compiled(function, state);
+            }
+        }
         let result = if state.load_estimate > 0 {
             self.eval::<true>(index, state, 0)
         } else {
@@ -1103,6 +1139,72 @@ impl Program {
                 .expect("Watch fault has an error")),
             _ => Err("Break escaped the Watch callback".into()),
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn run_compiled(&self, function: u32, state: &mut State) -> Result<f32> {
+        type Callback = unsafe extern "C" fn(*mut State, *const Program, i32) -> f32;
+        let limit = state.instruction_limit;
+        state.jit_status = 0;
+        state.jit_steps = 0;
+        // SAFETY: the page put the compiled callback at this index of the function table, with this signature
+        let callback = unsafe { std::mem::transmute::<usize, Callback>(function as usize) };
+        let value = unsafe { callback(state, self, limit.min(i32::MAX as usize) as i32) };
+        let steps = usize::try_from(state.jit_steps).unwrap_or(usize::MAX);
+        if state.jit_status == jit::STATUS_FAULT {
+            return Err(state
+                .execution_error
+                .take()
+                .unwrap_or_else(|| "Watch fault".into()));
+        }
+        if state.jit_status == jit::STATUS_LIMIT || steps > limit {
+            return Err("Watch execution limit exceeded".into());
+        }
+        state.instructions_remaining = limit - steps;
+        Ok(value)
+    }
+
+    /// Compiles `roots`, the callbacks the runtime calls outside loading, into a WebAssembly module, once
+    /// per program. Empty where it was made already or nothing compiles.
+    pub fn jit_module(&self, roots: &[usize], layout: JitLayout) -> Vec<u8> {
+        if self.jit.borrow().built {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let roots: Vec<usize> = roots
+            .iter()
+            .copied()
+            .filter(|&root| seen.insert(root))
+            .collect();
+        let (module, compiled) = self.compile_module(&roots, layout);
+        let mut jit = self.jit.borrow_mut();
+        jit.built = true;
+        jit.pending = compiled
+            .iter()
+            .map(|function| (function.root, function.bound))
+            .collect();
+        module
+    }
+
+    /// Runs the callbacks of the last module from the function table, from `base` on in its order.
+    pub fn jit_attach(&self, base: u32) {
+        let mut jit = self.jit.borrow_mut();
+        let pending = std::mem::take(&mut jit.pending);
+        for (i, (root, bound)) in pending.into_iter().enumerate() {
+            jit.compiled.insert(root, (base + i as u32, bound));
+        }
+    }
+
+    /// Whether any callback runs compiled.
+    pub fn jit_active(&self) -> bool {
+        !self.jit.borrow().compiled.is_empty()
+    }
+
+    // an operation's index in the table compiled code hands back to the runtime
+    fn jit_op(&self, op: Op) -> i32 {
+        let mut jit = self.jit.borrow_mut();
+        jit.ops.push(op);
+        (jit.ops.len() - 1) as i32
     }
 
     #[inline]

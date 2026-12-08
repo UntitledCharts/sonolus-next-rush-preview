@@ -10,6 +10,7 @@ import { encodeVideo, exportHeights, exportSize, exportSupported } from "./expor
 import type { FrameSource } from "./export.js"
 import type { ExportedVideo, ExportVideoOptions } from "./export.js"
 import type { FrameData } from "./frame.js"
+import type { BackdropImage } from "./canvas.js"
 import { Mv, MvFrames } from "./mv.js"
 import { getFpsCounterPreference, getReplayOverridePreference, setFpsCounterPreference, setReplayOverridePreference } from "./preferences.js"
 import { createSettings } from "./settings.js"
@@ -248,6 +249,10 @@ export class WatchPreview extends EventTarget {
     private touchesRecorded = false
     private replayed = false
     private mv: Mv | null = null
+    // which picture of the music video was last uploaded or sent to the worker
+    private mvSent = ""
+    // a copy of the music video's picture at the canvas's size, drawn on the page in its place
+    private mvCopy: ImageBitmap | null = null
     // the music video's picture last drawn, null where it has none
     private mvShown: HTMLVideoElement | null = null
     private mvLoads = 0
@@ -383,7 +388,7 @@ export class WatchPreview extends EventTarget {
         this.lastFrame = this.lastFrame.withTouches(touches)
         try {
             if (this.remote) await this.engine.redraw!(this.view(), touches)
-            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, next, this.backdrop)
+            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, next, this.shownBackdrop, false)
         } catch (error) {
             reportError(this, error)
         }
@@ -524,6 +529,8 @@ export class WatchPreview extends EventTarget {
         this.mv?.dispose()
         this.mv = next
         this.mvShown = null
+        this.mvSent = ""
+        this.keepMvCopy(null)
         next?.video.addEventListener("seeked", this.mvSeeked)
     }
     // the music video's time at a level time: it follows the music
@@ -535,10 +542,73 @@ export class WatchPreview extends EventTarget {
         this.mvShown = this.mv.sync(this.mvTime(this.position), this.playing, this.levelSpeed)
         return this.mvShown
     }
-    // a worker gets its own copy of the picture
+    // Whether the music video's picture differs from the one last uploaded or sent, at `size`. Drawing a 30 fps
+    // video at 60 fps, or a paused one, then uploads each picture once instead of every frame.
+    private mvFresh(picture: HTMLVideoElement | null | undefined, size = "") {
+        if (!picture || !this.mv) {
+            this.mvSent = ""
+            return true
+        }
+        const key = `${this.mv.picture}:${size}`
+        const fresh = key !== this.mvSent || Number.isNaN(this.mv.picture)
+        this.mvSent = key
+        return fresh
+    }
+    // the size to copy a video picture at, where it is clearly larger than the canvas needs
+    private mvResize(picture: HTMLVideoElement, below: number): ImageBitmapOptions | undefined {
+        const { videoWidth: width, videoHeight: height } = picture
+        const scale = Math.min(1, Math.max(this.pixelWidth / width, this.pixelHeight / height))
+        return scale < below
+            ? { resizeWidth: Math.max(1, Math.round(width * scale)), resizeHeight: Math.max(1, Math.round(height * scale)), resizeQuality: "medium" }
+            : undefined
+    }
+    // The picture to draw on the page, and whether it is new. A video far larger than the canvas is copied at the
+    // canvas's size, as uploading a copy that small costs a phone less than the full picture; the copy is kept for
+    // redraws until the video shows another picture.
+    private async pageBackdrop(picture: HTMLVideoElement | null | undefined): Promise<[BackdropImage | null | undefined, boolean]> {
+        if (!picture) {
+            this.keepMvCopy(null)
+            return [picture, this.mvFresh(picture)]
+        }
+        const resize = this.mvResize(picture, 0.75)
+        const fresh = this.mvFresh(picture, resize ? `${resize.resizeWidth}x${resize.resizeHeight}` : "")
+        if (!resize) {
+            this.keepMvCopy(null)
+            return [picture, fresh]
+        }
+        if (!fresh && this.mvCopy) return [this.mvCopy, false]
+        try {
+            this.keepMvCopy(await createImageBitmap(picture, resize))
+            return [this.mvCopy, true]
+        } catch {
+            // older browsers may refuse the resize options; the full picture still draws
+            this.keepMvCopy(null)
+            return [picture, true]
+        }
+    }
+    private keepMvCopy(copy: ImageBitmap | null) {
+        if (this.mvCopy !== copy) this.mvCopy?.close()
+        this.mvCopy = copy
+    }
+    // what a redraw at the same moment shows: the kept copy, or the video itself
+    private get shownBackdrop() {
+        return this.mv && this.mvShown ? this.mvCopy ?? this.mvShown : this.backdrop
+    }
+    // A worker gets its own copy of a new picture, no larger than the canvas needs, or undefined to keep the last.
     private async workerBackdrop(picture: HTMLVideoElement | null | undefined) {
-        if (!picture) return picture
-        return createImageBitmap(picture).catch(() => null)
+        if (!picture) {
+            this.mvFresh(picture)
+            return picture
+        }
+        const resize = this.mvResize(picture, 0.9)
+        if (!this.mvFresh(picture, resize ? `${resize.resizeWidth}x${resize.resizeHeight}` : "")) return undefined
+        try {
+            return await createImageBitmap(picture, resize)
+        } catch {
+            // older browsers may refuse the resize options, or the picture
+            this.mvSent = ""
+            return resize ? createImageBitmap(picture).catch(() => null) : null
+        }
     }
     private mvSeeked = () => {
         void this.repaintMv()
@@ -552,8 +622,14 @@ export class WatchPreview extends EventTarget {
         if (this.playing || this.exporting || !this.lastFrame || !this.drawable) return
         const picture = this.syncMv()
         try {
-            if (this.remote) await this.engine?.redraw!({ ...this.view(), backdrop: await this.workerBackdrop(picture) ?? null })
-            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, picture)
+            if (this.remote) {
+                const backdrop = await this.workerBackdrop(picture)
+                await this.engine?.redraw!(backdrop === undefined ? this.view() : { ...this.view(), backdrop })
+            } else {
+                const [backdrop, fresh] = await this.pageBackdrop(picture)
+                if (!this.lastFrame || !this.graphics) return
+                this.graphics.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, backdrop, fresh)
+            }
         } catch (error) {
             reportError(this, error)
         }
@@ -565,7 +641,7 @@ export class WatchPreview extends EventTarget {
             return
         }
         try {
-            this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, this.backdrop)
+            this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, this.shownBackdrop, false)
         } catch (error) {
             reportError(this, error)
         }
@@ -588,10 +664,14 @@ export class WatchPreview extends EventTarget {
                 this.wantedSeek = false
                 try {
                     const picture = this.syncMv()
-                    const frame = await this.nextFrame(seeking, picture)
+                    // a smaller copy of the music video's picture is made while the frame is worked out
+                    const [frame, [backdrop, fresh]] = await Promise.all([
+                        this.nextFrame(seeking, picture),
+                        this.graphics ? this.pageBackdrop(picture) : [undefined, true] as const,
+                    ])
                     if (this.disposed || !this.drawable) return
                     this.lastFrame = frame
-                    this.graphics?.frame(frame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, picture)
+                    this.graphics?.frame(frame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, backdrop, fresh)
                     if (this.playing) this.drawTimes.push(performance.now())
                     this.audio?.update(frame.audio)
                     // the frame reads its fields from the runtime's output only when a listener asks for them
@@ -824,11 +904,12 @@ export class WatchPreview extends EventTarget {
                     }
                     return engine.exportFrame!(time, first, { ...view, backdrop })
                 },
-                capture: (prepared, stamp) => {
+                watermark: stamp => engine.stamp!(stamp),
+                capture: (prepared, init) => {
                     const { bitmap, audio } = prepared as ExportedFrame
                     events.push(...audio)
                     try {
-                        return stamp(bitmap)
+                        return new VideoFrame(bitmap, init)
                     } finally {
                         bitmap.close()
                     }
@@ -840,14 +921,15 @@ export class WatchPreview extends EventTarget {
                     const [frame, backdrop] = await Promise.all([engine.frame(time, first), picture(time)])
                     return { frame, backdrop }
                 },
-                capture: (prepared, stamp) => {
+                watermark: stamp => graphics!.setStamp(stamp),
+                capture: (prepared, init) => {
                     const { frame, backdrop } = prepared as PageFrame
                     try {
                         if (this.disposed) throw new Error("The preview was disposed")
                         graphics!.frame(frame, width, height, aspect, this.indicators, backdrop)
                         for (const event of frame.audio) if (event.op !== "play") events.push(event)
                         // read in the same task as the draw, before the browser can clear the canvas
-                        return stamp(this.canvas)
+                        return new VideoFrame(this.canvas, init)
                     } finally {
                         backdrop?.close()
                     }

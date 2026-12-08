@@ -1,0 +1,4 @@
+# The function table is exported and can grow, so the page can add the engine's callbacks once they are
+# compiled to WebAssembly, and the runtime calls them through it.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--export-table", "-C", "link-arg=--growable-table"]

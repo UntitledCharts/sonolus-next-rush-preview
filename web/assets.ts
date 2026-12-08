@@ -2,6 +2,10 @@ import { FrameData } from "./frame.js"
 import type { EngineMetadata, EngineOptions, ResourceSource, TapIndicators, TextureImage, WatchTouch } from "./types.js"
 
 type Operation = "load" | "load_replay" | "set_options" | "set_aspect" | "set_touches" | "frame_binary" | "decode_json" | "zip_file"
+    | "jit_module" | "jit_attach"
+
+// the runtime's functions compiled callbacks call
+const jitImports = ["jit_read", "jit_write", "jit_access", "jit_memory", "jit_eager", "jit_binary", "jit_spawn"] as const
 
 type WasmExports = WebAssembly.Exports & Record<Operation, (...args: number[]) => number> & {
     memory: WebAssembly.Memory
@@ -112,6 +116,26 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
         module,
         onProgress(next: (value: number) => void) {
             report = next
+        },
+        /**
+         * Compiles the loaded engine's callbacks to WebAssembly and has the runtime call them, which is far
+         * faster than interpreting them. The runtime interprets them until this finishes, and keeps doing so
+         * where the browser or this build cannot. Resolves with whether compiled callbacks are in use.
+         */
+        async compile(): Promise<boolean> {
+            const table = exports.__indirect_function_table
+            if (typeof exports.jit_module !== "function" || !(table instanceof WebAssembly.Table)
+                || jitImports.some(name => typeof exports[name] !== "function")) return false
+            const bytes = call("jit_module", [], [], out => out.slice())
+            if (!bytes.length) return false
+            const compiled = await WebAssembly.instantiate(bytes, {
+                env: { memory: exports.memory, ...Object.fromEntries(jitImports.map(name => [name, exports[name]])) },
+            })
+            const functions = Object.keys(compiled.instance.exports).length
+            const base = table.grow(functions)
+            for (let i = 0; i < functions; i++) table.set(base + i, compiled.instance.exports[`f${i}`] as never)
+            call("jit_attach", [base], [], () => null)
+            return true
         },
     }
 }

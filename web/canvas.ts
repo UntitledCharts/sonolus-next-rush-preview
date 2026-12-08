@@ -44,7 +44,8 @@ export interface TextureLayer {
 export type BackdropImage = HTMLVideoElement | ImageBitmap | VideoFrame
 
 export interface BackdropLayer {
-    draw(image: BackdropImage, width: number, height: number, vertices: VertexArray, viewport: Viewport): void
+    /** Draws the picture; with `fresh` false, a texture already holding it is drawn without uploading it again. */
+    draw(image: BackdropImage, width: number, height: number, vertices: VertexArray, viewport: Viewport, fresh: boolean): void
     dispose(): void
 }
 
@@ -53,7 +54,10 @@ export interface Surface {
     begin(width: number, height: number, viewport: Viewport): void
     texture(image: TextureImage, smooth?: boolean): TextureLayer
     backdrop(): BackdropLayer
-    overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region): void
+    /** Draws a premultiplied layer; a `fixed` one never changes, so it is uploaded once and kept. */
+    overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region, fixed?: boolean): void
+    /** Lets go of what a fixed layer kept. */
+    forget?(image: AnyCanvas): void
     finish?(): void
     dispose?(): void
 }

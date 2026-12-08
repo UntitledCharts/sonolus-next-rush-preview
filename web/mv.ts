@@ -7,13 +7,34 @@ import type { MvSource } from "./types.js"
 export class Mv {
     // where a paused video was last sent, so a seek that lands a little off is not asked for again
     private target = NaN
+    // pictures the video has shown, where the browser says when it shows one
+    private shown = 0
+    private readonly counted: boolean
 
     private constructor(
         readonly file: Blob,
         readonly video: HTMLVideoElement,
         private readonly url: string,
         readonly offset: number,
-    ) {}
+    ) {
+        this.counted = typeof video.requestVideoFrameCallback === "function"
+        if (this.counted) {
+            const count = () => {
+                this.shown++
+                video.requestVideoFrameCallback(count)
+            }
+            video.requestVideoFrameCallback(count)
+        }
+        video.addEventListener("seeked", () => this.shown++)
+    }
+
+    /**
+     * Changes whenever the video's picture may have changed, so a picture already uploaded is not uploaded again.
+     * NaN where the browser cannot say, which never equals itself, so every picture is uploaded.
+     */
+    get picture(): number {
+        return this.counted ? this.shown : NaN
+    }
 
     static async load(source: MvSource): Promise<Mv> {
         const offset = source.offset ?? 0
