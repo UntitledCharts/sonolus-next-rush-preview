@@ -168,6 +168,8 @@ export async function startEngine(files: EngineFiles, progress: (value: number) 
     }
     const metadata = bridge.load(files.watch, files.level, files.configuration, files.rom, options, files.particle ?? undefined, files.replay)
     const configuration = files.configuration.length ? bridge.json<EngineConfiguration>(files.configuration) : {}
+    // the engine's callbacks are compiled while the first frames are interpreted
+    if (files.runtime?.jit !== false) void bridge.compile().catch(() => false)
     const result: EngineLoad = { metadata, configuration, skin, particle, background, clips }
     return { bridge, result }
 }

@@ -1090,6 +1090,172 @@ test("preserves Watch expression evaluation, nested breaks, and callback failure
     expect(result.spawn).toContain("Spawn references unknown archetype 1")
 })
 
+test("compiles Watch callbacks to WebAssembly with the interpreter's results, steps, and failures", async ({ page }) => {
+    await page.goto(base)
+    const results = await page.evaluate(async () => {
+        const { compile, vm } = await import("/assets.js")
+        const module = await compile("/sonolus_next_rush_preview.wasm")
+        // each case builds an update callback, whose value is drawn as the z of a draw
+        const cases = {
+            limit: (v, c) => c("Add", v(1), c("While", v(1), v(0))),
+            fault: (v, c) => c("Add", v(1), c("Spawn", v(7))),
+            // blocks read in place, inside and outside their bounds
+            blocks: (v, c) => c("Execute",
+                c("Set", v(4000), v(0), v(5)),
+                c("Set", v(2000), v(4095), v(3)),
+                c("Add", c("Get", v(4000), v(0)), c("Get", v(2000), v(4095)), c("Get", v(2000), v(4096)),
+                    c("Get", v(2000), v(-1)), c("Get", v(4000), v(100000)), c("Get", v(10000), v(5000)),
+                    c("Multiply", c("Get", v(1001), v(0)), v(100)))),
+            jumpLoop: (v, c) => {
+                // counter in temporary memory 0: count to 5 through a JumpLoop
+                const t = 10000
+                const get = () => c("Get", v(t), v(0))
+                const set = x => c("Set", v(t), v(0), x)
+                return c("JumpLoop",
+                    c("Execute", set(v(0)), v(1)),
+                    c("Execute", set(c("Add", get(), v(1))), c("If", c("Less", get(), v(5)), v(1), v(2))),
+                    c("Multiply", get(), v(10)))
+            },
+            whileLoop: (v, c) => {
+                const t = 10000
+                const get = () => c("Get", v(t), v(0))
+                return c("Execute", c("Set", v(t), v(0), v(0)), c("While", c("Less", get(), v(7)), c("Set", v(t), v(0), c("Add", get(), v(1)))), get())
+            },
+            doWhile: (v, c) => {
+                const t = 10000
+                const get = () => c("Get", v(t), v(0))
+                return c("Execute", c("Set", v(t), v(0), v(3)), c("DoWhile", c("Set", v(t), v(0), c("Add", get(), v(2))), c("Less", get(), v(4))), get())
+            },
+            blockBreak: (v, c) => c("Add", v(1), c("Block", c("Execute", v(5), c("If", v(1), c("Break", v(1), v(42)), v(0)), v(7)))),
+            nestedBreak: (v, c) => c("Block", c("Add", v(100), c("Block", c("Execute", c("Break", v(2), v(9)), v(3))))),
+            switches: (v, c) => c("Add",
+                c("Switch", v(3), v(1), v(10), v(3), v(30)),
+                c("SwitchWithDefault", v(8), v(1), v(10), v(77)),
+                c("SwitchInteger", v(2), v(100), v(200), v(300)),
+                c("SwitchIntegerWithDefault", v(1.5), v(100), v(200), v(999))),
+            andOr: (v, c) => c("Add", c("And", v(1), v(2), v(0), v(4)), c("Or", v(0), v(0), v(6), v(7)), c("And"), c("Or")),
+            sharedPlain: (v, c) => {
+                // a 30-node expression used twice
+                let e = v(1)
+                for (let i = 0; i < 15; i++) e = c("Add", e, v(i))
+                return c("Add", c("Multiply", e, v(2)), e)
+            },
+            sharedLoop: (v, c) => {
+                const t = 10000
+                const get = () => c("Get", v(t), v(0))
+                let e = c("Execute", c("Set", v(t), v(0), v(0)),
+                    c("While", c("Less", get(), v(5)), c("Set", v(t), v(0), c("Add", get(), v(1)))), get())
+                for (let i = 0; i < 12; i++) e = c("Add", e, v(i))
+                return c("Add", e, c("Multiply", e, v(3)))
+            },
+            sharedBlock: (v, c) => {
+                let inner = v(2)
+                for (let i = 0; i < 14; i++) inner = c("Add", inner, v(1))
+                const e = c("Block", c("Execute", c("If", c("Greater", inner, v(5)), c("Break", v(1), inner), v(0)), v(-1)))
+                return c("Add", e, c("Block", c("Execute", e, c("Break", v(1), c("Multiply", e, v(10))), v(5))))
+            },
+            bigJump: (v, c) => {
+                const t = 10000
+                const get = () => c("Get", v(t), v(0))
+                const set = x => c("Set", v(t), v(0), x)
+                const branches = [c("Execute", set(v(0)), v(157))]
+                for (let k = 1; k < 299; k++) branches.push(c("Execute", set(c("Add", get(), v(k))),
+                    c("If", c("Greater", get(), v(5000)), v(299), v((k * 37 + 11) % 299))))
+                branches.push(c("Multiply", get(), v(2)))
+                return c("JumpLoop", ...branches)
+            },
+            bigJumpBreak: (v, c) => {
+                const t = 10000
+                const get = () => c("Get", v(t), v(0))
+                const set = x => c("Set", v(t), v(0), x)
+                const branches = [c("Execute", set(v(0)), v(200))]
+                for (let k = 1; k < 299; k++) branches.push(c("Execute", set(c("Add", get(), v(k))),
+                    c("If", c("Greater", get(), v(3000)), c("Break", v(1), c("Add", get(), v(0.5))), v((k * 53 + 7) % 299))))
+                branches.push(v(-1))
+                return c("Add", v(1000000), c("Block", c("JumpLoop", ...branches)))
+            },
+            bigJumpOut: (v, c) => {
+                const branches = []
+                for (let k = 0; k < 299; k++) branches.push(v(k === 150 ? 1.5 : k === 0 ? 150 : 1))
+                const out = []
+                for (let k = 0; k < 299; k++) out.push(v(k === 0 ? 290 : k === 290 ? 5000 : 1))
+                return c("Add", c("JumpLoop", ...branches), c("JumpLoop", ...out), v(7))
+            },
+            sharedJump: (v, c) => {
+                const t = 10000
+                const get = () => c("Get", v(t), v(0))
+                const set = x => c("Set", v(t), v(0), x)
+                let j = c("JumpLoop",
+                    c("Execute", set(v(0)), v(1)),
+                    c("Execute", set(c("Add", get(), v(1))), c("If", c("Less", get(), v(5)), v(1), v(2))),
+                    c("Multiply", get(), v(10)))
+                for (let i = 0; i < 12; i++) j = c("Add", j, v(1))
+                return c("Add", j, j)
+            },
+            memoryOps: (v, c) => {
+                const T = 10000, L = 2000
+                return c("Execute",
+                    c("Set", v(T), v(3), v(4)),
+                    c("SetShifted", v(T), v(10), v(2), v(3), v(7)),           // temp[16] = 7
+                    c("SetAdd", v(T), v(16), v(5)),                         // temp[16] = 12
+                    c("IncrementPost", v(T), v(16)),                       // 13
+                    c("Set", v(L), v(1), v(2.5)),
+                    c("SetMultiply", v(L), v(1), v(4)),                    // level[1] = 10
+                    c("Set", v(T), c("Add", v(20), v(1)), v(9)),            // temp[21] = 9, dynamic offset
+                    c("Add",
+                        c("GetShifted", v(T), v(10), v(2), v(3)),            // 13
+                        c("Get", v(T), c("Add", v(20), v(1))),              // 9
+                        c("Get", v(L), v(1)),                               // 10
+                        c("GetShifted", v(T), v(0), c("Get", v(T), v(3)), v(4)), // temp[16] = 13
+                        c("DecrementPre", v(T), v(21)),                     // returns old 9
+                        c("Get", v(T), v(21))))                              // 8
+            },
+            temporaryReturn: (v, c) => {
+                const T = 10000
+                return c("Add", c("Execute", c("Set", v(T), v(5), c("Add", v(1), v(2))), v(4)), c("Get", v(T), v(5)))
+            },
+            math: (v, c) => c("Add", c("Mod", v(-7), v(3)), c("Rem", v(-7), v(3)), c("Power", v(2), v(10)), c("Min", v(3), v(-2)), c("Max", v(3), v(-2)),
+                c("Sign", v(-4)), c("Frac", v(2.75)), c("Round", v(2.5)), c("Floor", v(-1.5)), c("Not", v(0)), c("Sin", v(1)), c("Lerp", v(1), v(3), v(0.25))),
+        }
+        const results = {}
+        for (const [name, build] of Object.entries(cases)) {
+            results[name] = {}
+            for (const jit of [false, true]) {
+                const nodes = []
+                const v = value => nodes.push({ value }) - 1
+                const c = (func, ...args) => nodes.push({ func, args }) - 1
+                const zero = v(0), one = v(1)
+                const draw = c("Draw", zero, zero, zero, zero, one, one, one, one, zero, build(v, c), one)
+                const watch = {
+                    nodes, updateSpawn: one,
+                    archetypes: [{ name: "Note", spawnTime: { index: zero }, despawnTime: { index: v(10) }, updateParallel: { index: draw } }],
+                    skin: { sprites: [{ id: 0, name: "marker" }] }, effect: { clips: [] }, particle: { effects: [] },
+                }
+                const encode = data => new TextEncoder().encode(JSON.stringify(data))
+                const bridge = await vm(module)
+                bridge.load(encode(watch), encode({ entities: [{ archetype: "Note" }] }), new Uint8Array(), new Uint8Array(),
+                    { aspect: 1, skin: ["marker"] })
+                const compiled = jit ? await bridge.compile() : false
+                let value
+                try {
+                    value = bridge.frame(1, true).draws.map(draw => draw.z[0])
+                } catch (error) {
+                    value = error.message
+                }
+                results[name][jit ? "compiled" : "interpreted"] = { value, compiled }
+            }
+        }
+        return results
+    })
+    for (const [name, { interpreted, compiled }] of Object.entries(results)) {
+        expect(compiled.compiled, name).toBe(true)
+        expect(compiled.value, name).toEqual(interpreted.value)
+    }
+    expect(results.limit.compiled.value).toContain("Watch execution limit exceeded")
+    expect(results.fault.compiled.value).toContain("Spawn references unknown archetype 7")
+    expect(results.bigJump.compiled.value).toEqual([10042])
+})
+
 test("preserves spawn callbacks when moving across time ranges in either direction", async ({ page }) => {
     await page.goto(base)
     const draws = await page.evaluate(async () => {

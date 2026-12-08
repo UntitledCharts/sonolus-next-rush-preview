@@ -203,6 +203,21 @@ mod web {
         }
     }
 
+    /// The engine's callbacks compiled to WebAssembly, for the page to instantiate, or nothing to do.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn jit_module() -> i32 {
+        output(runtime(|r| Ok(r.jit_module())))
+    }
+
+    /// The compiled callbacks are in the function table from `base` on.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn jit_attach(base: u32) -> i32 {
+        output(runtime(|r| {
+            r.jit_attach(base);
+            Ok(Vec::new())
+        }))
+    }
+
     #[unsafe(no_mangle)]
     pub extern "C" fn set_aspect(aspect: f32) -> i32 {
         output(runtime(|r| {

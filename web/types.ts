@@ -118,6 +118,11 @@ export interface PreviewSource {
     mv?: MvSource | null
     wasm?: ResourceSource
     runtime?: {
+        /**
+         * Compile the engine's callbacks to WebAssembly once it loads, which plays dense charts far faster.
+         * Defaults to true.
+         */
+        jit?: boolean
         overrideReplay?: boolean
         duration?: number
         audioOffset?: number

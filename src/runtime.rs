@@ -305,7 +305,7 @@ pub(crate) struct State {
     entity: Option<usize>,
     phase: Phase,
     pending: Vec<(usize, Vec<f32>)>,
-    temporary: [f32; 4096],
+    temporary: [f32; TEMPORARY_LENGTH],
     temp_end: usize,
     pub instructions: usize,
     pub instructions_remaining: usize,
@@ -322,9 +322,74 @@ pub(crate) struct State {
     audio_handle: u32,
     particle_handle: u32,
     random_state: u32,
+    // what compiled callbacks hand over: the arguments of a runtime call, and the steps and status of a callback
+    pub(crate) jit_args: [f32; 32],
+    pub(crate) jit_steps: i32,
+    pub(crate) jit_status: i32,
+    // where each block of JIT_BLOCKS is, for compiled callbacks to read in place, and whether those that are not
+    // the entity's are up to date
+    jit_blocks: [[u32; 2]; JIT_BLOCKS.len()],
+    jit_blocks_fresh: bool,
+    jit_blocks_at: usize,
 }
 
+// the temporary memory of a callback, in values
+const TEMPORARY_LENGTH: usize = 4096;
+
+/// The blocks compiled callbacks read in place, being where callbacks read the most. Their storage stays where
+/// it is once loaded; which entity's memory the 4000s are changes with each callback.
+pub(crate) const JIT_BLOCKS: [i32; 20] = [
+    1000,
+    1001,
+    2000,
+    2001,
+    2002,
+    2003,
+    3000,
+    4000,
+    4001,
+    4002,
+    4003,
+    4004,
+    4005,
+    4006,
+    4101,
+    4102,
+    4103,
+    4105,
+    4106,
+    TEMPORARY_BLOCK,
+];
+
 impl State {
+    pub(crate) fn jit_layout() -> crate::vm::JitLayout {
+        crate::vm::JitLayout {
+            arguments: std::mem::offset_of!(State, jit_args) as u32,
+            steps: std::mem::offset_of!(State, jit_steps) as u32,
+            status: std::mem::offset_of!(State, jit_status) as u32,
+            temporary: std::mem::offset_of!(State, temporary) as u32,
+            temporary_length: TEMPORARY_LENGTH as u32,
+            temporary_end: std::mem::offset_of!(State, temp_end) as u32,
+            blocks: std::mem::offset_of!(State, jit_blocks) as u32,
+        }
+    }
+
+    // where the blocks of JIT_BLOCKS are now: those of the entity only, unless the rest may have moved
+    fn locate_blocks(&mut self) {
+        // the temporary memory and update values move with the state
+        let at = std::ptr::from_ref(self) as usize;
+        let all = !self.jit_blocks_fresh || at != self.jit_blocks_at;
+        self.jit_blocks_fresh = true;
+        self.jit_blocks_at = at;
+        for (slot, &id) in JIT_BLOCKS.iter().enumerate() {
+            if all || (4000..=4006).contains(&id) {
+                let block = self.block(id);
+                // pointers are 32 bits where compiled callbacks run
+                self.jit_blocks[slot] = [block.as_ptr() as usize as u32, block.len() as u32];
+            }
+        }
+    }
+
     fn block(&self, id: i32) -> &[f32] {
         if id == OPTION_BLOCK {
             return &self.level_options;
@@ -833,7 +898,7 @@ impl Runtime {
             entity: None,
             phase: Phase::Preprocess,
             pending: Vec::new(),
-            temporary: [0.0; 4096],
+            temporary: [0.0; TEMPORARY_LENGTH],
             temp_end: 0,
             instructions: 0,
             instructions_remaining: 0,
@@ -850,6 +915,12 @@ impl Runtime {
             audio_handle: 0,
             particle_handle: 0,
             random_state: 0x89143a9d,
+            jit_args: [0.0; 32],
+            jit_steps: 0,
+            jit_status: 0,
+            jit_blocks: [[0; 2]; JIT_BLOCKS.len()],
+            jit_blocks_fresh: false,
+            jit_blocks_at: 0,
         };
         let archetype_ids: HashMap<_, _> = watch
             .archetypes
@@ -963,6 +1034,7 @@ impl Runtime {
     // puts the state back as preprocessing left it, before any frame ran
     fn restore(&mut self, prepared: &Prepared) {
         let state = &mut self.state;
+        state.jit_blocks_fresh = false;
         state.globals.clone_from(&prepared.globals);
         state.update_values = [0.0; 4];
         state.level_options.clone_from(&prepared.level_options);
@@ -1028,6 +1100,7 @@ impl Runtime {
             (3000, self.rom.clone()),
         ]);
         state.update_values = [0.0; 4];
+        state.jit_blocks_fresh = false;
         state.level_options = self
             .configuration
             .options
@@ -1241,6 +1314,10 @@ impl Runtime {
         let state = &mut self.state;
         state.entity = entity;
         state.phase = phase;
+        // the program, and its compiled callbacks, may have come from an earlier runtime
+        if self.program.jit_active() {
+            state.locate_blocks();
+        }
         state.temporary[..state.temp_end].fill(0.0);
         state.temp_end = 0;
         state.instructions = 0;
@@ -1332,6 +1409,34 @@ impl Runtime {
         result
     }
 
+    /// The engine's callbacks that run during frames, compiled to WebAssembly, or empty where that was done
+    /// already for this engine.
+    pub fn jit_module(&self) -> Vec<u8> {
+        let mut roots: Vec<usize> = self
+            .archetypes
+            .iter()
+            .flat_map(|archetype| {
+                [
+                    archetype.spawn_time,
+                    archetype.despawn_time,
+                    archetype.initialize,
+                    archetype.update_sequential,
+                    archetype.update_parallel,
+                    archetype.terminate,
+                ]
+            })
+            .flatten()
+            .map(|callback| callback.index)
+            .collect();
+        roots.push(self.update_spawn);
+        self.program.jit_module(&roots, State::jit_layout())
+    }
+
+    /// Runs the compiled callbacks from the function table, from `base` on.
+    pub fn jit_attach(&self, base: u32) {
+        self.program.jit_attach(base);
+    }
+
     pub fn metadata(&self) -> Metadata<'_> {
         Metadata {
             duration: self.duration,
@@ -1394,6 +1499,8 @@ impl Runtime {
         };
         let scaled = self.state.timing.scale(time).0;
         self.state.update_values = [time, delta, scaled, if skip { 1.0 } else { 0.0 }];
+        // the runtime may have moved since the last frame, and its blocks with it
+        self.state.jit_blocks_fresh = false;
         self.state.draws.clear();
         self.state.audio.clear();
         self.state.particles.clear();
