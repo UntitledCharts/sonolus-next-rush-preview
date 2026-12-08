@@ -1,4 +1,6 @@
+import { context2d, createCanvas } from "./canvas.js"
 import type { FfmpegSource } from "./ffmpeg.js"
+import type { Stamp } from "./graphics.js"
 import { Mp4Muxer } from "./mp4.js"
 import type { AudioEvent } from "./types.js"
 
@@ -224,8 +226,10 @@ async function loadAacEncoder(source: FfmpegSource | undefined) {
 export interface FrameSource<F> {
     /** Computes the frame at `time` (level time), the first call with `first` set. Calls come in time order. */
     prepare(time: number, first: boolean): Promise<F>
-    /** Draws a prepared frame and passes its picture to `stamp` in the same task as the draw. */
-    capture(frame: F, stamp: (picture: CanvasImageSource) => VideoFrame): VideoFrame
+    /** Has the renderer draw the watermark over every frame from now on, or no longer with null. */
+    watermark(stamp: Stamp | null): void | Promise<void>
+    /** Draws a prepared frame, watermark included, and returns its picture, read in the same task as the draw. */
+    capture(frame: F, init: VideoFrameInit): VideoFrame
     start: number
     end: number
 }
@@ -233,25 +237,26 @@ export interface FrameSource<F> {
 const watermarkText = "Rendered by UntitledCharts"
 
 /**
- * Copies each picture into a video frame with the watermark, and the caller's lines under it, small in its bottom left
- * corner, clear of the engine's UI.
+ * The watermark, and the caller's lines under it, small in the video's bottom left corner, clear of the engine's UI.
+ * Its opacity is part of the picture, so the renderer draws it over each frame as it is, on the GPU, instead of every
+ * frame being copied once more to put it on.
  */
-function watermark(width: number, height: number, extra: readonly string[]) {
-    const canvas = new OffscreenCanvas(width, height)
-    const context = canvas.getContext("2d", { alpha: false })
-    if (!context) throw new Error("This browser cannot draw video frames")
+export function watermarkStamp(width: number, height: number, extra: readonly string[]): Stamp {
     const size = Math.max(10, Math.round(height / 45))
     const font = `600 ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`
-    context.font = font
-    const lines = [watermarkText, ...extra.flatMap(line => fitLine(context, line, width / 2))]
-    const measured = lines.map(line => context.measureText(line))
+    const measure = new OffscreenCanvas(1, 1).getContext("2d")
+    if (!measure) throw new Error("This browser cannot draw video frames")
+    measure.font = font
+    const lines = [watermarkText, ...extra.flatMap(line => fitLine(measure, line, width / 2))]
+    const measured = lines.map(line => measure.measureText(line))
     const ascent = Math.ceil(measured[0].actualBoundingBoxAscent)
     const descent = Math.ceil(measured[measured.length - 1].actualBoundingBoxDescent)
     const leading = Math.round(size * 1.3)
     // room for the outline around the text
     const pad = Math.ceil(size / 2)
-    const label = new OffscreenCanvas(Math.ceil(Math.max(...measured.map(line => line.width))) + pad * 2,
-        ascent + leading * (lines.length - 1) + descent + pad * 2)
+    const labelWidth = Math.ceil(Math.max(...measured.map(line => line.width))) + pad * 2
+    const labelHeight = ascent + leading * (lines.length - 1) + descent + pad * 2
+    const label = new OffscreenCanvas(labelWidth, labelHeight)
     const text = label.getContext("2d")
     if (!text) throw new Error("This browser cannot draw video frames")
     text.font = font
@@ -264,16 +269,13 @@ function watermark(width: number, height: number, extra: readonly string[]) {
         text.strokeText(line, pad, pad + ascent + leading * i)
         text.fillText(line, pad, pad + ascent + leading * i)
     })
+    const faded = createCanvas(labelWidth, labelHeight)
+    const fade = context2d(faded)
+    if (!fade) throw new Error("This browser cannot draw video frames")
+    fade.globalAlpha = 0.6
+    fade.drawImage(label, 0, 0)
     const margin = Math.round(height / 40)
-    const x = margin - pad
-    const y = height - margin - label.height + pad
-    return (picture: CanvasImageSource, init: VideoFrameInit) => {
-        context.drawImage(picture, 0, 0, width, height)
-        context.globalAlpha = 0.6
-        context.drawImage(label, x, y)
-        context.globalAlpha = 1
-        return new VideoFrame(canvas, init)
-    }
+    return { image: faded, left: margin - pad, top: height - margin - labelHeight + pad }
 }
 
 // one of the caller's lines on one line, no wider than `room`
@@ -329,7 +331,7 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
     video.configure(videoConfig)
     const audio = audioConfig ? new AudioEncoder({ output: (chunk, metadata) => muxer.addAudio(chunk, metadata), error: fail }) : null
     audio?.configure(audioConfig!)
-    const stamp = watermark(width, height, options.watermarkLines ?? [])
+    await source.watermark(watermarkStamp(width, height, options.watermarkLines ?? []))
     const total = Math.max(1, Math.ceil((source.end - source.start) * fps))
     const videoShare = fallback ? 0.85 : audio ? 0.92 : 1
     let next: Promise<F> | null = null
@@ -343,7 +345,7 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
             const prepared: F = await next!
             next = i + 1 < total ? source.prepare(source.start + (i + 1) / fps, false) : null
             const init = { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) }
-            const frame = source.capture(prepared, picture => stamp(picture, init))
+            const frame = source.capture(prepared, init)
             try {
                 video.encode(frame, { keyFrame: i % keyInterval === 0 })
             } finally {
@@ -386,6 +388,7 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
     } finally {
         // a frame asked for before a cancel is not needed any more
         next?.catch(() => undefined)
+        await Promise.resolve(source.watermark(null)).catch(() => undefined)
         if (video.state !== "closed") video.close()
         if (audio && audio.state !== "closed") audio.close()
         fallback?.close()

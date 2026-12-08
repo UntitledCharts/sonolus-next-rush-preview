@@ -1,5 +1,7 @@
 import { vm } from "./assets.js"
+import { context2d } from "./canvas.js"
 import { FrameData } from "./frame.js"
+import type { Stamp } from "./graphics.js"
 import type { BackgroundConfiguration, BackgroundData, BackgroundLayout } from "./background.js"
 import type { Bridge } from "./assets.js"
 import type { BackgroundTexture } from "./background.js"
@@ -62,6 +64,13 @@ export interface OffscreenSupport {
     canvas2d: boolean
 }
 
+/** A premultiplied picture's pixels and place, to draw over every frame in a worker. */
+export interface StampPixels {
+    left: number
+    top: number
+    image: ImageData
+}
+
 export interface ExportedFrame {
     bitmap: ImageBitmap
     // the sounds the frame started or stopped, which the exported sound track needs
@@ -84,6 +93,8 @@ export interface Engine {
     render?(time: number, seek: boolean, view: View): Promise<FrameData>
     /** Draws the last frame again, at another size or with tap indicators worked out again. */
     redraw?(view: View, touches?: WatchTouch[]): Promise<void>
+    /** Has the worker draw a fixed picture, a video export's watermark, over every frame, or no longer with null. */
+    stamp?(stamp: Stamp | null): Promise<void>
     /** Works out and draws a frame of a video export, returning its picture. */
     exportFrame?(time: number, first: boolean, view: View): Promise<ExportedFrame>
     dispose(): void
@@ -101,6 +112,7 @@ type Request =
     | { id: number; type: "redraw"; view: View; touches?: WatchTouch[] }
     | { id: number; type: "exportFrame"; time: number; first: boolean; view: View }
     | { id: number; type: "detach" }
+    | { id: number; type: "stamp"; stamp: StampPixels | null }
 
 export type WorkerRequest = Request
 
@@ -346,6 +358,14 @@ export function workerEngine(worker: Worker, keep = false): Engine {
         },
         redraw(view, touches) {
             return call<void>({ type: "redraw", view, touches }, backdrop(view))
+        },
+        stamp(stamp) {
+            if (!stamp) return call<void>({ type: "stamp", stamp: null })
+            const context = context2d(stamp.image)
+            if (!context) return Promise.reject(new Error("This browser cannot draw the watermark"))
+            // the pixels cross over once, and the worker keeps them on its canvas for the whole export
+            const image = context.getImageData(0, 0, stamp.image.width, stamp.image.height)
+            return call<void>({ type: "stamp", stamp: { left: stamp.left, top: stamp.top, image } }, [image.data.buffer])
         },
         exportFrame(time, first, view) {
             return call<ExportedFrame>({ type: "exportFrame", time, first, view }, backdrop(view))

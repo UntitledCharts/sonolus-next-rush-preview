@@ -1,6 +1,7 @@
 import type { Bridge } from "./assets.js"
 import { startEngine } from "./engine.js"
 import type { OffscreenSupport, Scene, View, WorkerRequest, WorkerResponse } from "./engine.js"
+import { context2d, createCanvas } from "./canvas.js"
 import { FrameData } from "./frame.js"
 import { Graphics, graphicsContext } from "./graphics.js"
 
@@ -91,7 +92,9 @@ function paint(frame: FrameData, view: View) {
         if (backdrop !== view.backdrop) backdrop?.close()
         backdrop = view.backdrop ?? null
     }
-    graphics.frame(frame, view.width, view.height, view.aspect, view.indicators, view.mv ? backdrop : undefined)
+    // the music video's picture is uploaded only when the page sends a new one
+    graphics.frame(frame, view.width, view.height, view.aspect, view.indicators, view.mv ? backdrop : undefined,
+        view.backdrop !== undefined)
 }
 
 scope.addEventListener("message", event => {
@@ -158,6 +161,15 @@ scope.addEventListener("message", event => {
                 // browsers that cannot take the picture from a canvas shown on the page copy it
                 return createImageBitmap(surface!).then(bitmap => ({ bitmap, audio }))
             }
+        })
+    } else if (request.type === "stamp") {
+        answer(request.id, () => {
+            const stamp = request.stamp
+            if (!stamp) return graphics?.setStamp(null)
+            // the page's premultiplied picture, unpacked and packed again the same way on this side
+            const image = createCanvas(stamp.image.width, stamp.image.height)
+            context2d(image)?.putImageData(stamp.image, 0, 0)
+            graphics?.setStamp({ image, left: stamp.left, top: stamp.top })
         })
     } else if (request.type === "detach") {
         detach()

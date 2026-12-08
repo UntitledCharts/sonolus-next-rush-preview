@@ -7,6 +7,13 @@ import { DRAW_STRIDE, FrameData, PARTICLE_DRAW_STRIDE } from "./frame.js"
 import type { Atlas, AtlasData, TapIndicators, TextureImage, WatchFrame } from "./types.js"
 
 type Mapping = "projective" | "bilinear" | "affine"
+
+/** A premultiplied picture drawn at a place on the canvas, in its pixels. */
+export interface Stamp {
+    image: AnyCanvas
+    left: number
+    top: number
+}
 type TextureRegion = readonly [left: number, bottom: number, right: number, top: number]
 
 interface TextureAtlas {
@@ -585,6 +592,7 @@ class WebGLSurface implements Surface {
     private indexCapacity = 0
     private overlayTexture: WebGLTexture | null = null
     private overlaySize = ""
+    private readonly fixedOverlays = new Map<AnyCanvas, { texture: WebGLTexture; size: string }>()
     private readonly overlayBatch: VertexBatch
 
     constructor({ gl, modern }: WebGLContext) {
@@ -745,11 +753,12 @@ class WebGLSurface implements Surface {
         for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, filter, gl.LINEAR)
         let size = ""
         return {
-            draw: (image, width, height, vertices) => {
+            draw: (image, width, height, vertices, _viewport, fresh) => {
                 gl.bindTexture(gl.TEXTURE_2D, texture)
                 const next = `${width}x${height}`
-                if (next === size) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image)
-                else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
+                // a video's picture is uploaded only when it has changed
+                if (next !== size) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
+                else if (fresh) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image)
                 size = next
                 this.draw(texture, vertices, "projective")
             },
@@ -757,25 +766,46 @@ class WebGLSurface implements Surface {
         }
     }
 
-    // the layer comes premultiplied from Canvas 2D and sits on the viewport's pixels at `region`
-    overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region) {
+    private overlayTarget(): WebGLTexture {
         const gl = this.gl
-        if (!this.overlayTexture) {
-            const texture = gl.createTexture()
-            if (!texture) throw new Error("Could not create WebGL texture")
-            gl.bindTexture(gl.TEXTURE_2D, texture)
-            for (const direction of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, direction, gl.CLAMP_TO_EDGE)
-            for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, filter, gl.NEAREST)
-            this.overlayTexture = texture
-        }
-        const texture = this.overlayTexture
-        const size = `${image.width}x${image.height}`
+        const texture = gl.createTexture()
+        if (!texture) throw new Error("Could not create WebGL texture")
         gl.bindTexture(gl.TEXTURE_2D, texture)
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
-        if (size === this.overlaySize) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image)
-        else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
-        this.overlaySize = size
+        for (const direction of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, direction, gl.CLAMP_TO_EDGE)
+        for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, filter, gl.NEAREST)
+        return texture
+    }
+
+    forget(image: AnyCanvas) {
+        const kept = this.fixedOverlays.get(image)
+        if (kept) this.gl.deleteTexture(kept.texture)
+        this.fixedOverlays.delete(image)
+    }
+
+    // the layer comes premultiplied from Canvas 2D and sits on the viewport's pixels at `region`
+    overlay(image: AnyCanvas, viewport: Viewport, additive: boolean, region: Region, fixed = false) {
+        const gl = this.gl
+        const size = `${image.width}x${image.height}`
+        let texture: WebGLTexture
+        let upload: "none" | "sub" | "full"
+        if (fixed) {
+            // a layer that never changes, such as a video export's watermark, is uploaded once
+            const kept = this.fixedOverlays.get(image)
+            texture = kept?.texture ?? this.overlayTarget()
+            upload = kept?.size === size ? "none" : "full"
+            this.fixedOverlays.set(image, { texture, size })
+        } else {
+            texture = this.overlayTexture ??= this.overlayTarget()
+            upload = size === this.overlaySize ? "sub" : "full"
+            this.overlaySize = size
+        }
+        gl.bindTexture(gl.TEXTURE_2D, texture)
+        if (upload !== "none") {
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+            if (upload === "sub") gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image)
+            else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+        }
         const batch = this.overlayBatch
         const x0 = region.left / viewport.width * 2 - 1, x1 = (region.left + region.width) / viewport.width * 2 - 1
         const y0 = 1 - (region.top + region.height) / viewport.height * 2, y1 = 1 - region.top / viewport.height * 2
@@ -804,6 +834,8 @@ class WebGLSurface implements Surface {
         this.gl.deleteBuffer(this.indexBuffer)
         this.gl.deleteBuffer(this.cornerBuffer)
         this.gl.deleteTexture(this.overlayTexture)
+        for (const { texture } of this.fixedOverlays.values()) this.gl.deleteTexture(texture)
+        this.fixedOverlays.clear()
         for (const pipeline of Object.values(this.pipelines)) {
             if (!pipeline) continue
             this.arrays?.deleteVertexArray(pipeline.array)
@@ -823,6 +855,7 @@ export class Graphics {
     private readonly composedBackground: boolean
     private touchLayer: TouchLayer | null = null
     private backdropLayer: BackdropLayer | null = null
+    private stamp: Stamp | null = null
 
     constructor(context: GraphicsContext, skin: Atlas | null, particle: Atlas | null, background: BackgroundTexture | null) {
         if ("gl" in context) {
@@ -849,25 +882,37 @@ export class Graphics {
         return this.surface.maxSize
     }
 
+    /** Draws a fixed premultiplied picture, such as a video export's watermark, over every frame until cleared. */
+    setStamp(stamp: Stamp | null) {
+        if (this.stamp && this.stamp.image !== stamp?.image) this.surface.forget?.(this.stamp.image)
+        this.stamp = stamp
+    }
+
     /**
      * Draws a frame. With `backdrop` set, a music video's picture takes the background's place, and null leaves
-     * it black.
+     * it black. With `fresh` false, the picture is the one drawn last, which is not uploaded again.
      */
     frame(source: FrameData | Partial<WatchFrame>, width: number, height: number, aspect: number, indicators?: TapIndicators,
-        backdrop?: BackdropImage | null) {
+        backdrop?: BackdropImage | null, fresh = true) {
         const frame = source instanceof FrameData ? source : FrameData.encode(source)
         const fit = Math.min(width, height * aspect)
         const w = Math.max(1, Math.round(fit)), h = Math.max(1, Math.round(fit / aspect))
         const viewport = { left: Math.floor((width - w) / 2), top: Math.ceil((height - h) / 2), width: w, height: h }
         this.surface.begin(width, height, viewport)
         try {
-            this.paint(frame, viewport, aspect, indicators, backdrop)
+            this.paint(frame, viewport, aspect, indicators, backdrop, fresh)
+            const stamp = this.stamp
+            if (stamp) {
+                const region = { left: stamp.left - viewport.left, top: stamp.top - viewport.top, width: stamp.image.width, height: stamp.image.height }
+                this.surface.overlay(stamp.image, viewport, false, region, true)
+            }
         } finally {
             this.surface.finish?.()
         }
     }
 
-    private paint(frame: FrameData, viewport: Viewport, aspect: number, indicators?: TapIndicators, backdrop?: BackdropImage | null) {
+    private paint(frame: FrameData, viewport: Viewport, aspect: number, indicators?: TapIndicators, backdrop?: BackdropImage | null,
+        fresh = true) {
         const vertices = this.batch
         const data = frame.data
         if (backdrop !== undefined) {
@@ -878,7 +923,7 @@ export class Graphics {
                 const [left, bottom, right, top] = cover(quad, width / height)
                 quadVertices(vertices, quad, left, bottom, right, top, 1, 1, 1, 1, aspect, "projective")
                 this.backdropLayer ??= this.surface.backdrop()
-                this.backdropLayer.draw(backdrop!, width, height, vertices.vertices(), viewport)
+                this.backdropLayer.draw(backdrop!, width, height, vertices.vertices(), viewport, fresh)
             }
         } else if (this.background) {
             vertices.reset()
