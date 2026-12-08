@@ -775,6 +775,7 @@ export class WatchPreview extends EventTarget {
         const { width, height } = exportSize(options.height ?? 1080)
         const fps = options.fps ?? 60
         if (fps !== 30 && fps !== 60) throw new RangeError("Export frame rate must be 30 or 60")
+        if ((options.watermarkLines?.length ?? 0) > 2) throw new RangeError("The watermark takes at most 2 lines of your own")
         if (width > this.maxDrawSize || height > this.maxDrawSize) {
             throw new Error(`This device cannot draw ${width}×${height} frames`)
         }

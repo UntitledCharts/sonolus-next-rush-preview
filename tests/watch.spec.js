@@ -955,6 +955,23 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
             tablet: await x({ playArea: { width: 1200, height: 900 } }),
             transformed: await x({ playArea: { width: 1800, height: 900 }, locked: 0, entities: [{ archetype: "StageTransformChange" }] }),
         }
+        // the touches flip with the lanes when the replay is watched mirrored the other way from how it was played
+        const mirror = async (recorded, watched, override = true) => {
+            const from = source()
+            from.configuration = json({ options: [{ name: "#STAGE_ASPECTRATIO_LOCK", type: "toggle", def: 1 }, { name: "#MIRROR", type: "toggle", def: 0 }] })
+            from.replay = { data: from.replay, configuration: json({ options: [1, recorded] }) }
+            from.runtime = { options: { "#MIRROR": watched } }
+            const preview = await open({ overrideReplayOptions: override, rememberReplayOverride: false }, from)
+            const [touch] = await preview.at(1.2)
+            preview.dispose()
+            return touch.x
+        }
+        const mirrored = {
+            watchedMirrored: await mirror(0, 1),
+            playedMirrored: await mirror(1, 0),
+            both: await mirror(1, 1),
+            locked: await mirror(1, 0, false),
+        }
 
         const canvas2d = await open({ renderer: "canvas2d", worker: false })
         await canvas2d.at(1.2)
@@ -977,7 +994,7 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         const panel = { rows: group.querySelectorAll('[part~="settings-row"]').length, skin: mounted.tapIndicators.skin, heading: group.querySelector("legend").textContent }
         mounted.dispose()
         container.remove()
-        return { sonolus, smooth, disabled, solid, fade, shrink, expand, gone, invalid, changes, mapping, flat, initial, panel }
+        return { sonolus, smooth, disabled, solid, fade, shrink, expand, gone, invalid, changes, mapping, mirrored, flat, initial, panel }
     })
     const { sonolus } = result
     expect(sonolus.hasTouches).toBe(true)
@@ -1007,6 +1024,7 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
     expect(result.mapping.stretched).toBeCloseTo(8 / 9, 5)
     expect(result.mapping.tablet).toBeCloseTo(4 / 3, 5)
     expect(result.mapping.transformed).toBeCloseTo(1, 5)
+    expect(result.mirrored).toEqual({ watchedMirrored: -1, playedMirrored: -1, both: 1, locked: 1 })
     for (const channel of result.flat) expect(channel).toBeCloseTo(128, -1)
     expect(result.initial).toEqual({ skin: "dot", center: [0, 255, 0] })
     expect(result.panel).toEqual({ rows: 10, skin: "glow", heading: "Tap indicators" })
@@ -1583,7 +1601,7 @@ test("exports the chart as an MP4 video with its sound track and restores the pl
     await page.evaluate(() => window.player.dispose())
 })
 
-test("stamps the watermark, and the caller's line under it, on every exported video, drawn on the page or in the worker", async ({ page }) => {
+test("stamps the watermark, and the caller's lines under it, on every exported video, drawn on the page or in the worker", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {
         const { WatchPreview, mountWatchPreview } = await import("/index.js")
@@ -1601,7 +1619,7 @@ test("stamps the watermark, and the caller's line under it, on every exported vi
             background: await new Promise(resolve => grey.toBlob(resolve)),
             runtime: { duration: 2 },
         }
-        // white pixels along the bottom-left corner, in the lowest line's rows and the rows above them, and far to the right
+        // white pixels along the bottom-left corner, in the lowest line's rows and in the two lines' rows above them, and far to the right
         const lit = async blob => {
             const element = document.createElement("video")
             element.muted = true
@@ -1619,31 +1637,36 @@ test("stamps the watermark, and the caller's line under it, on every exported vi
                 }
                 return count
             }
-            return { bottom: white(0, 457, 15), above: white(0, 438, 17), right: white(600, 438, 34) }
+            return { bottom: white(0, 457, 15), above: white(0, 438, 17), top: white(0, 421, 16), right: white(600, 421, 51) }
         }
         const container = document.createElement("div")
         container.style.cssText = "width:480px;height:270px"
         document.body.replaceChildren(container)
         const mounted = await mountWatchPreview(container, source, { controls: false })
         const worker = await lit((await mounted.exportVideo({ height: 480, fps: 30, audio: false })).blob)
-        const line = await lit((await mounted.exportVideo({ height: 480, fps: 30, audio: false, watermarkLine: "Chart by\nsomeone" })).blob)
+        const lines = await lit((await mounted.exportVideo({ height: 480, fps: 30, audio: false, watermarkLines: ["Chart by\nsomeone", "Played by someone"] })).blob)
+        const tooMany = await mounted.exportVideo({ height: 480, fps: 30, audio: false, watermarkLines: ["a", "b", "c"] }).then(() => null, error => error.name)
         mounted.dispose()
         const canvas = document.createElement("canvas")
         canvas.style.cssText = "width:480px;height:270px"
         document.body.append(canvas)
         const inline = await WatchPreview.create(canvas, source, { worker: false })
         const onPage = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false })).blob)
-        const pageLine = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false, watermarkLine: "Chart by someone" })).blob)
+        const pageLine = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false, watermarkLines: ["Chart by someone"] })).blob)
         inline.dispose()
-        return { worker, onPage, line, pageLine }
+        return { corners: { worker, onPage, lines, pageLine }, tooMany }
     })
-    for (const corner of Object.values(result)) {
+    const { worker, onPage, lines, pageLine } = result.corners
+    for (const corner of Object.values(result.corners)) {
         expect(corner.bottom).toBeGreaterThan(40)
         expect(corner.right).toBe(0)
     }
-    // the caller's line takes the bottom, and moves the watermark up
-    for (const corner of [result.worker, result.onPage]) expect(corner.above).toBe(0)
-    for (const corner of [result.line, result.pageLine]) expect(corner.above).toBeGreaterThan(40)
+    // the caller's lines take the bottom, and move the watermark up
+    for (const corner of [worker, onPage]) expect(corner.above).toBe(0)
+    for (const corner of [lines, pageLine]) expect(corner.above).toBeGreaterThan(40)
+    expect(pageLine.top).toBe(0)
+    expect(lines.top).toBeGreaterThan(40)
+    expect(result.tooMany).toBe("RangeError")
 })
 
 test("jumps 5 seconds with the arrow keys and with double taps on either half of the picture", async ({ browser }) => {

@@ -22,6 +22,7 @@ const INSTRUCTIONS_PER_ENTITY: usize = 5_000;
 const ASPECT_LOCK: &str = "#STAGE_ASPECTRATIO_LOCK";
 const STAGE_TRANSFORM: &str = "StageTransformChange";
 const SPEED: &str = "#SPEED";
+const MIRROR: &str = "#MIRROR";
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -1060,7 +1061,23 @@ impl Runtime {
                     .entities
                     .iter()
                     .any(|entity| entity.archetype == STAGE_TRANSFORM);
-            self.touch_scale = touches.scale(aspect, locked);
+            let mut scale = touches.scale(aspect, locked);
+            // the lanes flip around the middle of the screen, so a replay watched mirrored the other way flips its touches too
+            let mirrored = |values: &[f32]| {
+                self.configuration
+                    .options
+                    .iter()
+                    .zip(values)
+                    .any(|(option, &value)| option.name == MIRROR && value != 0.0)
+            };
+            if self
+                .recorded_options
+                .as_deref()
+                .is_some_and(|recorded| mirrored(recorded) != mirrored(&state.level_options))
+            {
+                scale[0] = -scale[0];
+            }
+            self.touch_scale = scale;
         }
         for (i, ui) in self.configuration.ui.entries().into_iter().enumerate() {
             if let Some(ui) = ui {

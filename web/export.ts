@@ -18,10 +18,10 @@ export interface ExportVideoOptions {
      */
     ffmpeg?: FfmpegSource | false
     /**
-     * A line of your own under the watermark, in its style. Line breaks become spaces, and text wider than half
-     * the video is cut short with "...".
+     * Up to two lines of your own under the watermark, in its style. Line breaks become spaces, and text wider than
+     * half the video is cut short with "...".
      */
-    watermarkLine?: string
+    watermarkLines?: readonly string[]
     signal?: AbortSignal
     onProgress?: (value: number) => void
 }
@@ -230,20 +230,20 @@ export interface FrameSource<F> {
     end: number
 }
 
-const watermarkText = "Rendered by UntitledCharts.com"
+const watermarkText = "Rendered by UntitledCharts"
 
 /**
- * Copies each picture into a video frame with the watermark, and the caller's line under it, small in its bottom left
+ * Copies each picture into a video frame with the watermark, and the caller's lines under it, small in its bottom left
  * corner, clear of the engine's UI.
  */
-function watermark(width: number, height: number, extra?: string) {
+function watermark(width: number, height: number, extra: readonly string[]) {
     const canvas = new OffscreenCanvas(width, height)
     const context = canvas.getContext("2d", { alpha: false })
     if (!context) throw new Error("This browser cannot draw video frames")
     const size = Math.max(10, Math.round(height / 45))
     const font = `600 ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`
     context.font = font
-    const lines = [watermarkText, ...fitLine(context, extra, width / 2)]
+    const lines = [watermarkText, ...extra.flatMap(line => fitLine(context, line, width / 2))]
     const measured = lines.map(line => context.measureText(line))
     const ascent = Math.ceil(measured[0].actualBoundingBoxAscent)
     const descent = Math.ceil(measured[measured.length - 1].actualBoundingBoxDescent)
@@ -276,9 +276,9 @@ function watermark(width: number, height: number, extra?: string) {
     }
 }
 
-// the caller's line on one line, no wider than `room`
-function fitLine(context: OffscreenCanvasRenderingContext2D, value: string | undefined, room: number): string[] {
-    const line = value?.replace(/\s+/g, " ").trim() ?? ""
+// one of the caller's lines on one line, no wider than `room`
+function fitLine(context: OffscreenCanvasRenderingContext2D, value: string, room: number): string[] {
+    const line = value.replace(/\s+/g, " ").trim()
     if (!line) return []
     if (context.measureText(line).width <= room) return [line]
     const characters = Array.from(line)
@@ -329,7 +329,7 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
     video.configure(videoConfig)
     const audio = audioConfig ? new AudioEncoder({ output: (chunk, metadata) => muxer.addAudio(chunk, metadata), error: fail }) : null
     audio?.configure(audioConfig!)
-    const stamp = watermark(width, height, options.watermarkLine)
+    const stamp = watermark(width, height, options.watermarkLines ?? [])
     const total = Math.max(1, Math.ceil((source.end - source.start) * fps))
     const videoShare = fallback ? 0.85 : audio ? 0.92 : 1
     let next: Promise<F> | null = null
