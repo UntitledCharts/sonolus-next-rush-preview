@@ -17,6 +17,11 @@ export interface ExportVideoOptions {
      * exports those videos without sound.
      */
     ffmpeg?: FfmpegSource | false
+    /**
+     * A line of your own under the watermark, in its style. Line breaks become spaces, and text wider than half
+     * the video is cut short with "...".
+     */
+    watermarkLine?: string
     signal?: AbortSignal
     onProgress?: (value: number) => void
 }
@@ -227,34 +232,64 @@ export interface FrameSource<F> {
 
 const watermarkText = "Rendered by UntitledCharts.com"
 
-/** Copies each picture into a video frame with the watermark small in its bottom left corner, clear of the engine's UI. */
-function watermark(width: number, height: number) {
+/**
+ * Copies each picture into a video frame with the watermark, and the caller's line under it, small in its bottom left
+ * corner, clear of the engine's UI.
+ */
+function watermark(width: number, height: number, extra?: string) {
     const canvas = new OffscreenCanvas(width, height)
     const context = canvas.getContext("2d", { alpha: false })
     if (!context) throw new Error("This browser cannot draw video frames")
     const size = Math.max(10, Math.round(height / 45))
     const font = `600 ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`
     context.font = font
-    const metrics = context.measureText(watermarkText)
-    const ascent = Math.ceil(metrics.actualBoundingBoxAscent)
-    // room for the shadow around the text
+    const lines = [watermarkText, ...fitLine(context, extra, width / 2)]
+    const measured = lines.map(line => context.measureText(line))
+    const ascent = Math.ceil(measured[0].actualBoundingBoxAscent)
+    const descent = Math.ceil(measured[measured.length - 1].actualBoundingBoxDescent)
+    const leading = Math.round(size * 1.3)
+    // room for the outline around the text
     const pad = Math.ceil(size / 2)
-    const label = new OffscreenCanvas(Math.ceil(metrics.width) + pad * 2, ascent + Math.ceil(metrics.actualBoundingBoxDescent) + pad * 2)
+    const label = new OffscreenCanvas(Math.ceil(Math.max(...measured.map(line => line.width))) + pad * 2,
+        ascent + leading * (lines.length - 1) + descent + pad * 2)
     const text = label.getContext("2d")
     if (!text) throw new Error("This browser cannot draw video frames")
     text.font = font
-    text.fillStyle = "rgba(255, 255, 255, 0.8)"
-    text.shadowColor = "rgba(0, 0, 0, 0.7)"
-    text.shadowBlur = size / 3
-    text.fillText(watermarkText, pad, pad + ascent)
+    text.lineJoin = "round"
+    // the fill covers the inner half of the stroke
+    text.lineWidth = Math.max(2, size / 6)
+    text.strokeStyle = "#fff"
+    text.fillStyle = "#000"
+    lines.forEach((line, i) => {
+        text.strokeText(line, pad, pad + ascent + leading * i)
+        text.fillText(line, pad, pad + ascent + leading * i)
+    })
     const margin = Math.round(height / 40)
     const x = margin - pad
     const y = height - margin - label.height + pad
     return (picture: CanvasImageSource, init: VideoFrameInit) => {
         context.drawImage(picture, 0, 0, width, height)
+        context.globalAlpha = 0.6
         context.drawImage(label, x, y)
+        context.globalAlpha = 1
         return new VideoFrame(canvas, init)
     }
+}
+
+// the caller's line on one line, no wider than `room`
+function fitLine(context: OffscreenCanvasRenderingContext2D, value: string | undefined, room: number): string[] {
+    const line = value?.replace(/\s+/g, " ").trim() ?? ""
+    if (!line) return []
+    if (context.measureText(line).width <= room) return [line]
+    const characters = Array.from(line)
+    const cut = (count: number) => characters.slice(0, count).join("").trimEnd() + "..."
+    let low = 0, high = characters.length
+    while (low < high) {
+        const middle = (low + high + 1) >> 1
+        if (context.measureText(cut(middle)).width <= room) low = middle
+        else high = middle - 1
+    }
+    return [cut(low)]
 }
 
 function queueDrained(encoder: VideoEncoder, limit: number) {
@@ -294,7 +329,7 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
     video.configure(videoConfig)
     const audio = audioConfig ? new AudioEncoder({ output: (chunk, metadata) => muxer.addAudio(chunk, metadata), error: fail }) : null
     audio?.configure(audioConfig!)
-    const stamp = watermark(width, height)
+    const stamp = watermark(width, height, options.watermarkLine)
     const total = Math.max(1, Math.ceil((source.end - source.start) * fps))
     const videoShare = fallback ? 0.85 : audio ? 0.92 : 1
     let next: Promise<F> | null = null

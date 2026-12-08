@@ -1583,53 +1583,67 @@ test("exports the chart as an MP4 video with its sound track and restores the pl
     await page.evaluate(() => window.player.dispose())
 })
 
-test("stamps the watermark on every exported video, drawn on the page or in the worker", async ({ page }) => {
+test("stamps the watermark, and the caller's line under it, on every exported video, drawn on the page or in the worker", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {
         const { WatchPreview, mountWatchPreview } = await import("/index.js")
+        // an empty chart on plain grey, where only the watermark's white outline is lighter than 190
+        const grey = document.createElement("canvas")
+        grey.width = grey.height = 8
+        const paint = grey.getContext("2d")
+        paint.fillStyle = "#808080"
+        paint.fillRect(0, 0, 8, 8)
+        const json = data => new Blob([JSON.stringify(data)])
         const source = {
-            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
-            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+            watch: json({ nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [], skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] } }),
+            level: json({ entities: [] }),
+            configuration: new Uint8Array(),
+            background: await new Promise(resolve => grey.toBlob(resolve)),
+            runtime: { duration: 2 },
         }
-        // pixels lit by the white text in the bottom corners of the frame at 4 seconds, which the stage's colors never are
-        const corners = async blob => {
+        // white pixels along the bottom-left corner, in the lowest line's rows and the rows above them, and far to the right
+        const lit = async blob => {
             const element = document.createElement("video")
             element.muted = true
             element.src = URL.createObjectURL(blob)
             await new Promise(resolve => { element.onloadeddata = resolve; element.onerror = resolve })
-            element.currentTime = 4
+            element.currentTime = 1
             await new Promise(resolve => { element.onseeked = resolve; setTimeout(resolve, 2000) })
-            const still = new OffscreenCanvas(854, 480)
-            const context = still.getContext("2d")
+            const context = new OffscreenCanvas(854, 480).getContext("2d")
             context.drawImage(element, 0, 0)
-            const white = x => {
-                const data = context.getImageData(x, 430, 254, 50).data
+            const white = (x, y, height) => {
+                const data = context.getImageData(x, y, 254, height).data
                 let count = 0
                 for (let i = 0; i < data.length; i += 4) {
-                    if (Math.min(data[i], data[i + 1], data[i + 2]) > 200) count++
+                    if (Math.min(data[i], data[i + 1], data[i + 2]) > 190) count++
                 }
                 return count
             }
-            return { stamped: white(0), clear: white(600) }
+            return { bottom: white(0, 457, 15), above: white(0, 438, 17), right: white(600, 438, 34) }
         }
         const container = document.createElement("div")
         container.style.cssText = "width:480px;height:270px"
         document.body.replaceChildren(container)
         const mounted = await mountWatchPreview(container, source, { controls: false })
-        const worker = await corners((await mounted.exportVideo({ height: 480, fps: 30 })).blob)
+        const worker = await lit((await mounted.exportVideo({ height: 480, fps: 30, audio: false })).blob)
+        const line = await lit((await mounted.exportVideo({ height: 480, fps: 30, audio: false, watermarkLine: "Chart by\nsomeone" })).blob)
         mounted.dispose()
         const canvas = document.createElement("canvas")
         canvas.style.cssText = "width:480px;height:270px"
         document.body.append(canvas)
         const inline = await WatchPreview.create(canvas, source, { worker: false })
-        const onPage = await corners((await inline.exportVideo({ height: 480, fps: 30 })).blob)
+        const onPage = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false })).blob)
+        const pageLine = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false, watermarkLine: "Chart by someone" })).blob)
         inline.dispose()
-        return { worker, onPage }
+        return { worker, onPage, line, pageLine }
     })
-    for (const corners of [result.worker, result.onPage]) {
-        expect(corners.stamped).toBeGreaterThan(40)
-        expect(corners.clear).toBeLessThan(corners.stamped / 4)
+    for (const corner of Object.values(result)) {
+        expect(corner.bottom).toBeGreaterThan(40)
+        expect(corner.right).toBe(0)
     }
+    // the caller's line takes the bottom, and moves the watermark up
+    for (const corner of [result.worker, result.onPage]) expect(corner.above).toBe(0)
+    for (const corner of [result.line, result.pageLine]) expect(corner.above).toBeGreaterThan(40)
 })
 
 test("jumps 5 seconds with the arrow keys and with double taps on either half of the picture", async ({ browser }) => {
