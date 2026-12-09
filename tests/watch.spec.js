@@ -478,6 +478,59 @@ test("loads cross-origin signed URLs and authenticated requests alongside suppli
     expect(result.error).toBe("Could not load resource (HTTP 403)")
 })
 
+test("shares parallel updates between workers with the frames of a single runtime", async ({ page }) => {
+    await page.addInitScript(() => {
+        window.workers = 0
+        const Base = window.Worker
+        window.Worker = class extends Base {
+            constructor(...args) {
+                if (window.refuseWorkers) throw new Error("Workers are off")
+                super(...args)
+                window.workers++
+            }
+        }
+    })
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const canvas = document.querySelector("canvas")
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        // frames one after another, so what each frame's parallel updates wrote carries into the next
+        async function frames(parallel, worker) {
+            const before = window.workers
+            const player = await WatchPreview.create(canvas, { ...source, runtime: { parallel } }, worker ? {} : { worker: false })
+            const created = window.workers - before
+            let draws
+            player.addEventListener("frame", ({ detail }) => { draws = JSON.stringify(detail.draws) })
+            const seen = []
+            for (let time = 0; time < 4; time += 0.25) {
+                await player.seek(time)
+                seen.push(draws)
+            }
+            player.dispose()
+            return { seen, created }
+        }
+        const single = await frames(false, false)
+        const shared = await frames(3, false)
+        const inWorker = await frames(2, true)
+        window.refuseWorkers = true
+        const refused = await frames(3, false)
+        window.refuseWorkers = false
+        return { single, shared, inWorker, refused }
+    })
+    expect(result.single.created).toBe(0)
+    expect(result.shared.created).toBe(2)
+    expect(result.shared.seen).toEqual(result.single.seen)
+    expect(result.inWorker.seen).toEqual(result.single.seen)
+    // with no workers to share with, the runtime runs every parallel update itself
+    expect(result.refused.created).toBe(0)
+    expect(result.refused.seen).toEqual(result.single.seen)
+    expect(result.single.seen.filter(draws => draws && draws !== "[]").length).toBeGreaterThan(8)
+})
+
 test("reports load progress and renders without a worker", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {

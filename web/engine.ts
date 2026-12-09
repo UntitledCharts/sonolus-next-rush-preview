@@ -1,6 +1,7 @@
 import { vm } from "./assets.js"
 import { context2d } from "./canvas.js"
 import { FrameData } from "./frame.js"
+import { frameBytes, setAspect, setOptions, shareParallel, stopSharing } from "./parallel.js"
 import type { Stamp } from "./graphics.js"
 import type { BackgroundConfiguration, BackgroundData, BackgroundLayout } from "./background.js"
 import type { Bridge } from "./assets.js"
@@ -137,6 +138,7 @@ const backdrop = (view: View): Transferable[] => view.backdrop ? [view.backdrop]
 const idleBridges: Bridge[] = []
 
 export function keepBridge(bridge: Bridge) {
+    stopSharing(bridge)
     idleBridges.unshift(bridge)
     idleBridges.length = Math.min(idleBridges.length, 1)
 }
@@ -145,6 +147,7 @@ export function keepBridge(bridge: Bridge) {
 export async function startEngine(files: EngineFiles, progress: (value: number) => void,
     instance: Bridge | "pool" | "new" = "pool") {
     const kept = instance === "pool" ? takeBridge(files.wasm) : instance === "new" ? null : instance
+    if (kept) stopSharing(kept)
     const bridge = kept ?? await vm(files.wasm, progress)
     bridge.onProgress(progress)
     const skin = atlas<AtlasData>(bridge, files.skin, "sprites")
@@ -170,6 +173,8 @@ export async function startEngine(files: EngineFiles, progress: (value: number) 
     const configuration = files.configuration.length ? bridge.json<EngineConfiguration>(files.configuration) : {}
     // the engine's callbacks are compiled while the first frames are interpreted
     if (files.runtime?.jit !== false) void bridge.compile().catch(() => false)
+    // workers that share the parallel updates read the chart before the first frame, or none share them
+    await shareParallel(bridge, files)
     const result: EngineLoad = { metadata, configuration, skin, particle, background, clips }
     return { bridge, result }
 }
@@ -185,29 +190,40 @@ export function inlineEngine(reuse = true): Engine {
         if (!bridge) throw new Error("No Watch session loaded")
         return bridge
     }
+    // a frame shared with workers waits for them, and nothing else may change the runtime meanwhile
+    let queue: Promise<unknown> = Promise.resolve()
+    const queued = <T>(run: () => T | Promise<T>) => {
+        const next = queue.then(run)
+        queue = next.catch(() => {})
+        return next
+    }
     return {
-        async load(files, progress) {
-            const started = await startEngine(files, progress, reuse ? "pool" : "new")
-            bridge = started.bridge
-            return started.result
+        load(files, progress) {
+            return queued(async () => {
+                const started = await startEngine(files, progress, reuse ? "pool" : "new")
+                bridge = started.bridge
+                return started.result
+            })
         },
-        async setOptions(options) {
-            return loaded().setOptions(options)
+        setOptions(options) {
+            return queued(() => setOptions(loaded(), options))
         },
-        async setAspect(aspect) {
-            return loaded().setAspect(aspect)
+        setAspect(aspect) {
+            return queued(() => setAspect(loaded(), aspect))
         },
-        async setTouches(settings) {
-            return loaded().setTouches(settings)
+        setTouches(settings) {
+            return queued(() => loaded().setTouches(settings))
         },
-        async frame(time, seek) {
-            return loaded().frame(time, seek)
+        frame(time, seek) {
+            return queued(async () => FrameData.from(await frameBytes(loaded(), time, seek)))
         },
         concurrent: false,
         dispose() {
             if (bridge && reuse) {
                 bridge.onProgress(() => {})
                 keepBridge(bridge)
+            } else if (bridge) {
+                stopSharing(bridge)
             }
             bridge = null
         },

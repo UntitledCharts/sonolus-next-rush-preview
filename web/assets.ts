@@ -2,7 +2,7 @@ import { FrameData } from "./frame.js"
 import type { EngineMetadata, EngineOptions, ResourceSource, TapIndicators, TextureImage, WatchTouch } from "./types.js"
 
 type Operation = "load" | "load_replay" | "set_options" | "set_aspect" | "set_touches" | "frame_binary" | "decode_json" | "zip_file"
-    | "jit_module" | "jit_attach"
+    | "jit_module" | "jit_attach" | "set_parallel" | "frame_share" | "merge_shares"
 
 // the runtime's functions compiled callbacks call
 const jitImports = ["jit_read", "jit_write", "jit_access", "jit_memory", "jit_eager", "jit_binary", "jit_spawn"] as const
@@ -111,6 +111,13 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
         setAspect: (aspect: number) => call("set_aspect", [aspect], [], parse<EngineMetadata>),
         frame: (time: number, seek: boolean) => call("frame_binary", [time, Number(seek)], [], bytes => FrameData.from(bytes.slice())),
         frameBytes: (time: number, seek: boolean) => call("frame_binary", [time, Number(seek)], [], bytes => bytes.slice()),
+        /** Runs share `index` of `count` of the parallel updates, or all of them with a count of 1. */
+        setParallel: (index: number, count: number) => call("set_parallel", [index, count], [], () => null),
+        /** Works out a frame with this runtime's share of the parallel updates, and returns what the share did. */
+        frameShare: (time: number, seek: boolean) => call("frame_share", [time, Number(seek)], [], bytes => bytes.slice()),
+        /** Takes in the other shares of the frame; with `finish`, returns the frame as `frameBytes` does. */
+        mergeShares: (shares: Uint8Array, finish: boolean) =>
+            call("merge_shares", [Number(finish)], [shares], bytes => bytes.slice()),
         json: <T>(data: Uint8Array) => call("decode_json", [], [data], parse<T>),
         clip: (archive: Uint8Array, filename: string) => call("zip_file", [], [archive, encoder.encode(filename)], bytes => bytes.slice()),
         module,

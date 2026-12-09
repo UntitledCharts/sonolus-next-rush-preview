@@ -123,6 +123,13 @@ export interface PreviewSource {
          * Defaults to true.
          */
         jit?: boolean
+        /**
+         * Share each frame's parallel updates out between workers that each hold the chart, which plays dense
+         * charts faster on devices with cores to spare. `true` picks how many from the device's cores and memory;
+         * a number is how many to use, the engine's own worker included, up to 8. Needs no cross-origin isolation
+         * headers. Defaults to false.
+         */
+        parallel?: boolean | number
         overrideReplay?: boolean
         duration?: number
         audioOffset?: number
