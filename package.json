@@ -1,6 +1,6 @@
 {
   "name": "@untitledcharts/sonolus-next-rush-preview",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "type": "module",
   "exports": {
     ".": {
@@ -14,7 +14,9 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc && cargo build --locked --release --target wasm32-unknown-unknown && wasm-opt -O4 target/wasm32-unknown-unknown/release/sonolus_next_rush_preview.wasm -o dist/sonolus_next_rush_preview.wasm",
+    "build": "tsc && npm run build:wasm && npm run build:threads",
+    "build:wasm": "cargo build --locked --release --target wasm32-unknown-unknown && wasm-opt -O4 target/wasm32-unknown-unknown/release/sonolus_next_rush_preview.wasm -o dist/sonolus_next_rush_preview.wasm",
+    "build:threads": "cargo +nightly-2026-12-09 build --locked --release --target wasm32-unknown-unknown -Z build-std=std,panic_abort --target-dir target/threads --config \"target.wasm32-unknown-unknown.rustflags=['-C','target-feature=+atomics,+bulk-memory,+mutable-globals','-C','link-arg=--shared-memory','-C','link-arg=--import-memory','-C','link-arg=--max-memory=2147483648','-C','link-arg=--export=__wasm_init_tls','-C','link-arg=--export=__tls_size','-C','link-arg=--export=__tls_align','-C','link-arg=--export=__stack_pointer','-C','link-arg=--export-table','-C','link-arg=--growable-table']\" && wasm-opt -O4 target/threads/wasm32-unknown-unknown/release/sonolus_next_rush_preview.wasm -o dist/sonolus_next_rush_preview.threads.wasm",
     "test": "playwright test",
     "check": "cargo fmt --check && cargo clippy --locked --all-targets --target wasm32-unknown-unknown -- -D warnings && npm run build && npm test",
     "prepack": "npm run build",
@@ -25,7 +27,7 @@
     "@playwright/test": "1.61.1",
     "@sonolus/core": "7.15.4",
     "binaryen": "132.0.0",
-    "sonolus-next-rush-engine": "2.19.4",
+    "sonolus-next-rush-engine": "2.19.6",
     "typescript": "5.9.3"
   }
 }

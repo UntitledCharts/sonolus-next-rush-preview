@@ -1,6 +1,8 @@
 import { vm } from "./assets.js"
 import { context2d } from "./canvas.js"
 import { FrameData } from "./frame.js"
+import { frameBytes, setAspect, setOptions, shareCount, shareParallel, stopSharing, threadsAvailable } from "./parallel.js"
+import type { ParallelInfo } from "./parallel.js"
 import type { Stamp } from "./graphics.js"
 import type { BackgroundConfiguration, BackgroundData, BackgroundLayout } from "./background.js"
 import type { Bridge } from "./assets.js"
@@ -9,6 +11,8 @@ import type { Atlas, AtlasData, AudioEvent, EngineConfiguration, EngineMetadata,
 
 export interface EngineFiles {
     wasm: WebAssembly.Module
+    /** The runtime built for threads, for a cross-origin isolated page that shares out parallel updates. */
+    threads?: WebAssembly.Module | null
     watch: Uint8Array
     level: Uint8Array<ArrayBuffer>
     replay?: { data: Uint8Array<ArrayBuffer>; configuration: Uint8Array; name?: string }
@@ -29,6 +33,7 @@ export interface EngineClip {
 
 export interface EngineLoad {
     metadata: EngineMetadata
+    parallel: ParallelInfo
     configuration: EngineConfiguration
     skin: AtlasData | null
     particle: ParticleAtlasData | null
@@ -137,6 +142,7 @@ const backdrop = (view: View): Transferable[] => view.backdrop ? [view.backdrop]
 const idleBridges: Bridge[] = []
 
 export function keepBridge(bridge: Bridge) {
+    stopSharing(bridge)
     idleBridges.unshift(bridge)
     idleBridges.length = Math.min(idleBridges.length, 1)
 }
@@ -144,8 +150,20 @@ export function keepBridge(bridge: Bridge) {
 /** Loads a chart into `instance`, a kept instance when "pool" finds one, or a new instance. */
 export async function startEngine(files: EngineFiles, progress: (value: number) => void,
     instance: Bridge | "pool" | "new" = "pool") {
-    const kept = instance === "pool" ? takeBridge(files.wasm) : instance === "new" ? null : instance
-    const bridge = kept ?? await vm(files.wasm, progress)
+    // a cross-origin isolated page runs the build for threads, on memory its threads share
+    let memory: WebAssembly.Memory | undefined
+    if (files.threads && shareCount(files.runtime?.parallel) > 1 && threadsAvailable()) {
+        try {
+            memory = new WebAssembly.Memory({ initial: 64, maximum: 32768, shared: true })
+        } catch {
+            // a device that cannot set aside room for shared memory runs the usual build
+        }
+    }
+    const module = memory && files.threads ? files.threads : files.wasm
+    const pooled = instance === "pool" ? takeBridge(module) : instance === "new" ? null : instance
+    if (pooled) stopSharing(pooled)
+    const kept = pooled?.module === module ? pooled : null
+    const bridge = kept ?? await vm(module, progress, kept ? undefined : memory)
     bridge.onProgress(progress)
     const skin = atlas<AtlasData>(bridge, files.skin, "sprites")
     const particle = atlas<ParticleAtlasData>(bridge, files.particle, "effects")
@@ -170,7 +188,9 @@ export async function startEngine(files: EngineFiles, progress: (value: number) 
     const configuration = files.configuration.length ? bridge.json<EngineConfiguration>(files.configuration) : {}
     // the engine's callbacks are compiled while the first frames are interpreted
     if (files.runtime?.jit !== false) void bridge.compile().catch(() => false)
-    const result: EngineLoad = { metadata, configuration, skin, particle, background, clips }
+    // workers that share the parallel updates read the chart before the first frame, or none share them
+    const parallel = await shareParallel(bridge, files)
+    const result: EngineLoad = { metadata, parallel, configuration, skin, particle, background, clips }
     return { bridge, result }
 }
 
@@ -185,29 +205,40 @@ export function inlineEngine(reuse = true): Engine {
         if (!bridge) throw new Error("No Watch session loaded")
         return bridge
     }
+    // a frame shared with workers waits for them, and nothing else may change the runtime meanwhile
+    let queue: Promise<unknown> = Promise.resolve()
+    const queued = <T>(run: () => T | Promise<T>) => {
+        const next = queue.then(run)
+        queue = next.catch(() => {})
+        return next
+    }
     return {
-        async load(files, progress) {
-            const started = await startEngine(files, progress, reuse ? "pool" : "new")
-            bridge = started.bridge
-            return started.result
+        load(files, progress) {
+            return queued(async () => {
+                const started = await startEngine(files, progress, reuse ? "pool" : "new")
+                bridge = started.bridge
+                return started.result
+            })
         },
-        async setOptions(options) {
-            return loaded().setOptions(options)
+        setOptions(options) {
+            return queued(() => setOptions(loaded(), options))
         },
-        async setAspect(aspect) {
-            return loaded().setAspect(aspect)
+        setAspect(aspect) {
+            return queued(() => setAspect(loaded(), aspect))
         },
-        async setTouches(settings) {
-            return loaded().setTouches(settings)
+        setTouches(settings) {
+            return queued(() => loaded().setTouches(settings))
         },
-        async frame(time, seek) {
-            return loaded().frame(time, seek)
+        frame(time, seek) {
+            return queued(async () => FrameData.from(await frameBytes(loaded(), time, seek)))
         },
         concurrent: false,
         dispose() {
             if (bridge && reuse) {
                 bridge.onProgress(() => {})
                 keepBridge(bridge)
+            } else if (bridge) {
+                stopSharing(bridge)
             }
             bridge = null
         },

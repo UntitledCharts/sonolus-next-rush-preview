@@ -117,12 +117,24 @@ export interface PreviewSource {
     /** A music video shown in place of the background. */
     mv?: MvSource | null
     wasm?: ResourceSource
+    /**
+     * The runtime built for threads, which a cross-origin isolated page uses with `runtime.parallel`. Defaults
+     * to the one next to this module.
+     */
+    wasmThreads?: ResourceSource
     runtime?: {
         /**
          * Compile the engine's callbacks to WebAssembly once it loads, which plays dense charts far faster.
          * Defaults to true.
          */
         jit?: boolean
+        /**
+         * Share each frame's parallel updates out between workers that each hold the chart, which plays dense
+         * charts faster on devices with cores to spare. `true` picks how many from the device's cores and memory;
+         * a number is how many to use, the engine's own worker included, up to 8. Needs no cross-origin isolation
+         * headers. Defaults to false.
+         */
+        parallel?: boolean | number
         overrideReplay?: boolean
         duration?: number
         audioOffset?: number

@@ -1,3 +1,5 @@
+// the threaded build, on nightly Rust, waits and wakes threads with WebAssembly atomics
+#![cfg_attr(target_feature = "atomics", feature(stdarch_wasm_atomic_wait))]
 mod data;
 mod math;
 mod particle;
@@ -192,6 +194,53 @@ mod web {
         let mut out = OUTPUT.take();
         let result = runtime(|r| {
             r.frame(time, seek != 0)?.encode(&mut out);
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                OUTPUT.set(out);
+                1
+            }
+            Err(error) => output(Err(error)),
+        }
+    }
+
+    /// Runs parallel updates on `count` threads that share this runtime's memory, its own included.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_threads(count: u32) -> i32 {
+        output(runtime(|r| r.set_threads(count).map(|()| Vec::new())))
+    }
+
+    /// On a thread the page started on the runtime's memory: runs parallel updates for as long as it lives.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn thread_run() {
+        crate::runtime::thread_run();
+    }
+
+    /// Has this runtime run share `index` of `count` of the parallel updates, or all of them with a count of 1.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_parallel(index: u32, count: u32) -> i32 {
+        output(runtime(|r| {
+            r.set_parallel(index, count).map(|()| Vec::new())
+        }))
+    }
+
+    /// Works out a frame with this runtime's share of the parallel updates, returning what the share did.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn frame_share(time: f32, seek: i32) -> i32 {
+        output(runtime(|r| r.frame_share(time, seek != 0)))
+    }
+
+    /// Takes in the other shares of the frame `frame_share` started. With `finish`, returns the frame as
+    /// `frame_binary` does; otherwise nothing.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn merge_shares(finish: i32, ptr: *const u8, len: usize) -> i32 {
+        let mut out = OUTPUT.take();
+        out.clear();
+        let result = runtime(|r| {
+            if let Some(frame) = r.merge_shares(bytes(ptr, len), finish != 0)? {
+                frame.encode(&mut out);
+            }
             Ok(())
         });
         match result {

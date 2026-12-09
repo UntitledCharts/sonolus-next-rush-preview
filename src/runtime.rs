@@ -11,6 +11,11 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::{cell::RefCell, rc::Rc};
 
+mod parallel;
+mod threads;
+#[cfg(target_arch = "wasm32")]
+pub use threads::thread_run;
+
 pub(crate) const OPTION_BLOCK: i32 = 2002;
 pub(crate) const TEMPORARY_BLOCK: i32 = 10000;
 const MAX_ENTITIES: usize = 1_000_000;
@@ -54,7 +59,7 @@ impl Phase {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Draw {
     pub sprite: usize,
     pub quad: [f32; 8],
@@ -73,9 +78,12 @@ pub struct Audio {
     pub time: f32,
     pub distance: f32,
     pub handle: f32,
+    // the entity that played it, plus one
+    #[serde(skip)]
+    entity: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Particle {
     pub op: &'static str,
     pub effect: usize,
@@ -83,6 +91,9 @@ pub struct Particle {
     pub quad: [f32; 8],
     pub duration: f32,
     pub looped: bool,
+    // the entity that sent it, plus one
+    #[serde(skip)]
+    entity: usize,
 }
 
 #[derive(Serialize)]
@@ -326,6 +337,10 @@ pub(crate) struct State {
     pub(crate) jit_args: [f32; 32],
     pub(crate) jit_steps: i32,
     pub(crate) jit_status: i32,
+    // while this runtime runs its share of the parallel updates: which share it is and the handles it took
+    slicing: Option<parallel::Slicing>,
+    // on a thread running parallel updates alongside others: handles come from counters they share
+    shared_handles: bool,
     // where each block of JIT_BLOCKS is, for compiled callbacks to read in place, and whether those that are not
     // the entity's are up to date
     jit_blocks: [[u32; 2]; JIT_BLOCKS.len()],
@@ -335,6 +350,8 @@ pub(crate) struct State {
 
 // the temporary memory of a callback, in values
 const TEMPORARY_LENGTH: usize = 4096;
+// particle handles go from 1 up to this and around again
+const PARTICLE_HANDLES: u64 = 16_777_215;
 
 /// The blocks compiled callbacks read in place, being where callbacks read the most. Their storage stays where
 /// it is once loaded; which entity's memory the 4000s are changes with each callback.
@@ -371,6 +388,7 @@ impl State {
             temporary_length: TEMPORARY_LENGTH as u32,
             temporary_end: std::mem::offset_of!(State, temp_end) as u32,
             blocks: std::mem::offset_of!(State, jit_blocks) as u32,
+            shared: threads::SUPPORTED,
         }
     }
 
@@ -505,10 +523,22 @@ impl State {
         if start >= end {
             return;
         }
-        let values: Vec<_> = (start..end)
-            .map(|i| self.read(src, si.saturating_add(i.saturating_sub(di))))
-            .collect();
-        self.writable(dst)[start as usize..end as usize].copy_from_slice(&values);
+        // every value is read before any is written, as the blocks may overlap; most copies are small enough
+        // not to need the heap, which threads would wait on each other for
+        let read = |state: &Self, i: i64| state.read(src, si.saturating_add(i.saturating_sub(di)));
+        let length = (end - start) as usize;
+        let mut small = [0.0; 64];
+        let mut large = Vec::new();
+        let values = if length <= small.len() {
+            for (value, i) in small.iter_mut().zip(start..end) {
+                *value = read(self, i);
+            }
+            &small[..length]
+        } else {
+            large.extend((start..end).map(|i| read(self, i)));
+            &large[..]
+        };
+        self.writable(dst)[start as usize..end as usize].copy_from_slice(values);
         if dst == TEMPORARY_BLOCK {
             self.temp_end = self.temp_end.max(end as usize);
         }
@@ -524,6 +554,35 @@ impl State {
         }
         self.pending.push((archetype, memory));
         Ok(())
+    }
+
+    fn next_audio_handle(&mut self) -> f32 {
+        if self.shared_handles {
+            return threads::next_audio_handle();
+        }
+        if let Some(slicing) = &mut self.slicing {
+            // a share of the parallel updates takes every count-th handle after those taken before them
+            let handle =
+                slicing.audio_base + 1 + slicing.index + slicing.count * slicing.audio_allocs;
+            slicing.audio_allocs += 1;
+            return handle as f32;
+        }
+        self.audio_handle += 1;
+        self.audio_handle as f32
+    }
+
+    fn next_particle_handle(&mut self) -> f32 {
+        if self.shared_handles {
+            return threads::next_particle_handle();
+        }
+        if let Some(slicing) = &mut self.slicing {
+            let taken = u64::from(slicing.index)
+                + u64::from(slicing.count) * u64::from(slicing.particle_allocs);
+            slicing.particle_allocs += 1;
+            return ((u64::from(slicing.particle_base) + taken) % PARTICLE_HANDLES + 1) as f32;
+        }
+        self.particle_handle = self.particle_handle % PARTICLE_HANDLES as u32 + 1;
+        self.particle_handle as f32
     }
 
     pub fn random(&mut self) -> f32 {
@@ -597,8 +656,7 @@ impl State {
                 return 0.0;
             };
             let handle = if op == "loop" {
-                self.audio_handle += 1;
-                self.audio_handle as f32
+                self.next_audio_handle()
             } else {
                 0.0
             };
@@ -611,6 +669,7 @@ impl State {
                 time,
                 distance,
                 handle,
+                entity: self.entity.map_or(0, |i| i + 1),
             });
         }
         if op == "loop" { handle } else { 0.0 }
@@ -623,8 +682,7 @@ impl State {
         if self.particles.len() >= 8192 || a[1..11].iter().any(|v| !v.is_finite()) || a[9] <= 0.0 {
             return 0.0;
         }
-        self.particle_handle = self.particle_handle % 16_777_215 + 1;
-        let handle = self.particle_handle as f32;
+        let handle = self.next_particle_handle();
         self.particles.push(Particle {
             op: "spawn",
             effect,
@@ -632,6 +690,7 @@ impl State {
             quad: a[1..9].try_into().unwrap(),
             duration: a[9],
             looped: a[10] != 0.0,
+            entity: self.entity.map_or(0, |i| i + 1),
         });
         handle
     }
@@ -645,6 +704,7 @@ impl State {
                 quad: quad.try_into().unwrap(),
                 duration: 0.0,
                 looped: false,
+                entity: self.entity.map_or(0, |i| i + 1),
             });
         }
     }
@@ -658,6 +718,7 @@ impl State {
                 quad: [0.0; 8],
                 duration: 0.0,
                 looped: false,
+                entity: self.entity.map_or(0, |i| i + 1),
             });
         }
     }
@@ -737,6 +798,11 @@ pub struct Runtime {
     touch_settings: TouchSettings,
     touch_scale: [f32; 2],
     touch_draws: Vec<TouchDraw>,
+    // which share of the parallel updates this runtime runs, of how many, and the frame waiting for the others
+    share: Option<(u32, u32)>,
+    // how many threads run the parallel updates, this one included
+    threads: u32,
+    share_frame: Option<parallel::ShareFrame>,
 }
 
 #[derive(Serialize)]
@@ -918,6 +984,8 @@ impl Runtime {
             jit_args: [0.0; 32],
             jit_steps: 0,
             jit_status: 0,
+            slicing: None,
+            shared_handles: false,
             jit_blocks: [[0; 2]; JIT_BLOCKS.len()],
             jit_blocks_fresh: false,
             jit_blocks_at: 0,
@@ -965,6 +1033,9 @@ impl Runtime {
             recorded_options,
             spawn_ranges: Vec::new(),
             active_entities: Vec::new(),
+            share: None,
+            threads: 1,
+            share_frame: None,
             particle_system: None,
             touch_settings: TouchSettings::default(),
             touch_scale: [1.0, 1.0],
@@ -1488,6 +1559,13 @@ impl Runtime {
     }
 
     pub fn frame(&mut self, time: f32, seek: bool) -> Result<Frame<'_>> {
+        let skip = self.frame_start(time, seek, false)?;
+        Ok(self.frame_finish(time, skip))
+    }
+
+    // everything of a frame up to drawing it, the parallel updates only this runtime's share of them where
+    // `shared`; whether it skipped ahead
+    fn frame_start(&mut self, time: f32, seek: bool, shared: bool) -> Result<bool> {
         if !time.is_finite() {
             return Err("Preview time must be finite".into());
         }
@@ -1546,7 +1624,17 @@ impl Runtime {
         self.active_entities.clone_from(&active);
         self.run_phase(Phase::Initialize, entering)?;
         self.run_phase(Phase::Sequential, active.iter().copied())?;
-        self.run_phase(Phase::Parallel, active)?;
+        if shared {
+            self.run_share(&active, time, skip)?;
+        } else if self.threaded() {
+            self.run_threads(&active)?;
+        } else {
+            self.run_phase(Phase::Parallel, active)?;
+        }
+        Ok(skip)
+    }
+
+    fn frame_finish(&mut self, time: f32, skip: bool) -> Frame<'_> {
         self.state.draws.sort_by(|a, b| {
             a.z.iter()
                 .zip(&b.z)
@@ -1559,7 +1647,7 @@ impl Runtime {
         let particle_draws = self.particle_system.as_mut().map_or(&[][..], |system| {
             system.frame(time, skip, &self.state.particles)
         });
-        Ok(Frame {
+        Frame {
             draws: &self.state.draws,
             particles: &self.state.particles,
             particle_draws,
@@ -1569,6 +1657,6 @@ impl Runtime {
             background: self.state.block(1004),
             projective: self.projective,
             touches: &self.touch_draws,
-        })
+        }
     }
 }

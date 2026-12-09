@@ -2,6 +2,8 @@ import { bitmap, compile, read } from "./assets.js"
 import { decodeAudio, loadAudio } from "./audio.js"
 import type { Sound } from "./audio.js"
 import { inlineEngine, takeWorker, workerEngine } from "./engine.js"
+import { shareCount } from "./parallel.js"
+import type { ParallelInfo } from "./parallel.js"
 import type { Engine, ExportedFrame, View } from "./engine.js"
 import { Graphics, graphicsContext } from "./graphics.js"
 import { languageOf, observeLanguage, translator } from "./localization.js"
@@ -21,6 +23,7 @@ import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, 
 export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, MvSource, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
 export type { ExportedVideo, ExportVideoOptions } from "./export.js"
 export type { FfmpegSource } from "./ffmpeg.js"
+export type { ParallelInfo } from "./parallel.js"
 export { exportHeights, exportSize, exportSupported } from "./export.js"
 export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
 export { translateEngineText } from "./localization.js"
@@ -39,6 +42,7 @@ export const defaultOptionModes: Readonly<Record<string, OptionMode>> = {
     "Auto Judgment Display": "watch",
 }
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
+const defaultThreadsWasm = new URL("./sonolus_next_rush_preview.threads.wasm", import.meta.url)
 
 // Whether the engine's worker can draw on this canvas: it must have a context the worker can create
 // offscreen, and every texture must be a bitmap it can be handed.
@@ -116,6 +120,9 @@ export class WatchPreview extends EventTarget {
             player.aspect = player.pixelWidth / player.pixelHeight
             const engineReady = Promise.all([
                 compile(source.wasm ?? defaultWasm),
+                // threads share the runtime's memory only in the engine's worker of a cross-origin isolated page
+                instance && globalThis.crossOriginIsolated === true && shareCount(source.runtime?.parallel) > 1
+                    ? compile(source.wasmThreads ?? defaultThreadsWasm).catch(() => null) : null,
                 read(source.watch), read(source.level, instance !== null), read(source.configuration), read(source.rom),
                 source.skin ? read(source.skin.data) : null,
                 source.particle ? read(source.particle.data) : null,
@@ -124,11 +131,11 @@ export class WatchPreview extends EventTarget {
                 background?.data === undefined ? null : read(background.data),
                 background?.configuration === undefined ? null : read(background.configuration),
                 replayResources(source.replay, instance !== null),
-            ]).then(([wasm, watch, level, configuration, rom, skin, particle, effectData, effectAudio,
+            ]).then(([wasm, threads, watch, level, configuration, rom, skin, particle, effectData, effectAudio,
                 backgroundData, backgroundConfiguration, replay]) => {
                 if (player.disposed) throw new Error("The preview was disposed")
                 return engine.load({
-                    wasm, watch, level, configuration, rom, skin, particle, replay,
+                    wasm, threads, watch, level, configuration, rom, skin, particle, replay,
                     effect: effectData && effectAudio ? { data: effectData, audio: effectAudio } : null,
                     background: backgroundData || backgroundConfiguration
                         ? { data: backgroundData, configuration: backgroundConfiguration } : undefined,
@@ -178,6 +185,7 @@ export class WatchPreview extends EventTarget {
                 option.name, loaded.metadata.replayOptions?.[i] ?? player.userOptions[option.name],
             ]))
             player.configure(loaded.metadata)
+            player.parallelInfo = loaded.parallel
             player.replayed = loaded.metadata.replayOptions !== undefined
             player.touchesRecorded = loaded.metadata.touches === true
             if (player.touchesRecorded) await engine.setTouches(indicators)
@@ -205,6 +213,7 @@ export class WatchPreview extends EventTarget {
     private userOptions: Record<string, number> = {}
     private recorded: Record<string, number> | null = null
     private overrideReplay = false
+    private parallelInfo: ParallelInfo = { mode: "off", workers: 1 }
     private rememberOverride = true
     // whether the engine's worker draws on the canvas, and the largest size it can draw
     private remote = false
@@ -299,6 +308,10 @@ export class WatchPreview extends EventTarget {
         this.sfxLevel = volume(value)
         if (this.audio) this.audio.sfxGain.gain.value = this.sfxLevel
         this.dispatchEvent(new Event("volumechange"))
+    }
+    /** How the chart's parallel updates run, as `source.runtime.parallel` and the browser allowed. */
+    get parallel(): Readonly<ParallelInfo> {
+        return this.parallelInfo
     }
     get engineOptions(): Readonly<NonNullable<EngineConfiguration["options"]>> {
         return this.engineConfiguration.options ?? []
