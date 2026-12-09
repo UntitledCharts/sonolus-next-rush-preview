@@ -25,7 +25,7 @@
     "@playwright/test": "1.61.1",
     "@sonolus/core": "7.15.4",
     "binaryen": "132.0.0",
-    "sonolus-next-rush-engine": "2.19.4",
+    "sonolus-next-rush-engine": "2.19.5",
     "typescript": "5.9.3"
   }
 }
