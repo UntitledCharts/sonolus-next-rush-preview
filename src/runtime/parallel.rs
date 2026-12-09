@@ -65,7 +65,7 @@ pub(super) struct ShareFrame {
 
 // the random numbers of a share: the first share goes on from where they were, the others from streams of
 // their own
-fn random_stream(state: u32, index: u32) -> u32 {
+pub(super) fn random_stream(state: u32, index: u32) -> u32 {
     let mixed = state ^ index.wrapping_mul(0x9e37_79b9);
     if mixed == 0 { 0x8914_3a9d } else { mixed }
 }

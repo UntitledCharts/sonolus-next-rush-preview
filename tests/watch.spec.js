@@ -132,9 +132,16 @@ test.beforeAll(async () => {
         const path = new URL(req.url, "http://localhost").pathname
         function send(type, bytes) {
             res.setHeader("Content-Type", type)
+            // every file may be used by a cross-origin isolated page, and the workers it starts
+            res.setHeader("Cross-Origin-Resource-Policy", "same-origin")
+            res.setHeader("Cross-Origin-Embedder-Policy", "require-corp")
             res.end(bytes)
         }
         if (Object.hasOwn(assets, path)) return send("application/octet-stream", assets[path])
+        if (path === "/isolated") {
+            res.setHeader("Cross-Origin-Opener-Policy", "same-origin")
+            return send("text/html", '<!doctype html><canvas style="display:block;width:480px;height:270px"></canvas>')
+        }
         if (path === "/") return send("text/html", '<!doctype html><canvas style="display:block;width:480px;height:270px"></canvas>')
         if (path === "/level") return send("application/octet-stream", gzipSync(JSON.stringify(chart)))
         if (path === "/skin") return send("application/json", JSON.stringify(skin))
@@ -510,8 +517,9 @@ test("shares parallel updates between workers with the frames of a single runtim
                 await player.seek(time)
                 seen.push(draws)
             }
+            const mode = player.parallel
             player.dispose()
-            return { seen, created }
+            return { seen, created, mode }
         }
         const single = await frames(false, false)
         const shared = await frames(3, false)
@@ -523,12 +531,51 @@ test("shares parallel updates between workers with the frames of a single runtim
     })
     expect(result.single.created).toBe(0)
     expect(result.shared.created).toBe(2)
+    expect(result.shared.mode).toEqual({ mode: "workers", workers: 3 })
+    expect(result.inWorker.mode).toEqual({ mode: "workers", workers: 2 })
+    expect(result.refused.mode).toEqual({ mode: "off", workers: 1 })
     expect(result.shared.seen).toEqual(result.single.seen)
     expect(result.inWorker.seen).toEqual(result.single.seen)
     // with no workers to share with, the runtime runs every parallel update itself
     expect(result.refused.created).toBe(0)
     expect(result.refused.seen).toEqual(result.single.seen)
     expect(result.single.seen.filter(draws => draws && draws !== "[]").length).toBeGreaterThan(8)
+})
+
+test("runs parallel updates on threads sharing the runtime's memory on a cross-origin isolated page", async ({ page }) => {
+    await page.goto(`${base}/isolated`)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const canvas = document.querySelector("canvas")
+        const source = {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }
+        async function frames(parallel) {
+            const player = await WatchPreview.create(canvas, { ...source, runtime: { parallel } }, { reuseEngine: false })
+            let draws
+            player.addEventListener("frame", ({ detail }) => { draws = JSON.stringify(detail.draws) })
+            const seen = []
+            for (let time = 0; time < 4; time += 0.25) {
+                await player.seek(time)
+                seen.push(draws)
+            }
+            return { seen, player }
+        }
+        const single = await frames(false)
+        single.player.dispose()
+        const threaded = await frames(3)
+        return {
+            isolated: crossOriginIsolated, single: single.seen, threaded: threaded.seen,
+            modes: [single.player.parallel, threaded.player.parallel],
+        }
+    })
+    expect(result.isolated).toBe(true)
+    expect(result.modes).toEqual([{ mode: "off", workers: 1 }, { mode: "threads", workers: 3 }])
+    // the engine's worker and the two threads it started
+    expect(page.workers().length).toBeGreaterThanOrEqual(3)
+    expect(result.threaded).toEqual(result.single)
+    expect(result.single.filter(draws => draws && draws !== "[]").length).toBeGreaterThan(8)
 })
 
 test("reports load progress and renders without a worker", async ({ page }) => {

@@ -68,6 +68,8 @@ pub(crate) struct Layout {
     pub temporary_end: u32,
     // where the blocks of `crate::runtime::JIT_BLOCKS` are, as a pointer and a length each
     pub blocks: u32,
+    // whether the runtime's memory is shared between threads, which the module's memory import must say
+    pub shared: bool,
 }
 
 fn uleb(out: &mut Vec<u8>, mut value: u64) {
@@ -1684,12 +1686,12 @@ impl Program {
         if compiled.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        (module_of(&internal, &bodies), compiled)
+        (module_of(&internal, &bodies, layout.shared), compiled)
     }
 }
 
 // the shared functions come first, numbered as the calls to them are, then the callbacks
-fn module_of(internal: &[Vec<u8>], roots: &[Vec<u8>]) -> Vec<u8> {
+fn module_of(internal: &[Vec<u8>], roots: &[Vec<u8>], shared: bool) -> Vec<u8> {
     let functions = roots.len() + internal.len();
     let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     // types: one per import, then every function's (state, program, remaining) -> f32
@@ -1708,7 +1710,12 @@ fn module_of(internal: &[Vec<u8>], roots: &[Vec<u8>]) -> Vec<u8> {
     uleb(&mut imports, IMPORTS.len() as u64 + 1);
     name(&mut imports, "env");
     name(&mut imports, "memory");
-    imports.extend_from_slice(&[0x02, 0x00, 0x00]);
+    if shared {
+        // shared, from no pages up to as many as there can be
+        imports.extend_from_slice(&[0x02, 0x03, 0x00, 0x80, 0x80, 0x04]);
+    } else {
+        imports.extend_from_slice(&[0x02, 0x00, 0x00]);
+    }
     for (i, (field, _, _)) in IMPORTS.iter().enumerate() {
         name(&mut imports, "env");
         name(&mut imports, field);
@@ -1798,7 +1805,10 @@ mod calls {
         d: f32,
         e: f32,
     ) -> f32 {
-        let Some(Op::Memory(mode, address)) = program(p).jit.borrow().ops.get(op as usize).copied()
+        let Some(Op::Memory(mode, address)) = program(p)
+            .jit_ops
+            .get()
+            .and_then(|ops| ops.get(op as usize).copied())
         else {
             return 0.0;
         };
@@ -1808,7 +1818,11 @@ mod calls {
     #[unsafe(no_mangle)]
     pub extern "C" fn jit_eager(s: *mut u8, p: *const u8, op: i32, count: i32) -> f32 {
         let program = program(p);
-        let Some(op) = program.jit.borrow().ops.get(op as usize).copied() else {
+        let Some(op) = program
+            .jit_ops
+            .get()
+            .and_then(|ops| ops.get(op as usize).copied())
+        else {
             return 0.0;
         };
         let state = state(s);

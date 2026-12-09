@@ -1,3 +1,5 @@
+// the threaded build, on nightly Rust, waits and wakes threads with WebAssembly atomics
+#![cfg_attr(target_feature = "atomics", feature(stdarch_wasm_atomic_wait))]
 mod data;
 mod math;
 mod particle;
@@ -201,6 +203,18 @@ mod web {
             }
             Err(error) => output(Err(error)),
         }
+    }
+
+    /// Runs parallel updates on `count` threads that share this runtime's memory, its own included.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_threads(count: u32) -> i32 {
+        output(runtime(|r| r.set_threads(count).map(|()| Vec::new())))
+    }
+
+    /// On a thread the page started on the runtime's memory: runs parallel updates for as long as it lives.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn thread_run() {
+        crate::runtime::thread_run();
     }
 
     /// Has this runtime run share `index` of `count` of the parallel updates, or all of them with a count of 1.

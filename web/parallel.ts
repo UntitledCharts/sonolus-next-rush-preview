@@ -9,9 +9,32 @@ export type ShareRequest =
     | { type: "share"; op: "setOptions"; options: Record<string, number> }
     | { type: "share"; op: "setAspect"; aspect: number }
 
+/** What a worker needs to run parallel updates as a thread on the runtime's shared memory. */
+export interface ThreadRequest {
+    type: "thread"
+    module: WebAssembly.Module
+    memory: WebAssembly.Memory
+    // the top of its stack and its thread-local storage, both in the shared memory
+    stack: number
+    tls: number
+    // the compiled callbacks, which go at the same place of its function table as of the runtime's
+    jit: { module: WebAssembly.Module; base: number } | null
+}
+
+export type ThreadResponse = { type: "thread"; ok: true } | { type: "thread"; ok: false; error: string }
+
 export type ShareResponse =
     | { type: "share"; ok: true; value: Uint8Array<ArrayBuffer> | null }
     | { type: "share"; ok: false; error: string }
+
+/**
+ * How a chart's parallel updates run: on the engine's worker alone, shared with workers that hold copies of
+ * the chart, or on threads sharing the runtime's memory. `workers` counts the engine's own.
+ */
+export interface ParallelInfo {
+    mode: "off" | "workers" | "threads"
+    workers: number
+}
 
 const MAX_SHARES = 8
 // a worker that has not read the chart by then is left out
@@ -197,21 +220,125 @@ class ShareGroup {
     }
 }
 
-const groups = new WeakMap<Bridge, ShareGroup>()
+// each thread's stack, as large as the runtime's own
+const THREAD_STACK = 1 << 20
+// a thread that has not started by then is left out
+const THREAD_TIMEOUT_MS = 30_000
+
+/** Whether parallel updates can run on threads here: in a worker, which may wait, of a cross-origin isolated page. */
+export function threadsAvailable() {
+    return typeof globalThis.crossOriginIsolated === "boolean" && globalThis.crossOriginIsolated
+        && typeof SharedArrayBuffer === "function" && typeof Worker === "function"
+        && typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope === "function"
+}
+
+/** Workers that run parallel updates as threads on the runtime's own memory. */
+class ThreadGroup {
+    readonly active = true
+
+    private constructor(private workers: Worker[], private release: () => void) {}
+
+    /** Starts up to `count - 1` threads for `bridge`, resolving with them once started, or null with none. */
+    static async start(bridge: Bridge, module: WebAssembly.Module, count: number, spawn: () => Worker) {
+        const threads = bridge.threads
+        if (!threads || count < 2) return null
+        const workers: Worker[] = []
+        // the threads' stacks and storage, freed once the threads are stopped
+        const taken: [number, number][] = []
+        const release = () => {
+            for (const [pointer, length] of taken.splice(0)) threads.free(pointer, length)
+        }
+        const started = await Promise.all(Array.from({ length: count - 1 }, async () => {
+            let worker: Worker
+            try {
+                worker = spawn()
+            } catch {
+                return null
+            }
+            workers.push(worker)
+            const stack = threads.alloc(THREAD_STACK)
+            const tls = threads.alloc(threads.tlsSize + threads.tlsAlign)
+            const own: [number, number][] = [[stack, THREAD_STACK], [tls, threads.tlsSize + threads.tlsAlign]]
+            const aligned = Math.ceil(tls / threads.tlsAlign) * threads.tlsAlign
+            const jit = bridge.jit
+            const request: ThreadRequest = {
+                type: "thread", module, memory: threads.memory, stack: (stack + THREAD_STACK) & ~15, tls: aligned,
+                jit: jit && { module: jit.module, base: jit.base },
+            }
+            return new Promise<Worker | null>(resolve => {
+                const timer = setTimeout(() => done(null), THREAD_TIMEOUT_MS)
+                let settled = false
+                const done = (value: Worker | null) => {
+                    if (settled) return
+                    settled = true
+                    clearTimeout(timer)
+                    // a thread that may still be starting could yet write to its stack, which then stays taken
+                    if (value) taken.push(...own)
+                    resolve(value)
+                }
+                worker.addEventListener("message", (event: MessageEvent<ThreadResponse>) =>
+                    done(event.data.ok ? worker : null), { once: true })
+                worker.addEventListener("error", event => {
+                    event.preventDefault()
+                    done(null)
+                }, { once: true })
+                worker.postMessage(request)
+            })
+        }))
+        const running = started.filter((worker): worker is Worker => worker !== null)
+        // a thread that did not start is stopped before the runtime counts on it
+        for (const worker of workers) if (!running.includes(worker)) worker.terminate()
+        if (!running.length) {
+            release()
+            return null
+        }
+        return new ThreadGroup(running, release)
+    }
+
+    get count() {
+        return this.workers.length + 1
+    }
+
+    mirror() {
+        // the threads share the runtime itself, so there is nothing to keep in step
+    }
+
+    close() {
+        // the runtime's thread is not in a frame, so the threads are waiting for the next one
+        for (const worker of this.workers) worker.terminate()
+        this.workers = []
+        this.release()
+    }
+}
+
+const groups = new WeakMap<Bridge, ShareGroup | ThreadGroup>()
 
 /**
  * Starts the workers for the `parallel` setting of `files` and has `bridge`, which has just read the chart and
- * worked out no frame yet, share its parallel updates with them. Where they cannot start, it runs them all.
+ * worked out no frame yet, share its parallel updates with them. A runtime on shared memory runs them on
+ * threads, and otherwise with workers that hold copies of the chart. Where neither can start, it runs them all.
  */
-export async function shareParallel(bridge: Bridge, files: EngineFiles, spawn: () => Worker = shareWorker) {
+export async function shareParallel(bridge: Bridge, files: EngineFiles,
+    spawn: () => Worker = shareWorker): Promise<ParallelInfo> {
     stopSharing(bridge)
+    const off: ParallelInfo = { mode: "off", workers: 1 }
     const count = shareCount(files.runtime?.parallel)
-    if (count < 2) return 1
+    if (count < 2) return off
+    if (bridge.threads && files.threads) {
+        // the threads need the compiled callbacks before they start, at the same place as the runtime's
+        if (files.runtime?.jit !== false) await bridge.compile().catch(() => false)
+        const threads = await ThreadGroup.start(bridge, files.threads, count, spawn)
+        if (threads) {
+            bridge.setThreads(threads.count)
+            groups.set(bridge, threads)
+            return { mode: "threads", workers: threads.count }
+        }
+    }
     const group = await ShareGroup.start(files, count, spawn)
-    if (!group) return 1
+    if (!group) return off
     bridge.setParallel(0, count)
     groups.set(bridge, group)
-    return count
+    return { mode: "workers", workers: count }
 }
 
 /** Closes the workers `bridge` shares its parallel updates with, and has it run them all again. */
@@ -221,7 +348,8 @@ export function stopSharing(bridge: Bridge) {
     groups.delete(bridge)
     group.close()
     try {
-        bridge.setParallel(0, 1)
+        if (group instanceof ThreadGroup) bridge.setThreads(1)
+        else bridge.setParallel(0, 1)
     } catch {
         // a runtime with no chart has nothing to share
     }
@@ -230,7 +358,8 @@ export function stopSharing(bridge: Bridge) {
 /** The frame at `time`, with the parallel updates shared out where `bridge` shares them. */
 export async function frameBytes(bridge: Bridge, time: number, seek: boolean): Promise<Uint8Array<ArrayBuffer>> {
     const group = groups.get(bridge)
-    if (!group) return bridge.frameBytes(time, seek)
+    // threads take part in the runtime's own frame
+    if (!group || group instanceof ThreadGroup) return bridge.frameBytes(time, seek)
     if (!group.active) {
         stopSharing(bridge)
         return bridge.frameBytes(time, seek)

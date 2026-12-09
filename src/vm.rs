@@ -3,7 +3,10 @@ use crate::{
     math::{Ease, clamp, lerp},
     runtime::{OPTION_BLOCK, State, TEMPORARY_BLOCK},
 };
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+};
 
 mod jit;
 pub(crate) use jit::Layout as JitLayout;
@@ -210,17 +213,20 @@ pub struct Program {
     // height above them, so `eval` can charge it once and run it without per-node checks. 0 otherwise.
     straight: Vec<u64>,
     jit: RefCell<JitState>,
+    // Set once each and only read after, so threads sharing the program read them without borrowing: the
+    // operations compiled code hands back to the runtime, by index, and per node the function table index of
+    // its compiled callback and the most steps it can take.
+    jit_ops: OnceCell<Vec<Op>>,
+    jit_compiled: OnceCell<HashMap<usize, (u32, Option<u64>)>>,
 }
 
-/// What compiled code needs from the program and what the runtime knows about it.
+/// What the runtime keeps while it compiles callbacks and until the page has instantiated them.
 #[derive(Default)]
 struct JitState {
     // operations compiled code hands back to the runtime, by index
     ops: Vec<Op>,
     // the callbacks of the module made last, in its order, waiting to be attached
     pending: Vec<(usize, Option<u64>)>,
-    // per node: the function table index of its compiled callback and the most steps it can take
-    compiled: HashMap<usize, (u32, Option<u64>)>,
     // whether a module was made, so it is not made again
     built: bool,
 }
@@ -475,6 +481,8 @@ impl Program {
             entries: Vec::new(),
             straight: Vec::new(),
             jit: RefCell::default(),
+            jit_ops: OnceCell::new(),
+            jit_compiled: OnceCell::new(),
         };
         program.straight = program.straight_costs();
         program.compile_straight();
@@ -1117,7 +1125,10 @@ impl Program {
         // compiled code runs callbacks outside loading, which reports its progress as it goes
         #[cfg(target_arch = "wasm32")]
         if state.load_estimate == 0 {
-            let compiled = self.jit.borrow().compiled.get(&index).copied();
+            let compiled = self
+                .jit_compiled
+                .get()
+                .and_then(|compiled| compiled.get(&index).copied());
             // a callback without loops only runs compiled where its steps cannot run out
             if let Some((function, bound)) = compiled
                 && bound.is_none_or(|bound| bound <= state.instruction_limit as u64)
@@ -1179,6 +1190,7 @@ impl Program {
         let (module, compiled) = self.compile_module(&roots, layout);
         let mut jit = self.jit.borrow_mut();
         jit.built = true;
+        let _ = self.jit_ops.set(std::mem::take(&mut jit.ops));
         jit.pending = compiled
             .iter()
             .map(|function| (function.root, function.bound))
@@ -1188,16 +1200,20 @@ impl Program {
 
     /// Runs the callbacks of the last module from the function table, from `base` on in its order.
     pub fn jit_attach(&self, base: u32) {
-        let mut jit = self.jit.borrow_mut();
-        let pending = std::mem::take(&mut jit.pending);
-        for (i, (root, bound)) in pending.into_iter().enumerate() {
-            jit.compiled.insert(root, (base + i as u32, bound));
-        }
+        let pending = std::mem::take(&mut self.jit.borrow_mut().pending);
+        let compiled = pending
+            .into_iter()
+            .enumerate()
+            .map(|(i, (root, bound))| (root, (base + i as u32, bound)))
+            .collect();
+        let _ = self.jit_compiled.set(compiled);
     }
 
     /// Whether any callback runs compiled.
     pub fn jit_active(&self) -> bool {
-        !self.jit.borrow().compiled.is_empty()
+        self.jit_compiled
+            .get()
+            .is_some_and(|compiled| !compiled.is_empty())
     }
 
     // an operation's index in the table compiled code hands back to the runtime

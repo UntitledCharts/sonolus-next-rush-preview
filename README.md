@@ -52,7 +52,12 @@ Set `source.runtime.parallel` to share each frame's parallel updates between sev
 - A number sets how many workers share the work, the engine's own worker included, up to 8. Your server can choose it per device, for example from a user agent hint or a saved setting.
 - `true` picks the count from the device: half its cores, up to 4. Devices that report less than 4 GB of memory get 1, and less than 8 GB at most 2, since every worker holds the whole chart.
 
-Each worker reads the chart, works out each frame in full, and runs its share of the parallel updates. The workers then exchange what their share changed. Frames come out the same as from a single worker, apart from the numbers of particle and looped sound handles, and random numbers drawn in parallel updates. Workers exchange messages only, so this works without cross-origin isolation headers or `SharedArrayBuffer`. The first frame waits until every worker has read the chart. If the workers cannot start, as in browsers without nested workers, or one fails later, the engine's worker runs every update itself.
+How the workers share the work depends on whether the page is cross-origin isolated, that is, served with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` or `credentialless`:
+
+- **Isolated pages: threads.** The engine's worker runs `sonolus_next_rush_preview.threads.wasm`, a build of the runtime on memory its threads share. The other workers run as threads on that memory. Each frame, the engine's worker and the threads take chunks of the parallel updates until none are left. The chart is loaded once, so loading takes no longer and memory hardly grows. Set `source.wasmThreads` if you host that file elsewhere. The page's module and worker scripts must be served so that an isolated page may load them, for example from the same origin.
+- **Other pages: copies.** Each worker reads the chart, works out each frame in full, and runs its share of the parallel updates. The workers then exchange what their share changed by message, so no headers or `SharedArrayBuffer` are needed. In exchange, every worker holds the whole chart, the first frame waits until every worker has read it, and the work outside the parallel updates is repeated in every worker.
+
+Either way, frames come out the same as from a single worker. Only particle and looped sound handle numbers can differ, and random numbers drawn in parallel updates. If the workers cannot start, as in browsers without nested workers, or one fails later, the engine's worker runs every update itself. On an isolated page where threads cannot start, the copies take over. `preview.parallel` reports how the parallel updates run, as `{ mode, workers }`, where `mode` is `"off"`, `"workers"`, or `"threads"`.
 
 Set `source.replay` to a Sonolus ReplayData resource or a collection package (`.scp`) to play the recorded gameplay. Use the matching Watch engine and LevelData. For a collection, supply the same LevelData as the replay's level. If the collection contains multiple replays, select one by its item name with `replay: { data: collectionFile, name: "replay-item-name" }`. A collection supplies its recorded engine options. With standalone ReplayData, you can supply those options as `replay: { data: replayData, configuration: replayConfiguration }`. A replay with recorded options plays with them, and its engine settings are locked, until the viewer chooses to override them (see [Replay settings](#replay-settings)). A replay always plays at its recorded speed, because its recorded times only line up at that speed.
 
@@ -289,7 +294,7 @@ Run `python main.py` from the FastAPI project and open `<prefix>/dist/sonolus-ne
 
 ## Build and checks
 
-The build compiles the TypeScript in `web/` and the Rust runtime into `dist/`, including JavaScript modules, type declarations, and WebAssembly.
+The build compiles the TypeScript in `web/` and the Rust runtime into `dist/`, including JavaScript modules, type declarations, and WebAssembly. The build for threads uses the nightly Rust toolchain named in `package.json`, with the `rust-src` component and the `wasm32-unknown-unknown` target, to rebuild the standard library with atomics.
 
 ```sh
 rustup target add wasm32-unknown-unknown

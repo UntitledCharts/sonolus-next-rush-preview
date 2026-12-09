@@ -12,6 +12,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::{cell::RefCell, rc::Rc};
 
 mod parallel;
+mod threads;
+#[cfg(target_arch = "wasm32")]
+pub use threads::thread_run;
 
 pub(crate) const OPTION_BLOCK: i32 = 2002;
 pub(crate) const TEMPORARY_BLOCK: i32 = 10000;
@@ -336,6 +339,8 @@ pub(crate) struct State {
     pub(crate) jit_status: i32,
     // while this runtime runs its share of the parallel updates: which share it is and the handles it took
     slicing: Option<parallel::Slicing>,
+    // on a thread running parallel updates alongside others: handles come from counters they share
+    shared_handles: bool,
     // where each block of JIT_BLOCKS is, for compiled callbacks to read in place, and whether those that are not
     // the entity's are up to date
     jit_blocks: [[u32; 2]; JIT_BLOCKS.len()],
@@ -383,6 +388,7 @@ impl State {
             temporary_length: TEMPORARY_LENGTH as u32,
             temporary_end: std::mem::offset_of!(State, temp_end) as u32,
             blocks: std::mem::offset_of!(State, jit_blocks) as u32,
+            shared: threads::SUPPORTED,
         }
     }
 
@@ -517,10 +523,22 @@ impl State {
         if start >= end {
             return;
         }
-        let values: Vec<_> = (start..end)
-            .map(|i| self.read(src, si.saturating_add(i.saturating_sub(di))))
-            .collect();
-        self.writable(dst)[start as usize..end as usize].copy_from_slice(&values);
+        // every value is read before any is written, as the blocks may overlap; most copies are small enough
+        // not to need the heap, which threads would wait on each other for
+        let read = |state: &Self, i: i64| state.read(src, si.saturating_add(i.saturating_sub(di)));
+        let length = (end - start) as usize;
+        let mut small = [0.0; 64];
+        let mut large = Vec::new();
+        let values = if length <= small.len() {
+            for (value, i) in small.iter_mut().zip(start..end) {
+                *value = read(self, i);
+            }
+            &small[..length]
+        } else {
+            large.extend((start..end).map(|i| read(self, i)));
+            &large[..]
+        };
+        self.writable(dst)[start as usize..end as usize].copy_from_slice(values);
         if dst == TEMPORARY_BLOCK {
             self.temp_end = self.temp_end.max(end as usize);
         }
@@ -539,6 +557,9 @@ impl State {
     }
 
     fn next_audio_handle(&mut self) -> f32 {
+        if self.shared_handles {
+            return threads::next_audio_handle();
+        }
         if let Some(slicing) = &mut self.slicing {
             // a share of the parallel updates takes every count-th handle after those taken before them
             let handle =
@@ -551,6 +572,9 @@ impl State {
     }
 
     fn next_particle_handle(&mut self) -> f32 {
+        if self.shared_handles {
+            return threads::next_particle_handle();
+        }
         if let Some(slicing) = &mut self.slicing {
             let taken = u64::from(slicing.index)
                 + u64::from(slicing.count) * u64::from(slicing.particle_allocs);
@@ -776,6 +800,8 @@ pub struct Runtime {
     touch_draws: Vec<TouchDraw>,
     // which share of the parallel updates this runtime runs, of how many, and the frame waiting for the others
     share: Option<(u32, u32)>,
+    // how many threads run the parallel updates, this one included
+    threads: u32,
     share_frame: Option<parallel::ShareFrame>,
 }
 
@@ -959,6 +985,7 @@ impl Runtime {
             jit_steps: 0,
             jit_status: 0,
             slicing: None,
+            shared_handles: false,
             jit_blocks: [[0; 2]; JIT_BLOCKS.len()],
             jit_blocks_fresh: false,
             jit_blocks_at: 0,
@@ -1007,6 +1034,7 @@ impl Runtime {
             spawn_ranges: Vec::new(),
             active_entities: Vec::new(),
             share: None,
+            threads: 1,
             share_frame: None,
             particle_system: None,
             touch_settings: TouchSettings::default(),
@@ -1598,6 +1626,8 @@ impl Runtime {
         self.run_phase(Phase::Sequential, active.iter().copied())?;
         if shared {
             self.run_share(&active, time, skip)?;
+        } else if self.threaded() {
+            self.run_threads(&active)?;
         } else {
             self.run_phase(Phase::Parallel, active)?;
         }

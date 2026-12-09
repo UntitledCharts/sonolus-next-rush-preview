@@ -26,6 +26,13 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      # the build for threads needs nightly to rebuild the standard library with atomics; stable is set up last,
+      # so it stays the default
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-09
+          targets: wasm32-unknown-unknown
+          components: rust-src
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -38,7 +45,7 @@ jobs:
           assets="$RUNNER_TEMP/preview-assets"
           mkdir -p "$assets"
           npm pack --ignore-scripts --pack-destination "$assets"
-          zip -j "$assets/sonolus-next-rush-preview.zip" dist/*.js dist/*.d.ts dist/sonolus_next_rush_preview.wasm
+          zip -j "$assets/sonolus-next-rush-preview.zip" dist/*.js dist/*.d.ts dist/sonolus_next_rush_preview.wasm dist/sonolus_next_rush_preview.threads.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: sonolus-next-rush-preview

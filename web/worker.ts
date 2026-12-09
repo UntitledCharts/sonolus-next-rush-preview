@@ -1,3 +1,4 @@
+import { jitImports } from "./assets.js"
 import type { Bridge } from "./assets.js"
 import { startEngine } from "./engine.js"
 import type { OffscreenSupport, Scene, View, WorkerRequest, WorkerResponse } from "./engine.js"
@@ -5,11 +6,42 @@ import { context2d, createCanvas } from "./canvas.js"
 import { FrameData } from "./frame.js"
 import { Graphics, graphicsContext } from "./graphics.js"
 import { frameBytes, setAspect, setOptions, stopSharing } from "./parallel.js"
-import type { ShareRequest, ShareResponse } from "./parallel.js"
+import type { ShareRequest, ShareResponse, ThreadRequest, ThreadResponse } from "./parallel.js"
 
 interface WorkerScope {
-    addEventListener(type: "message", listener: (event: MessageEvent<WorkerRequest | ShareRequest>) => void): void
-    postMessage(message: WorkerResponse | ShareResponse, transfer?: Transferable[]): void
+    addEventListener(type: "message",
+        listener: (event: MessageEvent<WorkerRequest | ShareRequest | ThreadRequest>) => void): void
+    postMessage(message: WorkerResponse | ShareResponse | ThreadResponse, transfer?: Transferable[]): void
+}
+
+interface ThreadExports {
+    __stack_pointer: WebAssembly.Global
+    __wasm_init_tls(pointer: number): void
+    __indirect_function_table: WebAssembly.Table
+    thread_run(): void
+}
+
+// Runs this worker as a thread on the runtime's shared memory: its own instance, stack, thread-local storage
+// and compiled callbacks, and then the runtime's parallel updates for as long as the worker lives.
+async function startThread(request: ThreadRequest) {
+    const instance = await WebAssembly.instantiate(request.module, { env: { memory: request.memory, progress() {} } })
+    const exports = instance.exports as unknown as ThreadExports & Record<string, WebAssembly.ExportValue>
+    exports.__stack_pointer.value = request.stack
+    exports.__wasm_init_tls(request.tls)
+    if (request.jit) {
+        const compiled = await WebAssembly.instantiate(request.jit.module, {
+            env: { memory: request.memory, ...Object.fromEntries(jitImports.map(name => [name, exports[name]])) },
+        })
+        const functions = Object.keys(compiled.exports).length
+        const table = exports.__indirect_function_table
+        const base = table.grow(functions)
+        // the runtime calls its compiled callbacks by their place in the table, which must be the same here
+        if (base !== request.jit.base) throw new Error("The thread's function table does not match the runtime's")
+        for (let i = 0; i < functions; i++) table.set(base + i, compiled.exports[`f${i}`] as never)
+    }
+    scope.postMessage({ type: "thread", ok: true })
+    // the answer goes out before the thread waits for its first frame, which it never comes back from
+    setTimeout(() => exports.thread_run(), 0)
 }
 
 const scope = globalThis as unknown as WorkerScope
@@ -132,6 +164,14 @@ function paint(frame: FrameData, view: View) {
 
 scope.addEventListener("message", event => {
     const request = event.data
+    if (request.type === "thread") {
+        startThread(request).catch((error: unknown) => scope.postMessage({
+            type: "thread",
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+        }))
+        return
+    }
     if (request.type === "share") {
         queue = queue.then(() => share(request).then(
             value => scope.postMessage({ type: "share", ok: true, value }, value ? [value.buffer] : []),
