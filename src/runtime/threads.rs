@@ -91,7 +91,7 @@ pub const SUPPORTED: bool = cfg!(target_feature = "atomics");
 
 /// Runs on a thread the page started for parallel updates: waits for each frame's job and takes chunks of
 /// it, for as long as the page keeps the thread's worker.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn thread_run() {
     let mut seen = EPOCH.load(SeqCst);
     loop {

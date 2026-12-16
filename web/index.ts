@@ -43,6 +43,25 @@ export const defaultOptionModes: Readonly<Record<string, OptionMode>> = {
 }
 const defaultWasm = new URL("./sonolus_next_rush_preview.wasm", import.meta.url)
 const defaultThreadsWasm = new URL("./sonolus_next_rush_preview.threads.wasm", import.meta.url)
+const modernWasm = new URL("./sonolus_next_rush_preview.modern.wasm", import.meta.url)
+const modernThreadsWasm = new URL("./sonolus_next_rush_preview.modern.threads.wasm", import.meta.url)
+const memory64Wasm = new URL("./sonolus_next_rush_preview.memory64.wasm", import.meta.url)
+
+// Validate v128.const, array.new_fixed and return_call_ref together before fetching a modern build.
+let modern: boolean | undefined
+function browserModule(threads: boolean) {
+    modern ??= WebAssembly.validate(new Uint8Array([
+        0, 97, 115, 109, 1, 0, 0, 0, 1, 7, 2, 94, 127, 0, 96, 0, 0, 3, 2, 1, 1, 9, 5, 1, 3, 0, 1, 0,
+        10, 32, 1, 30, 0, 253, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 26, 251, 8, 0, 0, 26, 210, 0, 21, 1, 11,
+    ]))
+    const fallback = () => compile(threads ? defaultThreadsWasm : defaultWasm)
+    return modern ? compile(threads ? modernThreadsWasm : modernWasm).catch(fallback) : fallback()
+}
+
+function runtimeModule(source: PreviewSource) {
+    if (source.wasm != null) return compile(source.wasm)
+    return source.runtime?.memory64 ? compile(memory64Wasm).catch(() => browserModule(false)) : browserModule(false)
+}
 
 // Whether the engine's worker can draw on this canvas: it must have a context the worker can create
 // offscreen, and every texture must be a bitmap it can be handed.
@@ -119,10 +138,10 @@ export class WatchPreview extends EventTarget {
             player.measure()
             player.aspect = player.pixelWidth / player.pixelHeight
             const engineReady = Promise.all([
-                compile(source.wasm ?? defaultWasm),
+                runtimeModule(source),
                 // threads share the runtime's memory only in the engine's worker of a cross-origin isolated page
-                instance && globalThis.crossOriginIsolated === true && shareCount(source.runtime?.parallel) > 1
-                    ? compile(source.wasmThreads ?? defaultThreadsWasm).catch(() => null) : null,
+                instance && !source.runtime?.memory64 && globalThis.crossOriginIsolated === true && shareCount(source.runtime?.parallel) > 1
+                    ? (source.wasmThreads != null ? compile(source.wasmThreads) : browserModule(true)).catch(() => null) : null,
                 read(source.watch), read(source.level, instance !== null), read(source.configuration), read(source.rom),
                 source.skin ? read(source.skin.data) : null,
                 source.particle ? read(source.particle.data) : null,

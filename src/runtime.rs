@@ -13,7 +13,7 @@ use std::{cell::RefCell, rc::Rc};
 
 mod parallel;
 mod threads;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use threads::thread_run;
 
 pub(crate) const OPTION_BLOCK: i32 = 2002;

@@ -15,3 +15,11 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 [profile.release]
 lto = true
 codegen-units = 1
+
+[[bin]]
+name = "preview-frame"
+path = "src/bin/preview-frame.rs"
+required-features = ["cli"]
+
+[features]
+cli = []

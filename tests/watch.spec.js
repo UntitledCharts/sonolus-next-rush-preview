@@ -1,7 +1,8 @@
 import { test, expect } from "@playwright/test"
 import { decompressSync } from "@sonolus/core"
 import { createServer } from "node:http"
-import { readFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
 import { resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { crc32, deflateSync, gzipSync } from "node:zlib"
@@ -483,6 +484,73 @@ test("loads cross-origin signed URLs and authenticated requests alongside suppli
     expect(result.disabledWhileLoading).toBeTruthy()
     expect(result.enabledWhenReady).toBeTruthy()
     expect(result.error).toBe("Could not load resource (HTTP 403)")
+})
+
+test("matches browser frames across the portable, GC, Memory64 and WASI builds", async ({ page }, info) => {
+    await page.goto(base)
+    const options = { aspect: 16 / 9, skin: sprites.map(sprite => sprite.name) }
+    const frames = await page.evaluate(async options => {
+        const { compile, read, vm } = await import("/assets.js")
+        const inputs = await Promise.all(["/EngineWatchData", "/level", "/EngineConfiguration", "/EngineRom"].map(url => read(url)))
+        const result = []
+        for (const suffix of ["", ".modern", ".memory64"]) {
+            const bridge = await vm(await compile(`/sonolus_next_rush_preview${suffix}.wasm`))
+            const load = () => bridge.load(...inputs, options)
+            load()
+            const compiled = await bridge.compile()
+            const slots = bridge.jit && WebAssembly.Module.exports(bridge.jit.module).length
+            const base = bridge.jit?.base
+            const frames = [2, 2.05, 4, -2, 3].map(time => Array.from(bridge.frameBytes(time, time !== 2.05)))
+            load()
+            await bridge.compile()
+            if (bridge.jit?.base !== base) throw new Error("Leaked callback table slots")
+            result.push({ compiled, slots, frames })
+        }
+        return result
+    }, options)
+    expect(frames[0].slots).toBeGreaterThan(1)
+    expect(frames[1].slots).toBe(1)
+    expect(frames[2].compiled).toBe(false)
+    for (const build of frames.slice(1)) expect(build.frames).toEqual(frames[0].frames)
+    const cwd = info.outputPath("wasi")
+    await mkdir(cwd, { recursive: true })
+    for (const [name, bytes] of Object.entries(assets)) await writeFile(resolve(cwd, name.slice(1)), bytes)
+    await writeFile(resolve(cwd, "level"), gzipSync(JSON.stringify(chart)))
+    await writeFile(resolve(cwd, "options"), JSON.stringify(options))
+    const frame = execFileSync("wasmtime", ["run", "-S", "p3", "--dir", ".", resolve(root, "preview-frame.wasip3.wasm"),
+        "EngineWatchData", "level", "2", "EngineConfiguration", "EngineRom", "options"], { cwd })
+    const { FrameData, DRAW_STRIDE } = await import("../dist/frame.js")
+    const expected = FrameData.from(Uint8Array.from(frames[0].frames[0]))
+    const actual = FrameData.from(frame)
+    expect(actual.drawCount).toBeGreaterThan(0)
+    // The WASI math library can round rotated corners a few float32 units differently.
+    const values = Array.from(expected.data)
+    for (let i = 0; i < expected.drawCount; i++) {
+        const quad = expected.drawsAt + i * DRAW_STRIDE + 2
+        for (let j = quad; j < quad + 8; j++) values[j] = expect.closeTo(values[j], 6)
+    }
+    expect(Array.from(actual.data)).toEqual(values)
+})
+
+test("falls back to the portable runtime when optional modules are unavailable", async ({ page }) => {
+    await page.goto(base)
+    const requests = []
+    await page.route("**/*.wasm", route => {
+        const path = new URL(route.request().url()).pathname
+        requests.push(path)
+        return path.endsWith("preview.wasm") ? route.continue() : route.abort()
+    })
+    await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const player = await WatchPreview.create(document.querySelector("canvas"), {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", runtime: { memory64: true },
+        }, { worker: false })
+        await player.seek(2)
+        player.dispose()
+    })
+    expect(requests).toEqual(["/sonolus_next_rush_preview.memory64.wasm", "/sonolus_next_rush_preview.modern.wasm",
+        "/sonolus_next_rush_preview.wasm"])
 })
 
 test("shares parallel updates between workers with the frames of a single runtime", async ({ page }) => {
