@@ -15,7 +15,7 @@ pub use runtime::{Audio, Draw, Frame, Metadata, Particle, Runtime};
 pub use touch::{TouchDraw, TouchSettings};
 
 pub(crate) fn report_progress(value: f64) {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     {
         #[link(wasm_import_module = "env")]
         unsafe extern "C" {
@@ -23,11 +23,11 @@ pub(crate) fn report_progress(value: f64) {
         }
         progress(value.clamp(0.0, 1.0) as f32);
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     let _ = value;
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web {
     use super::{ReplaySource, Runtime, data};
     use serde::Serialize;
@@ -212,6 +212,7 @@ mod web {
     }
 
     /// On a thread the page started on the runtime's memory: runs parallel updates for as long as it lives.
+    #[cfg(target_arch = "wasm32")]
     #[unsafe(no_mangle)]
     pub extern "C" fn thread_run() {
         crate::runtime::thread_run();
@@ -253,12 +254,14 @@ mod web {
     }
 
     /// The engine's callbacks compiled to WebAssembly, for the page to instantiate, or nothing to do.
+    #[cfg(target_arch = "wasm32")]
     #[unsafe(no_mangle)]
     pub extern "C" fn jit_module() -> i32 {
         output(runtime(|r| Ok(r.jit_module())))
     }
 
     /// The compiled callbacks are in the function table from `base` on.
+    #[cfg(target_arch = "wasm32")]
     #[unsafe(no_mangle)]
     pub extern "C" fn jit_attach(base: u32) -> i32 {
         output(runtime(|r| {

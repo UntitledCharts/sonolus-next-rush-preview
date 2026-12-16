@@ -35,8 +35,11 @@ jobs:
           components: rust-src
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32-wasip3
           components: rustfmt, clippy
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: "48.0.11"
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run check
@@ -45,7 +48,7 @@ jobs:
           assets="$RUNNER_TEMP/preview-assets"
           mkdir -p "$assets"
           npm pack --ignore-scripts --pack-destination "$assets"
-          zip -j "$assets/sonolus-next-rush-preview.zip" dist/*.js dist/*.d.ts dist/sonolus_next_rush_preview.wasm dist/sonolus_next_rush_preview.threads.wasm
+          zip -j "$assets/sonolus-next-rush-preview.zip" dist/*.js dist/*.d.ts dist/*.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: sonolus-next-rush-preview

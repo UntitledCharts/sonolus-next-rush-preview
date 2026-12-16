@@ -7,12 +7,13 @@ type Operation = "load" | "load_replay" | "set_options" | "set_aspect" | "set_to
 // the runtime's functions compiled callbacks call
 export const jitImports = ["jit_read", "jit_write", "jit_access", "jit_memory", "jit_eager", "jit_binary", "jit_spawn"] as const
 
-type WasmExports = WebAssembly.Exports & Record<Operation, (...args: number[]) => number> & {
+type Address = number | bigint
+type WasmExports = WebAssembly.Exports & Record<Operation, (...args: Address[]) => number> & {
     memory: WebAssembly.Memory
-    alloc(length: number): number
-    dealloc(pointer: number, length: number): void
-    result_ptr(): number
-    result_len(): number
+    alloc(length: Address): Address
+    dealloc(pointer: Address, length: Address): void
+    result_ptr(): Address
+    result_len(): Address
     // in a build that runs on threads sharing its memory: what a thread needs to start on it
     __stack_pointer?: WebAssembly.Global
     __tls_size?: WebAssembly.Global
@@ -91,20 +92,25 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
     const instance = await WebAssembly.instantiate(module, { env })
     const exports = instance.exports as WasmExports
     const heap = memory ?? exports.memory
+    const wide = typeof exports.result_len() === "bigint"
     // compiled callbacks, kept for threads to put in their own function tables at the same place
     let jit: { module: WebAssembly.Module; base: number } | null = null
     // the compiling of the engine last read, which every caller waits on together
     let compiling: Promise<boolean> | null = null
+    const table = exports.__indirect_function_table
+    const base = table instanceof WebAssembly.Table ? table.length : 0
+    let session = 0
     function call<T>(name: Operation, args: number[], buffers: Uint8Array[], decode: (bytes: Uint8Array<ArrayBuffer>) => T): T {
-        const allocations: [number, number][] = []
+        const allocations: [Address, Address][] = []
         try {
             for (const bytes of buffers) {
-                const ptr = exports.alloc(bytes.byteLength)
-                allocations.push([ptr, bytes.byteLength])
-                new Uint8Array(heap.buffer, ptr, bytes.byteLength).set(bytes)
+                const length = wide ? BigInt(bytes.byteLength) : bytes.byteLength
+                const ptr = exports.alloc(length)
+                allocations.push([ptr, length])
+                new Uint8Array(heap.buffer, Number(ptr), bytes.byteLength).set(bytes)
             }
             const ok = exports[name](...args, ...allocations.flat())
-            let out = new Uint8Array(heap.buffer, exports.result_ptr(), exports.result_len())
+            let out = new Uint8Array(heap.buffer, Number(exports.result_ptr()), Number(exports.result_len()))
             // text cannot be read straight from shared memory
             if (memory) out = out.slice()
             if (!ok) throw new Error(decoder.decode(out))
@@ -116,6 +122,7 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
     return {
         load(watch: Uint8Array, level: Uint8Array, config: Uint8Array, rom: Uint8Array, options: EngineOptions & { aspect: number },
             particle: Uint8Array = empty, replay?: { data: Uint8Array; configuration: Uint8Array; name?: string }) {
+            session++
             compiling = null
             const buffers = [watch, level, config, rom, encoder.encode(JSON.stringify(options)), particle]
             if (!replay) return call("load", [], buffers, parse<EngineMetadata>)
@@ -144,7 +151,7 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
             memory,
             tlsSize: Number(exports.__tls_size?.value ?? 0),
             tlsAlign: Number(exports.__tls_align?.value ?? 8),
-            alloc: (length: number) => exports.alloc(length),
+            alloc: (length: number) => Number(exports.alloc(length)),
             free: (pointer: number, length: number) => exports.dealloc(pointer, length),
         } : null,
         /** The compiled callbacks and where in the function table they went, once `compile` has finished. */
@@ -169,18 +176,22 @@ export async function vm(module: WebAssembly.Module, progress: (value: number) =
     }
 
     async function compileCallbacks(): Promise<boolean> {
-        const table = exports.__indirect_function_table
+        const current = session
         if (typeof exports.jit_module !== "function" || !(table instanceof WebAssembly.Table)
             || jitImports.some(name => typeof exports[name] !== "function")) return false
         const bytes = call("jit_module", [], [], out => out.slice())
+        // A cached Watch program keeps its callbacks when another chart loads.
         if (!bytes.length) return false
+        jit = null
+        for (let i = base; i < table.length; i++) table.set(i, null)
         // compiled once, so threads given the module share its optimized code
         const module = await WebAssembly.compile(bytes)
         const compiled = await WebAssembly.instantiate(module, {
             env: { memory: heap, ...Object.fromEntries(jitImports.map(name => [name, exports[name]])) },
         })
+        if (session !== current) return false
         const functions = Object.keys(compiled.exports).length
-        const base = table.grow(functions)
+        if (base + functions > table.length) table.grow(base + functions - table.length)
         for (let i = 0; i < functions; i++) table.set(base + i, compiled.exports[`f${i}`] as never)
         call("jit_attach", [base], [], () => null)
         jit = { module, base }

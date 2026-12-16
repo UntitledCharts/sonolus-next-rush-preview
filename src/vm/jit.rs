@@ -1559,7 +1559,7 @@ fn memory_code(mode: Memory) -> i32 {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(super) fn memory_mode(code: i32) -> Memory {
     match code {
         1 => Memory::Set,
@@ -1690,13 +1690,25 @@ impl Program {
     }
 }
 
+// array.new_fixed accepts at most 10,000 elements. Larger engines keep individual exports.
+pub(super) fn dispatch(count: usize) -> bool {
+    cfg!(target_feature = "tail-call") && count <= 10_000
+}
+
 // the shared functions come first, numbered as the calls to them are, then the callbacks
 fn module_of(internal: &[Vec<u8>], roots: &[Vec<u8>], shared: bool) -> Vec<u8> {
+    let dispatch = dispatch(roots.len());
     let functions = roots.len() + internal.len();
+    let callback = IMPORTS.len() as u8;
+    let array = callback + 1;
+    let first = IMPORTS.len() + internal.len();
     let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     // types: one per import, then every function's (state, program, remaining) -> f32
     let mut types = Vec::new();
-    uleb(&mut types, IMPORTS.len() as u64 + 1);
+    uleb(
+        &mut types,
+        IMPORTS.len() as u64 + if dispatch { 3 } else { 1 },
+    );
     for (_, params, results) in IMPORTS {
         types.push(0x60);
         uleb(&mut types, params.len() as u64);
@@ -1705,6 +1717,10 @@ fn module_of(internal: &[Vec<u8>], roots: &[Vec<u8>], shared: bool) -> Vec<u8> {
         types.extend_from_slice(results);
     }
     types.extend_from_slice(&[0x60, 3, I32, I32, I32, 1, F32]);
+    if dispatch {
+        // immutable array of typed callback references and (state, program, remaining, index) -> f32
+        types.extend_from_slice(&[0x5e, 0x64, callback, 0, 0x60, 4, I32, I32, I32, I32, 1, F32]);
+    }
     section(&mut module, 1, &types);
     let mut imports = Vec::new();
     uleb(&mut imports, IMPORTS.len() as u64 + 1);
@@ -1724,33 +1740,57 @@ fn module_of(internal: &[Vec<u8>], roots: &[Vec<u8>], shared: bool) -> Vec<u8> {
     }
     section(&mut module, 2, &imports);
     let mut declarations = Vec::new();
-    uleb(&mut declarations, functions as u64);
+    uleb(&mut declarations, functions as u64 + u64::from(dispatch));
     for _ in 0..functions {
         uleb(&mut declarations, IMPORTS.len() as u64);
     }
+    if dispatch {
+        declarations.push(array + 1);
+    }
     section(&mut module, 3, &declarations);
     // the step counter every function adds to, a Break leaving a function, and a JumpLoop's next branch
-    section(
-        &mut module,
-        6,
-        &[
-            4, I32, 0x01, 0x41, 0x00, 0x0b, I32, 0x01, 0x41, 0x00, 0x0b, F32, 0x01, 0x43, 0, 0, 0,
-            0, 0x0b, I32, 0x01, 0x41, 0x00, 0x0b,
-        ],
-    );
+    let mut globals = vec![
+        4, I32, 0x01, 0x41, 0x00, 0x0b, I32, 0x01, 0x41, 0x00, 0x0b, F32, 0x01, 0x43, 0, 0, 0, 0,
+        0x0b, I32, 0x01, 0x41, 0x00, 0x0b,
+    ];
     let mut exports = Vec::new();
-    uleb(&mut exports, roots.len() as u64);
-    for i in 0..roots.len() {
-        name(&mut exports, &format!("f{i}"));
-        exports.push(0x00);
-        uleb(&mut exports, (IMPORTS.len() + internal.len() + i) as u64);
+    if dispatch {
+        globals[0] += 1;
+        globals.extend_from_slice(&[0x64, array, 0]);
+        for i in 0..roots.len() {
+            globals.push(0xd2); // ref.func
+            uleb(&mut globals, (first + i) as u64);
+        }
+        globals.extend_from_slice(&[0xfb, 0x08, array]); // array.new_fixed
+        uleb(&mut globals, roots.len() as u64);
+        globals.push(0x0b);
+        exports.push(1);
+        name(&mut exports, "f0");
+        exports.push(0);
+        uleb(&mut exports, (IMPORTS.len() + functions) as u64);
+    } else {
+        uleb(&mut exports, roots.len() as u64);
+        for i in 0..roots.len() {
+            name(&mut exports, &format!("f{i}"));
+            exports.push(0);
+            uleb(&mut exports, (first + i) as u64);
+        }
     }
+    section(&mut module, 6, &globals);
     section(&mut module, 7, &exports);
     let mut code = Vec::new();
-    uleb(&mut code, functions as u64);
+    uleb(&mut code, functions as u64 + u64::from(dispatch));
     for body in internal.iter().chain(roots) {
         uleb(&mut code, body.len() as u64);
         code.extend_from_slice(body);
+    }
+    if dispatch {
+        // Forward the three arguments through array.get and return_call_ref.
+        let body = [
+            0, 0x20, 0, 0x20, 1, 0x20, 2, 0x23, 4, 0x20, 3, 0xfb, 0x0b, array, 0x15, callback, 0x0b,
+        ];
+        uleb(&mut code, body.len() as u64);
+        code.extend_from_slice(&body);
     }
     section(&mut module, 10, &code);
     module
@@ -1758,7 +1798,7 @@ fn module_of(internal: &[Vec<u8>], roots: &[Vec<u8>], shared: bool) -> Vec<u8> {
 
 /// What the runtime does for compiled code, called from its WebAssembly with the state and program it was
 /// handed.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod calls {
     use super::super::{Op, Program, access_memory, binary, memory};
     use super::{ARGUMENTS, BINARY_MAX, BINARY_MIN, BINARY_POWER, BINARY_REM, memory_mode};

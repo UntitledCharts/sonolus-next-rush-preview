@@ -123,6 +123,8 @@ export interface PreviewSource {
      */
     wasmThreads?: ResourceSource
     runtime?: {
+        /** Use the 64-bit interpreter for large charts. Disables shared threads. */
+        memory64?: boolean
         /**
          * Compile the engine's callbacks to WebAssembly once it loads, which plays dense charts far faster.
          * Defaults to true.

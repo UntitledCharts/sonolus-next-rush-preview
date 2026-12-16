@@ -217,6 +217,7 @@ pub struct Program {
     // operations compiled code hands back to the runtime, by index, and per node the function table index of
     // its compiled callback and the most steps it can take.
     jit_ops: OnceCell<Vec<Op>>,
+    jit_dispatch: OnceCell<u32>,
     jit_compiled: OnceCell<HashMap<usize, (u32, Option<u64>)>>,
 }
 
@@ -482,6 +483,7 @@ impl Program {
             straight: Vec::new(),
             jit: RefCell::default(),
             jit_ops: OnceCell::new(),
+            jit_dispatch: OnceCell::new(),
             jit_compiled: OnceCell::new(),
         };
         program.straight = program.straight_costs();
@@ -1123,7 +1125,7 @@ impl Program {
 
     pub fn run(&self, index: usize, state: &mut State) -> Result<f32> {
         // compiled code runs callbacks outside loading, which reports its progress as it goes
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if state.load_estimate == 0 {
             let compiled = self
                 .jit_compiled
@@ -1152,15 +1154,22 @@ impl Program {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     fn run_compiled(&self, function: u32, state: &mut State) -> Result<f32> {
         type Callback = unsafe extern "C" fn(*mut State, *const Program, i32) -> f32;
         let limit = state.instruction_limit;
         state.jit_status = 0;
         state.jit_steps = 0;
         // SAFETY: the page put the compiled callback at this index of the function table, with this signature
-        let callback = unsafe { std::mem::transmute::<usize, Callback>(function as usize) };
-        let value = unsafe { callback(state, self, limit.min(i32::MAX as usize) as i32) };
+        let remaining = limit.min(i32::MAX as usize) as i32;
+        let value = if let Some(&base) = self.jit_dispatch.get() {
+            type Dispatch = unsafe extern "C" fn(*mut State, *const Program, i32, u32) -> f32;
+            let dispatch = unsafe { std::mem::transmute::<usize, Dispatch>(base as usize) };
+            unsafe { dispatch(state, self, remaining, function) }
+        } else {
+            let callback = unsafe { std::mem::transmute::<usize, Callback>(function as usize) };
+            unsafe { callback(state, self, remaining) }
+        };
         let steps = usize::try_from(state.jit_steps).unwrap_or(usize::MAX);
         if state.jit_status == jit::STATUS_FAULT {
             return Err(state
@@ -1201,6 +1210,12 @@ impl Program {
     /// Runs the callbacks of the last module from the function table, from `base` on in its order.
     pub fn jit_attach(&self, base: u32) {
         let pending = std::mem::take(&mut self.jit.borrow_mut().pending);
+        let base = if jit::dispatch(pending.len()) {
+            let _ = self.jit_dispatch.set(base);
+            0
+        } else {
+            base
+        };
         let compiled = pending
             .into_iter()
             .enumerate()

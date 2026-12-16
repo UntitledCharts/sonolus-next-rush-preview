@@ -46,6 +46,10 @@ The engine lays out the stage for the canvas’s aspect ratio when the player lo
 
 Playback and the seek range start at −2 seconds. Times are in level time, as in Sonolus, where the `#SPEED` option scales every BPM, so a level at speed 2 takes half as long. The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At time `t`, the BGM plays from `t × speed + bgmOffset` at that speed. A negative BGM position delays playback until it reaches zero. The preview ends after both the BGM and chart have finished. Chart playback ends one second after its last note in autoplay and uses the recorded duration in replay mode. Set `source.runtime.duration` to use a fixed length instead. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
 
+The player checks for SIMD, WebAssembly GC and typed tail calls before loading the modern browser build. The JIT keeps the engine's callbacks in a GC-managed array and dispatches them through one function table slot. Browsers without these features use the portable build. If you supply `source.wasm` or `source.wasmThreads`, the player uses your file for that build.
+
+For charts that need a larger address space, set `source.runtime.memory64` to `true`. This experimental build uses 64-bit pointers and the interpreter. It supports separate workers but skips shared threads and the 32-bit JIT. If the browser cannot compile the module, the player tries a 32-bit build. Browser memory limits still apply.
+
 Once a chart loads, the runtime compiles the engine's Watch callbacks to WebAssembly in the background and switches to the compiled code when it is ready. Until then, and for any callback it cannot compile, the interpreter runs them. Compiled callbacks give the same frames, step counts, and errors as the interpreter, and dense charts play several times faster. Set `source.runtime.jit` to `false` to always use the interpreter.
 
 Set `source.runtime.parallel` to share each frame's parallel updates between several workers, which plays dense charts faster on devices with cores to spare. It is off by default.
@@ -54,7 +58,7 @@ Set `source.runtime.parallel` to share each frame's parallel updates between sev
 
 How the workers share the work depends on whether the page is cross-origin isolated, that is, served with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` or `credentialless`:
 
-- **Isolated pages: threads.** The engine's worker runs `sonolus_next_rush_preview.threads.wasm`, a build of the runtime on memory its threads share. The other workers run as threads on that memory. Each frame, the engine's worker and the threads take chunks of the parallel updates until none are left. The chart is loaded once, so loading takes no longer and memory hardly grows. Set `source.wasmThreads` if you host that file elsewhere. The page's module and worker scripts must be served so that an isolated page may load them, for example from the same origin.
+- **Isolated pages: threads.** The engine's worker runs `sonolus_next_rush_preview.modern.threads.wasm` or `sonolus_next_rush_preview.threads.wasm`, a build of the runtime on memory its threads share. The other workers run as threads on that memory. Each frame, the engine's worker and the threads take chunks of the parallel updates until none are left. The chart is loaded once, so loading takes no longer and memory hardly grows. Set `source.wasmThreads` if you host that file elsewhere. The page's module and worker scripts must be served so that an isolated page may load them, for example from the same origin.
 - **Other pages: copies.** Each worker reads the chart, works out each frame in full, and runs its share of the parallel updates. The workers then exchange what their share changed by message, so no headers or `SharedArrayBuffer` are needed. In exchange, every worker holds the whole chart, the first frame waits until every worker has read it, and the work outside the parallel updates is repeated in every worker.
 
 Either way, frames come out the same as from a single worker. Only particle and looped sound handle numbers can differ, and random numbers drawn in parallel updates. If the workers cannot start, as in browsers without nested workers, or one fails later, the engine's worker runs every update itself. On an isolated page where threads cannot start, the copies take over. `preview.parallel` reports how the parallel updates run, as `{ mode, workers }`, where `mode` is `"off"`, `"workers"`, or `"threads"`.
@@ -238,7 +242,6 @@ In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the
 <script lang="ts">
     import { onMount } from "svelte"
     import { mountWatchPreview, type PreviewSource, type WatchPreview } from "@untitledcharts/sonolus-next-rush-preview"
-    import wasm from "@untitledcharts/sonolus-next-rush-preview/wasm?url"
     import PreviewWorker from "@untitledcharts/sonolus-next-rush-preview/worker?worker"
 
     let { source }: { source: PreviewSource } = $props()
@@ -250,7 +253,7 @@ In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the
         let disposed = false
         let preview: WatchPreview | undefined
 
-        mountWatchPreview(host, { ...source, wasm: source.wasm ?? wasm }, {
+        mountWatchPreview(host, source, {
             worker: new PreviewWorker(),
             onProgress: value => progress = value,
         }).then(player => {
@@ -274,7 +277,7 @@ In [unch-frontend](https://github.com/UntitledCharts/unch-frontend), install the
 
 ## Python hosting with FastAPI
 
-UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus-server-web-fastapi) serves its `dist/` directory at `<prefix>/dist/`. Extract `sonolus-next-rush-preview.zip` from [the latest release](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases/latest) into the FastAPI project’s `dist/sonolus-next-rush-preview/` directory. For a local build, copy `dist/*.js` and `dist/sonolus_next_rush_preview.wasm` there instead. In that directory, save the resource URLs in `assets.json` using the same keys as `source` above, and add this `index.html`.
+UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus-server-web-fastapi) serves its `dist/` directory at `<prefix>/dist/`. Extract `sonolus-next-rush-preview.zip` from [the latest release](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases/latest) into the FastAPI project’s `dist/sonolus-next-rush-preview/` directory. For a local build, copy `dist/*.js` and `dist/sonolus_next_rush_preview*.wasm` there instead. In that directory, save the resource URLs in `assets.json` using the same keys as `source` above, and add this `index.html`.
 
 ```html
 <!doctype html>
@@ -292,12 +295,24 @@ UntitledCharts’ [FastAPI web server](https://github.com/UntitledCharts/sonolus
 
 Run `python main.py` from the FastAPI project and open `<prefix>/dist/sonolus-next-rush-preview/index.html`. For private buckets, serve the resource URL object from an authenticated Python route that generates fresh presigned URLs and fetch that route in place of `./assets.json`.
 
-## Build and checks
+## Render a frame with WASI 0.3
 
-The build compiles the TypeScript in `web/` and the Rust runtime into `dist/`, including JavaScript modules, type declarations, and WebAssembly. The build for threads uses the nightly Rust toolchain named in `package.json`, with the `rust-src` component and the `wasm32-unknown-unknown` target, to rebuild the standard library with atomics.
+The `preview-frame.wasip3.wasm` command runs the Watch interpreter outside a browser. With Wasmtime and a directory containing the Sonolus resources, run
 
 ```sh
-rustup target add wasm32-unknown-unknown
+wasmtime run -S p3 --dir ./resources::/data dist/preview-frame.wasip3.wasm \
+    /data/EngineWatchData /data/LevelData 2.5 /data/EngineConfiguration /data/EngineRom /data/options.json > frame.bin
+```
+
+The first three arguments are Watch data, level data and the seek time in seconds. The remaining paths are optional in the order shown. The options file accepts the same aspect ratio and resource names as the runtime, for example `{"aspect":1.7777778,"skin":["#LANE"]}`. Standard output contains one little-endian binary frame in the format read by `FrameData.from` in `web/frame.ts`. A host renderer draws the sprites with its own textures.
+
+## Build and checks
+
+The build compiles the TypeScript in `web/` and the Rust runtime into `dist/`, including JavaScript modules, type declarations, and WebAssembly. Use Node.js 24 and stable Rust. The thread and Memory64 builds also need nightly Rust with `rust-src`. The tests use Wasmtime with WASI 0.3 support.
+
+```sh
+rustup target add wasm32-unknown-unknown wasm32-wasip3
+rustup toolchain install nightly-2026-12-09 --profile minimal --component rust-src --target wasm32-unknown-unknown
 npm ci
 npx playwright install chromium
 npm run check
