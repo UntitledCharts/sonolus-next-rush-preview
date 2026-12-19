@@ -149,14 +149,15 @@ impl ShiftedMemory {
 
 // values a compiled subtree may hold at once; deeper ones run recursively
 const STACK: usize = 64;
-const SMALL_STACK: usize = 16;
+const SMALL_STACK: usize = 4;
 
 fn stack_depth(shifted_memory: &[ShiftedMemory], code: &[Ins]) -> usize {
     let mut depth = 0usize;
     let mut max = 0;
     for ins in code {
         let (pops, pushes) = match *ins {
-            Ins::Pop => (1, 0),
+            Ins::Pop | Ins::StoreTemporary(_) => (1, 0),
+            Ins::StoreValue(..) => (0, 0),
             Ins::ReadAt(_) | Ins::ReadTemporaryAt | Ins::Write(..) | Ins::WriteTemporary(_) => {
                 (1, 1)
             }
@@ -182,6 +183,8 @@ fn stack_depth(shifted_memory: &[ShiftedMemory], code: &[Ins]) -> usize {
 enum Ins {
     Push(f32),
     Pop,
+    StoreTemporary(i32),
+    StoreValue(i32, i32, f32),
     Read(i32, i32),
     ReadAt(i32),
     ReadTemporary(i32),
@@ -527,21 +530,25 @@ impl Program {
     // Compiles the straight subtrees that branching code runs, so they run as one loop.
     fn compile_straight(&mut self) {
         let count = self.nodes.len();
+        // A root is unused or entered from at least one branching parent.
+        let mut used = vec![false; count];
         let mut entered = vec![false; count];
         for node in 0..count {
-            if self.straight[node] == 0 {
-                self.children(node, |child| entered[child] = true);
-            }
-        }
-        // callbacks start at nodes no other node uses
-        let mut used = vec![false; count];
-        for node in 0..count {
-            self.children(node, |child| used[child] = true);
+            let branching = self.straight[node] == 0;
+            self.children(node, |child| {
+                used[child] = true;
+                entered[child] |= branching;
+            });
         }
         let mut code = Vec::new();
         let mut entries = vec![(u32::MAX, 0, false); count];
         for node in 0..count {
             if self.straight[node] == 0 || !(entered[node] || !used[node]) {
+                continue;
+            }
+            if let Node::Select(test, ..) = self.nodes[node]
+                && matches!(self.nodes[test], Node::ScalarBinary(..))
+            {
                 continue;
             }
             let start = code.len();
@@ -562,6 +569,23 @@ impl Program {
         self.entries = entries;
     }
 
+    // Statements in straight sequences still pay their original step cost.
+    fn emit_discard(&self, node: usize, code: &mut Vec<Ins>) {
+        match self.nodes[node] {
+            Node::WriteTemporary(Offset::Fixed(at), value)
+            | Node::WriteTemporaryAndReturn(at, value, _) => {
+                self.emit(value, code);
+                code.push(Ins::StoreTemporary(at));
+            }
+            Node::WriteValue(block, at, value) => code.push(Ins::StoreValue(block, at, value)),
+            Node::Value(_) => {}
+            _ => {
+                self.emit(node, code);
+                code.push(Ins::Pop);
+            }
+        }
+    }
+
     fn emit(&self, node: usize, code: &mut Vec<Ins>) {
         match &self.nodes[node] {
             Node::Value(value) => code.push(Ins::Push(*value)),
@@ -570,9 +594,10 @@ impl Program {
                 match op {
                     Execute | Execute0 => {
                         for (i, &arg) in args.iter().enumerate() {
-                            self.emit(arg, code);
                             if i + 1 < args.len() || matches!(op, Execute0) {
-                                code.push(Ins::Pop);
+                                self.emit_discard(arg, code);
+                            } else {
+                                self.emit(arg, code);
                             }
                         }
                         if args.is_empty() || matches!(op, Execute0) {
@@ -597,6 +622,11 @@ impl Program {
                         }
                         code.push(Ins::Memory(*mode, *address, args.len() as u8));
                     }
+                    Equal | NotEqual | Greater | GreaterOr | Less | LessOr | Min | Max => {
+                        self.emit(args[0], code);
+                        self.emit(args[1], code);
+                        code.push(Ins::Binary(*op));
+                    }
                     _ if args.len() == 1 && Self::is_unary(*op) => {
                         self.emit(args[0], code);
                         code.push(Ins::Unary(*op));
@@ -616,8 +646,7 @@ impl Program {
             }
             Node::Sequence(body, value) => {
                 for &instruction in body.iter() {
-                    self.emit(instruction, code);
-                    code.push(Ins::Pop);
+                    self.emit_discard(instruction, code);
                 }
                 code.push(Ins::Push(*value));
             }
@@ -696,6 +725,10 @@ impl Program {
         for ins in &self.code[start..start + len] {
             let value = match *ins {
                 Ins::Push(value) => value,
+                Ins::StoreTemporary(at) => {
+                    state.write_temporary(at, pop!());
+                    continue;
+                }
                 Ins::Pop => {
                     top -= 1;
                     continue;
@@ -737,11 +770,14 @@ impl Program {
                     state.write_temporary(at, value);
                     result
                 }
-                Ins::WriteValue(block, at, value) => {
+                Ins::WriteValue(block, at, value) | Ins::StoreValue(block, at, value) => {
                     if block == TEMPORARY_BLOCK {
                         state.write_temporary(at, value);
                     } else {
                         state.write(block, i64::from(at), value);
+                    }
+                    if matches!(ins, Ins::StoreValue(..)) {
+                        continue;
                     }
                     value
                 }
@@ -957,11 +993,13 @@ impl Program {
                 }
             }
             Node::Select(test, yes, no) => {
-                if self.straight(*test, state) != 0.0 {
-                    *yes
-                } else {
-                    *no
-                }
+                let condition = match self.nodes[*test] {
+                    Node::ScalarBinary(op, left, right) => {
+                        binary(op, left.read(state), right.read(state))
+                    }
+                    _ => self.straight(*test, state),
+                };
+                if condition != 0.0 { *yes } else { *no }
             }
             Node::Sequence(body, value) => {
                 for &instruction in body.iter() {

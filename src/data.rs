@@ -170,17 +170,19 @@ mod scan {
         }
 
         fn index(&mut self) -> Option<usize> {
-            let text = self.number()?;
-            if text.is_empty() || text.len() > 15 || !text.iter().all(u8::is_ascii_digit) {
-                return None;
+            self.space();
+            let mut value = 0usize;
+            let start = self.at;
+            while let Some(digit @ b'0'..=b'9') = self.peek() {
+                if self.at != start && value == 0 {
+                    return None;
+                }
+                value = value
+                    .checked_mul(10)?
+                    .checked_add(usize::from(digit - b'0'))?;
+                self.at += 1;
             }
-            if text.len() > 1 && text[0] == b'0' {
-                return None;
-            }
-            Some(
-                text.iter()
-                    .fold(0usize, |n, d| n * 10 + usize::from(d - b'0')),
-            )
+            (self.at != start).then_some(value)
         }
 
         fn node(&mut self, names: &mut HashMap<&'a [u8], Rc<str>>) -> Option<RawNode> {
@@ -596,6 +598,8 @@ mod tests {
             r#"{"nodes": [{"func": "A\u0064d", "args": [0]}]}"#,
             r#"{"nodes": [{"value": 01}]}"#,
             r#"{"nodes": [{"func": "Add", "args": [1.0]}]}"#,
+            r#"{"nodes": [{"func": "Add", "args": [01]}]}"#,
+            r#"{"nodes": [{"func": "Add", "args": [18446744073709551616]}]}"#,
             r#"{"nodes": [{"func": "Add"}]}"#,
             r#"{"nodes": [], "nodes": []}"#,
             r#"{"nodes": [{"value": null}]}"#,
