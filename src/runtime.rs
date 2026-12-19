@@ -525,19 +525,21 @@ impl State {
         }
         // every value is read before any is written, as the blocks may overlap; most copies are small enough
         // not to need the heap, which threads would wait on each other for
-        let read = |state: &Self, i: i64| state.read(src, si.saturating_add(i.saturating_sub(di)));
         let length = (end - start) as usize;
         let mut small = [0.0; 64];
-        let mut large = Vec::new();
+        let mut large;
         let values = if length <= small.len() {
-            for (value, i) in small.iter_mut().zip(start..end) {
-                *value = read(self, i);
-            }
-            &small[..length]
+            &mut small[..length]
         } else {
-            large.extend((start..end).map(|i| read(self, i)));
-            &large[..]
+            large = vec![0.0; length];
+            &mut large[..]
         };
+        let source = self.block(src);
+        let first = si.saturating_add(start.saturating_sub(di));
+        let skip = first.saturating_neg().clamp(0, length as i64) as usize;
+        let offset = first.clamp(0, source.len() as i64) as usize;
+        let available = (length - skip).min(source.len() - offset);
+        values[skip..skip + available].copy_from_slice(&source[offset..offset + available]);
         self.writable(dst)[start as usize..end as usize].copy_from_slice(values);
         if dst == TEMPORARY_BLOCK {
             self.temp_end = self.temp_end.max(end as usize);

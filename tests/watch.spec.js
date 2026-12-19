@@ -1378,6 +1378,20 @@ test("compiles Watch callbacks to WebAssembly with the interpreter's results, st
                         c("DecrementPre", v(T), v(21)),                     // returns old 9
                         c("Get", v(T), v(21))))                              // 8
             },
+            discardedStores: (v, c) => {
+                const temp = v(10000), get = i => c("Get", temp, v(i))
+                return c("Execute",
+                    c("Execute0", v(12), c("Set", temp, v(0), v(4)), c("Set", temp, v(1), c("Add", get(0), v(3)))),
+                    c("Execute", c("Set", temp, v(2), c("Max", get(1), c("Add", get(0), v(5)))), v(0)),
+                    c("Add", get(2), c("If", c("Greater", get(1), get(0)), v(10), v(20))))
+            },
+            overlappingCopy: (v, c) => {
+                const temp = v(10000), get = i => c("Get", temp, v(i))
+                return c("Execute", c("Set", temp, v(0), v(3)), c("Set", temp, v(1), v(5)),
+                    c("Copy", temp, v(-1), temp, v(0), v(3)),
+                    c("Copy", temp, v(0), temp, v(-1), v(66)),
+                    c("Add", c("Multiply", get(0), v(10)), get(1)))
+            },
             temporaryReturn: (v, c) => {
                 const T = 10000
                 return c("Add", c("Execute", c("Set", v(T), v(5), c("Add", v(1), v(2))), v(4)), c("Get", v(T), v(5)))
@@ -1422,6 +1436,8 @@ test("compiles Watch callbacks to WebAssembly with the interpreter's results, st
     expect(results.limit.compiled.value).toContain("Watch execution limit exceeded")
     expect(results.fault.compiled.value).toContain("Spawn references unknown archetype 7")
     expect(results.bigJump.compiled.value).toEqual([10042])
+    expect(results.discardedStores.interpreted.value).toEqual([19])
+    expect(results.overlappingCopy.interpreted.value).toEqual([35])
 })
 
 test("preserves spawn callbacks when moving across time ranges in either direction", async ({ page }) => {
@@ -1849,6 +1865,7 @@ test("takes typed values on sliders and follows site theme variables without cha
     await expect(speed).toHaveValue("8.5")
     await settings.getByRole("button", { name: "Apply", exact: true }).click()
     await expect.poll(() => page.evaluate(() => window.player.getOptions()["#NOTE_SPEED"])).toBe(8.5)
+    await expect(settings).toBeHidden()
     await page.getByText("Settings", { exact: true }).click()
     await readout.click()
     await field.fill("3")
