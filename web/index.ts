@@ -27,6 +27,8 @@ export type { ParallelInfo } from "./parallel.js"
 export { exportHeights, exportSize, exportSupported } from "./export.js"
 export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
 export { translateEngineText } from "./localization.js"
+export { readCollection } from "./collection.js"
+export type { CollectionEngine, CollectionItem, CollectionItemType, SonolusCollection } from "./collection.js"
 export { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
 
 const startTime = -2
@@ -1054,6 +1056,10 @@ export async function mountWatchPreview(container: HTMLElement, source: PreviewS
         .settings-panel [part~="settings-note"] { opacity:.75; padding:2px 0 }
         .settings-panel progress { width:100%; accent-color:var(--sonolus-preview-accent, #93abff) }
         .settings-panel a { color:var(--sonolus-preview-accent, #93abff) }
+        .settings-actions { position:sticky; bottom:-10px; z-index:1; display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:6px; margin:0 -10px -10px; padding:8px 10px 10px; background:var(--sonolus-preview-panel-background, #171a22); border-top:1px solid var(--sonolus-preview-border, #525c72) }
+        .settings-actions[hidden], .settings-actions [hidden] { display:none }
+        .settings-actions [role=alert] { flex:1 1 100%; overflow-wrap:anywhere }
+        .settings-actions [role=alert]:empty { display:none }
         .value-input { box-sizing:content-box; min-width:0; margin:0; padding:0 2px; font:inherit; color:inherit; text-align:right; background:var(--sonolus-preview-input-background, transparent); border:1px solid var(--sonolus-preview-border, #525c72); border-radius:3px }
         .player:focus-visible { outline:2px solid var(--sonolus-preview-accent, #93abff); outline-offset:-2px }
         .seek-indicator { position:absolute; top:40%; transform:translateY(-50%); padding:6px 12px; border-radius:999px; background:rgba(0,0,0,.55); color:#fff; font-weight:600; font-variant-numeric:tabular-nums; pointer-events:none }

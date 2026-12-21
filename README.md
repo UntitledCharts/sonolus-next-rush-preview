@@ -6,7 +6,7 @@ A web chart player that runs compiled Sonolus Watch engines and LevelData in Rus
 
 Download `sonolus-next-rush-preview.html` from [Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases) and open it in a current browser. This single file includes the Next Rush Watch engine, a basic skin, the worker and the WebAssembly runtime. It runs offline without a local server. You can also serve the same file as a static page. Some mobile file viewers block scripts, so open the hosted page in a browser if the downloaded file cannot run.
 
-Choose a LevelData file (plain JSON or gzip, including `.nsld`), optionally add music and a matching replay, then select **Open preview** and press **Play**. **Change files** pauses playback and keeps the selections. **Reset** clears them. Under **Additional resources and custom engine**, you can supply a skin or particles with their textures, effects with their audio, a background, a music video, or another Watch engine with its configuration and optional ROM. Use the matching resource files for the intended appearance and sound. Playback reads the files locally.
+Choose a LevelData file (plain JSON or gzip, including `.nsld`), optionally add music and a matching replay, then select **Open preview** and press **Play**. **Change files** pauses playback and keeps the selections. **Reset** clears them. Under **Additional resources and custom engine**, you can supply a skin or particles with their textures, effects with their audio, a background, a music video, or another Watch engine with its configuration and optional ROM. Use the matching resource files for the intended appearance and sound. You can also choose a Sonolus collection package (`.scp`) under **Engine (.scp)** or **Skin (.scp)**. An engine package supplies the engine's Watch data, configuration and ROM, along with its own skin, background, effect and particles when the package contains their files. A skin package replaces the engine's skin. If a package holds several engines or skins, pick one from the list that appears. Individually selected files take precedence over packages. Playback reads the files locally.
 
 The desktop downloads run the same player inside Electron. Extract the entire archive before opening the app.
 
@@ -80,6 +80,19 @@ How the workers share the work depends on whether the page is cross-origin isola
 
 Either way, frames come out the same as from a single worker. Only particle and looped sound handle numbers can differ, and random numbers drawn in parallel updates. If the workers cannot start, as in browsers without nested workers, or one fails later, the engine's worker runs every update itself. On an isolated page where threads cannot start, the copies take over. `preview.parallel` reports how the parallel updates run, as `{ mode, workers }`, where `mode` is `"off"`, `"workers"`, or `"threads"`.
 
+To take an engine, skin, background, effect or particles from a Sonolus collection package (`.scp`), read it with `readCollection()`. `collection.items` lists the package's items by kind. Leave out the name when the package holds one item of that kind.
+
+```js
+import { readCollection } from "@untitledcharts/sonolus-next-rush-preview"
+
+const collection = await readCollection(scpFile)
+const engine = await collection.engine()
+const skin = await collection.skin("my-skin")
+const preview = await mountWatchPreview(container, { ...engine, skin, level: levelData })
+```
+
+`engine()` returns the engine's Watch data, configuration and ROM, with its skin, background, effect and particles where the package contains their files. Compressed entries need `DecompressionStream`.
+
 Set `source.replay` to a Sonolus ReplayData resource or a collection package (`.scp`) to play the recorded gameplay. Use the matching Watch engine and LevelData. For a collection, supply the same LevelData as the replay's level. If the collection contains multiple replays, select one by its item name with `replay: { data: collectionFile, name: "replay-item-name" }`. A collection supplies its recorded engine options. With standalone ReplayData, you can supply those options as `replay: { data: replayData, configuration: replayConfiguration }`. A replay with recorded options plays with them, and its engine settings are locked, until the viewer chooses to override them (see [Replay settings](#replay-settings)). A replay always plays at its recorded speed, because its recorded times only line up at that speed.
 
 Use `WatchPreview.create(canvas, source)` to connect your own controls. The player provides `play()`, `pause()`, and `seek(seconds)` and emits `timeupdate`, `seeked`, and `ended` events. `seek()` returns a promise that resolves once the frame at the new time is drawn, when `seeked` fires. Set engine options by name in `source.runtime.options`.
@@ -135,7 +148,7 @@ The controls follow the nearest HTML `lang` attribute, including changes while m
 
 Use `source.runtime.options` for initial overrides. A custom settings UI can read `preview.engineOptions`, `preview.optionCategories`, `preview.getOptions()`, and `preview.isOptionAvailable(name)`. Call `await preview.setOptions({ "#NOTE_SPEED": 7 })` to apply changes by engine option name. The player emits `optionschange` after applying the settings. To show option titles, values, and category names the way the built-in panel does, pass them to `translateEngineText(text, language)`, which reads Sonolus `##LOCALIZE:` text and names standard options. Pass `{ settings: false }` to `mountWatchPreview()` to hide the built-in panel.
 
-Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-unavailable)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-color)`, `::part(settings-value)`, `::part(settings-apply)`, and `::part(settings-error)`. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`, and the tap indicator group exposes `::part(tap-indicators)`. The FPS counter's row and checkbox are `::part(fps-counter-row)` and `::part(fps-counter-toggle)`.
+Style the settings UI with `::part(settings-toggle)`, `::part(settings-panel)`, `::part(settings-group)`, `::part(settings-heading)`, `::part(settings-row)`, `::part(settings-unavailable)`, `::part(settings-label)`, `::part(settings-input)`, `::part(settings-slider)`, `::part(settings-checkbox)`, `::part(settings-select)`, `::part(settings-color)`, `::part(settings-value)`, `::part(settings-apply)`, `::part(settings-actions)`, and `::part(settings-error)`. The **Apply** button appears once an engine setting differs from the applied value, in `::part(settings-actions)`, a bar pinned to the bottom of the panel, so it stays in view however far the panel is scrolled. The volume sliders also expose `::part(bgm-volume)` and `::part(sfx-volume)`, and the tap indicator group exposes `::part(tap-indicators)`. The FPS counter's row and checkbox are `::part(fps-counter-row)` and `::part(fps-counter-toggle)`.
 
 ```css
 .sonolus-next-rush-preview::part(settings-panel) { background: #262642; }
