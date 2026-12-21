@@ -77,8 +77,27 @@ function fileInput(key: string, title: string, parent: string) {
     return { label, input }
 }
 
+// the individual resource files, folded under the packages since most charts need none of them
+const raw = document.createElement("details")
+raw.className = "raw"
+const rawSummary = document.createElement("summary")
+rawSummary.textContent = ko ? "개별 파일" : "Individual files"
+const rawFiles = document.createElement("div")
+rawFiles.id = "raw"
+raw.append(rawSummary, rawFiles)
+const rawCount = document.createElement("span")
+rawCount.className = "count"
+rawSummary.append(rawCount)
+function countRaw() {
+    const count = Array.from(rawFiles.querySelectorAll("input")).filter(input => input.files?.length).length
+    rawCount.textContent = count ? (ko ? " · " + count + "개 선택됨" : " · " + count + " selected") : ""
+}
+rawFiles.addEventListener("change", countRaw)
+form.addEventListener("reset", () => setTimeout(countRaw))
+
 function field(key: string, title?: string) {
-    const { input } = fileInput(key, title ?? key, title ? "#files" : "#extras")
+    if (!title && !raw.isConnected) document.querySelector("#extras")!.append(raw)
+    const { input } = fileInput(key, title ?? key, title ? "#files" : "#raw")
     input.required = key === "LevelData"
     return () => input.files?.[0]
 }
@@ -154,6 +173,7 @@ const engineConfig = field("EngineConfiguration")
 const rom = field("EngineRom")
 
 function requireFile(file: File | undefined, name: string) {
+    if (!file && rawFiles.querySelector(`[name=${name}]`)) raw.open = true
     if (!file) throw new Error(ko ? name + " 파일을 선택하세요." : "Select " + name + ".")
     return file
 }
