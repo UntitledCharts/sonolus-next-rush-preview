@@ -18,6 +18,8 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.targets.outputs.desktop }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -43,10 +45,38 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run check
+      - name: Select desktop builds
+        id: targets
+        env:
+          ALL_PLATFORMS: ${{ github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          if [[ -f desktop/package-lock.json ]]; then
+            if [[ "$ALL_PLATFORMS" == true ]]; then
+              echo 'desktop=["ubuntu-latest","windows-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
+            else
+              echo 'desktop=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Build and play the offline HTML
+        if: steps.targets.outputs.desktop != ''
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+          node smoke.ts --html
+      - uses: actions/upload-artifact@v7
+        if: steps.targets.outputs.desktop != ''
+        with:
+          name: desktop-app
+          path: desktop/app/
+          if-no-files-found: error
       - name: Package renderer
         run: |
           assets="$RUNNER_TEMP/preview-assets"
           mkdir -p "$assets"
+          if [[ -f desktop/app/index.html ]]; then
+            cp desktop/app/index.html "$assets/sonolus-next-rush-preview.html"
+          fi
           npm pack --ignore-scripts --pack-destination "$assets"
           zip -j "$assets/sonolus-next-rush-preview.zip" dist/*.js dist/*.d.ts dist/*.wasm
       - uses: actions/upload-artifact@v7
@@ -56,9 +86,67 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  release:
-    if: github.event_name == 'release' || inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v')
+  desktop:
     needs: check
+    if: needs.check.outputs.desktop != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.check.outputs.desktop) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-app
+          path: desktop/app
+      - name: Package desktop app with checked renderer
+        working-directory: desktop
+        run: |
+          npm ci
+          node package.ts
+      - run: npm ci
+        if: runner.os == 'Linux'
+      - name: Play a local chart in the packaged app
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        run: xvfb-run -a node smoke.ts
+      - name: Archive desktop app
+        shell: bash
+        working-directory: desktop/out
+        run: |
+          mkdir -p ../assets
+          for dir in sonolus-next-rush-preview-*; do
+            case "$dir" in
+              *-linux-*) tar czf "../assets/$dir.tar.gz" "$dir" ;;
+              *-darwin-*) ditto -c -k --keepParent "$dir/sonolus-next-rush-preview.app" "../assets/$dir.zip" ;;
+              *-win32-*) 7z a -tzip "../assets/$dir.zip" "$dir" ;;
+              *) exit 1 ;;
+            esac
+          done
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: sonolus-next-rush-preview-${{ matrix.os }}
+          path: desktop/assets/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      (needs.desktop.result == 'success' || needs.check.outputs.desktop == '') &&
+      (github.event_name == 'release' || inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [check, desktop]
     runs-on: ubuntu-latest
     concurrency:
       group: release-${{ inputs.release_tag || github.event.release.tag_name || github.ref_name }}
@@ -67,17 +155,24 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: sonolus-next-rush-preview
+          pattern: sonolus-next-rush-preview*
+          merge-multiple: true
           path: release-assets
       - name: Attach assets to release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name || github.ref_name }}
+          DESKTOP: ${{ needs.check.outputs.desktop }}
           REPLACE_ASSETS: ${{ github.event_name == 'release' || inputs.release_tag != '' }}
         shell: bash
         run: |
           assets=(release-assets/*.tgz release-assets/sonolus-next-rush-preview.zip)
+          if [[ -n "$DESKTOP" ]]; then
+            assets+=(release-assets/sonolus-next-rush-preview.html
+                     release-assets/sonolus-next-rush-preview-{win32-x64,darwin-arm64,darwin-x64}.zip
+                     release-assets/sonolus-next-rush-preview-linux-x64.tar.gz)
+          fi
           for asset in "${assets[@]}"; do
             test -f "$asset"
           done

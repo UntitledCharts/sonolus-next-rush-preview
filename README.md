@@ -2,6 +2,23 @@
 
 A web chart player that runs compiled Sonolus Watch engines and LevelData in Rust and WebAssembly. The supplied engine defines how notes, slides, stages, and timing behave. The player supports Watch mode for chart autoplay and requires WebAssembly and a WebGL or Canvas 2D context.
 
+## Play local charts
+
+Download `sonolus-next-rush-preview.html` from [Releases](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases) and open it in a current browser. This single file includes the Next Rush Watch engine, a basic skin, the worker and the WebAssembly runtime. It runs offline without a local server. You can also serve the same file as a static page. Some mobile file viewers block scripts, so open the hosted page in a browser if the downloaded file cannot run.
+
+Choose a LevelData file (plain JSON or gzip, including `.nsld`), optionally add music and a matching replay, then select **Open preview** and press **Play**. **Change files** pauses playback and keeps the selections. **Reset** clears them. Under **Additional resources and custom engine**, you can supply a skin or particles with their textures, effects with their audio, a background, a music video, or another Watch engine with its configuration and optional ROM. Use the matching resource files for the intended appearance and sound. Playback reads the files locally.
+
+The desktop downloads run the same player inside Electron. Extract the entire archive before opening the app.
+
+| System | Archive suffix | Open |
+| --- | --- | --- |
+| Windows x64 | `-win32-x64.zip` | `sonolus-next-rush-preview.exe` |
+| macOS Apple silicon | `-darwin-arm64.zip` | `sonolus-next-rush-preview.app` |
+| macOS Intel | `-darwin-x64.zip` | `sonolus-next-rush-preview.app` |
+| Linux x64 | `-linux-x64.tar.gz` | `sonolus-next-rush-preview` |
+
+These builds have no publisher signature or Apple notarization. Your operating system may restrict them. The standalone HTML works independently of Electron.
+
 ## Embed the player
 
 Download the npm tarball from the [latest release](https://github.com/UntitledCharts/sonolus-next-rush-preview/releases/latest) and install it using the downloaded file's path.
@@ -321,10 +338,21 @@ npm pack
 
 Run `npm run hooks` to install the local pre-push hook. It runs the same checks as GitHub Actions, which runs on pushes and pull requests.
 
+### Standalone builds
+
+After running `npm ci` and `npm run build` in the repository root, run the following commands from the root.
+
+```sh
+npm ci --prefix desktop
+npm run build --prefix desktop
+```
+
+Open `desktop/app/index.html` directly, run `npm start --prefix desktop` to launch the desktop app or run `npm run package --prefix desktop` to package it under `desktop/out/`. The desktop build reads the version from the root package.
+
 ## Release
 
-After a successful check, GitHub Actions uploads the npm tarball and the static web ZIP as the `sonolus-next-rush-preview` artifact.
+After a successful check, GitHub Actions uploads the npm tarball, the static web ZIP and the standalone HTML as the `sonolus-next-rush-preview` artifact.
 
-Publish a GitHub release with the tag you want to build. The workflow builds that tag and uploads both files to the same release, replacing any assets with the same names. To rebuild an existing release, run **Check and build renderer** from the Actions tab and enter its tag in `release_tag`.
+Publish a GitHub release with the tag you want to build. The workflow builds that tag and attaches these files and the Windows, macOS and Linux archives to the same release, replacing any assets with the same names. To rebuild an existing release, run **Check and build renderer** from the Actions tab and enter its tag in `release_tag`.
 
-If the repository uses immutable releases, push a `v<version>` tag first. The workflow creates a draft with both files attached. Publish the draft after the workflow completes.
+If the repository uses immutable releases, push a `v<version>` tag first. The workflow creates a draft with the assets attached. Publish the draft after the workflow completes.

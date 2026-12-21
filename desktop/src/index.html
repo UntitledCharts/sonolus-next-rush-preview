@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>sonolus-next-rush-preview</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-SCRIPT_HASH' 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:; connect-src blob:; base-uri 'none'; form-action 'none'">
+    <style>/* STYLE */</style>
+    <script type="module">/* SCRIPT */</script>
+    <!-- Next Rush engine
+ENGINE_LICENSE
+    -->
+</head>
+<body>
+    <header>
+        <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+            <path fill="#69f2d1" d="M2 26 10 4h4L8 26zM12 26l5-22h4l-3 22zM22 26l2-22h3l1 22z"/>
+            <path stroke="#10131e" stroke-width="3" d="M0 18h30M0 22h30"/>
+        </svg>
+        <strong>sonolus-next-rush-preview</strong>
+        <span id="filename"></span>
+        <button id="edit" hidden></button>
+    </header>
+    <main id="stage"></main>
+    <section>
+        <form>
+            <h1></h1>
+            <p id="hint"></p>
+            <div id="files"></div>
+            <details>
+                <summary></summary>
+                <div id="extras"></div>
+            </details>
+            <p role="alert"></p>
+            <footer>
+                <button type="reset"></button>
+                <button id="back" type="button" hidden></button>
+                <button type="submit"></button>
+            </footer>
+        </form>
+        <progress hidden max="1"></progress>
+    </section>
+</body>
+</html>
