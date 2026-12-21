@@ -37,8 +37,8 @@ let player: WatchPreview | undefined
 
 document.querySelector("h1")!.textContent = ko ? "차트 열기" : "Open a chart"
 document.querySelector("#hint")!.textContent = ko
-    ? "Next Rush 엔진과 기본 스킨이 포함되어 있습니다. 음악과 리플레이는 선택 사항이며, 다른 엔진과 스킨은 .scp로 불러올 수 있습니다."
-    : "Next Rush and a basic skin are included. Music and replay files are optional. Other engines and skins can come from .scp packages."
+    ? "Next Rush 엔진과 기본 스킨이 포함되어 있습니다. 음악과 리플레이는 선택 사항이며, 다른 엔진, 스킨, 배경, 파티클, 효과음은 .scp로 불러올 수 있습니다."
+    : "Next Rush and a basic skin are included. Music and replay files are optional. Other engines, skins, backgrounds, particles and sound effects can come from .scp packages."
 document.querySelector("summary")!.textContent = ko ? "추가 리소스 및 다른 엔진" : "Additional resources and custom engine"
 document.querySelector("[type=submit]")!.textContent = ko ? "프리뷰 열기" : "Open preview"
 document.querySelector("[type=reset]")!.textContent = ko ? "초기화" : "Reset"
@@ -50,7 +50,29 @@ function fileInput(key: string, title: string, parent: string) {
     const input = document.createElement("input")
     input.type = "file"
     input.name = key
-    label.append(title, input)
+    // each file can be removed on its own, without resetting the whole form
+    const clear = document.createElement("button")
+    clear.type = "button"
+    clear.className = "clear"
+    clear.textContent = "×"
+    clear.title = ko ? "선택 취소" : "Remove"
+    clear.setAttribute("aria-label", (ko ? "선택 취소: " : "Remove ") + title)
+    clear.hidden = true
+    clear.onclick = () => {
+        input.value = ""
+        input.dispatchEvent(new Event("change"))
+    }
+    input.addEventListener("change", () => { clear.hidden = !input.files?.length })
+    form.addEventListener("reset", () => { clear.hidden = true })
+    const control = document.createElement("span")
+    control.className = "file"
+    control.append(input, clear)
+    // the input is named by its title alone, not by the remove button inside the same label
+    const name = document.createElement("span")
+    name.id = "title-" + key
+    name.textContent = title
+    input.setAttribute("aria-labelledby", name.id)
+    label.append(name, control)
     document.querySelector(parent)!.append(label)
     return { label, input }
 }
@@ -69,6 +91,7 @@ function collectionField(key: string, title: string, type: CollectionItemType) {
     select.hidden = true
     label.append(select)
     let opened: { file: File, collection: Promise<SonolusCollection> } | undefined
+    let shown = ""
 
     function open(file: File) {
         if (opened?.file !== file) opened = { file, collection: readCollection(file) }
@@ -78,16 +101,20 @@ function collectionField(key: string, title: string, type: CollectionItemType) {
         select.hidden = true
         select.replaceChildren()
         const file = input.files?.[0]
-        if (!file) return
+        if (!file) {
+            opened = undefined
+            if (shown && error.textContent === shown) error.textContent = ""
+            return
+        }
         try {
             const items = (await open(file)).items[type]
             if (input.files?.[0] !== file) return
             if (!items.length) throw new Error(ko ? file.name + "에 " + title.replace(" (.scp)", "") + " 항목이 없습니다." : file.name + " has no " + type + ".")
             select.append(...items.map(item => new Option(item.title === item.name ? item.name : item.title + " (" + item.name + ")", item.name)))
             select.hidden = items.length < 2
-            error.textContent = ""
+            error.textContent = shown = ""
         } catch (cause) {
-            error.textContent = cause instanceof Error ? cause.message : String(cause)
+            error.textContent = shown = cause instanceof Error ? cause.message : String(cause)
         }
     })
     form.addEventListener("reset", () => {
@@ -108,6 +135,9 @@ const bgm = field("LevelBgm", ko ? "음악" : "Music")
 const replay = field("ReplayData", ko ? "리플레이 (.scp, 데이터)" : "Replay (.scp or data)")
 const engineCollection = collectionField("EngineCollection", ko ? "엔진 (.scp)" : "Engine (.scp)", "engines")
 const skinCollection = collectionField("SkinCollection", ko ? "스킨 (.scp)" : "Skin (.scp)", "skins")
+const backgroundCollection = collectionField("BackgroundCollection", ko ? "배경 (.scp)" : "Background (.scp)", "backgrounds")
+const particleCollection = collectionField("ParticleCollection", ko ? "파티클 (.scp)" : "Particles (.scp)", "particles")
+const effectCollection = collectionField("EffectCollection", ko ? "효과음 (.scp)" : "Sound effects (.scp)", "effects")
 const configuration = field("ReplayConfiguration")
 const image = field("BackgroundImage")
 const backgroundData = field("BackgroundData")
@@ -132,7 +162,10 @@ async function source(): Promise<PreviewSource> {
     const custom = watch() || engineConfig() || rom()
     const engineScp = await engineCollection()
     const skinScp = await skinCollection()
-    // files picked one by one take precedence over the packages, and the skin package over the engine's own skin
+    const backgroundScp = await backgroundCollection()
+    const particleScp = await particleCollection()
+    const effectScp = await effectCollection()
+    // files picked one by one take precedence over the packages, and each resource's own package over the engine's
     const packaged = engineScp && await engineScp.collection.engine(engineScp.name)
     return {
         level: requireFile(level(), "LevelData"),
@@ -146,17 +179,17 @@ async function source(): Promise<PreviewSource> {
         } : undefined,
         background: image() || backgroundData() || backgroundConfig() ? {
             image: requireFile(image(), "BackgroundImage"), data: backgroundData(), configuration: backgroundConfig(),
-        } : packaged?.background,
+        } : backgroundScp ? await backgroundScp.collection.background(backgroundScp.name) : packaged?.background,
         mv: video() ? { video: video()! } : undefined,
         skin: skinData() || skinTexture() ? {
             data: requireFile(skinData(), "SkinData"), texture: requireFile(skinTexture(), "SkinTexture"),
         } : skinScp ? await skinScp.collection.skin(skinScp.name) : packaged?.skin ?? await basicSkin(),
         particle: particleData() || particleTexture() ? {
             data: requireFile(particleData(), "ParticleData"), texture: requireFile(particleTexture(), "ParticleTexture"),
-        } : packaged?.particle,
+        } : particleScp ? await particleScp.collection.particle(particleScp.name) : packaged?.particle,
         effect: effectData() || effectAudio() ? {
             data: requireFile(effectData(), "EffectData"), audio: requireFile(effectAudio(), "EffectAudio"),
-        } : packaged?.effect,
+        } : effectScp ? await effectScp.collection.effect(effectScp.name) : packaged?.effect,
     }
 }
 

@@ -26,6 +26,8 @@ h1 { margin: 0; font-size: 24px; }
 p { color: #a7b4ce; margin: 8px 0 22px; line-height: 1.6; }
 label { display: grid; grid-template-columns: 36% 1fr; padding: 7px 0; }
 input, select { min-width: 0; width: 100%; color: #b5c6e8; font: inherit; }
+.file { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.clear { flex: none; width: 30px; height: 30px; padding: 0; line-height: 1; font-size: 18px; color: #c6d2ee; }
 select { grid-column: -2; background: #10141f; border: 1px solid #3b4762; border-radius: 7px; padding: 6px 8px; }
 button, input::file-selector-button {
     background: #293349;
