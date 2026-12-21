@@ -25,7 +25,9 @@
     "build:memory64": "node scripts/build.ts memory64",
     "build:wasi": "node scripts/build.ts wasi",
     "test": "playwright test",
-    "check": "cargo fmt --check && cargo clippy --locked --all-targets --target wasm32-unknown-unknown -- -D warnings && cargo clippy --locked --features cli --bin preview-frame --target wasm32-wasip3 -- -D warnings && npm run build && npm test",
+    "check:rust": "cargo fmt --check && cargo clippy --locked --all-targets --target wasm32-unknown-unknown -- -D warnings && cargo clippy --locked --features cli --bin preview-frame --target wasm32-wasip3 -- -D warnings && cargo test --locked --lib",
+    "check": "npm run check:rust && tsc --noEmit",
+    "test:release": "npm run build && npm test",
     "prepack": "npm run build",
     "hooks": "git config core.hooksPath .githooks"
   },
