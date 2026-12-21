@@ -27,6 +27,8 @@ export type { ParallelInfo } from "./parallel.js"
 export { exportHeights, exportSize, exportSupported } from "./export.js"
 export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
 export { translateEngineText } from "./localization.js"
+export { readCollection } from "./collection.js"
+export type { CollectionEngine, CollectionItem, CollectionItemType, SonolusCollection } from "./collection.js"
 export { getReplayOverridePreference, setReplayOverridePreference } from "./preferences.js"
 
 const startTime = -2

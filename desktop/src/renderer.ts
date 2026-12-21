@@ -1,4 +1,4 @@
-import { mountWatchPreview, type PreviewSource, type WatchPreview } from "../../dist/index.js"
+import { mountWatchPreview, readCollection, type CollectionItemType, type PreviewSource, type SonolusCollection, type WatchPreview } from "../../dist/index.js"
 import { basicSkin } from "./skin.js"
 
 declare const embedded: Record<"watch" | "configuration" | "rom" | "worker" | "wasm" | "modern", string>
@@ -37,28 +37,77 @@ let player: WatchPreview | undefined
 
 document.querySelector("h1")!.textContent = ko ? "차트 열기" : "Open a chart"
 document.querySelector("#hint")!.textContent = ko
-    ? "Next Rush 엔진과 기본 스킨이 포함되어 있습니다. 음악과 리플레이는 선택 사항입니다."
-    : "Next Rush and a basic skin are included. Music and replay files are optional."
+    ? "Next Rush 엔진과 기본 스킨이 포함되어 있습니다. 음악과 리플레이는 선택 사항이며, 다른 엔진과 스킨은 .scp로 불러올 수 있습니다."
+    : "Next Rush and a basic skin are included. Music and replay files are optional. Other engines and skins can come from .scp packages."
 document.querySelector("summary")!.textContent = ko ? "추가 리소스 및 다른 엔진" : "Additional resources and custom engine"
 document.querySelector("[type=submit]")!.textContent = ko ? "프리뷰 열기" : "Open preview"
 document.querySelector("[type=reset]")!.textContent = ko ? "초기화" : "Reset"
 edit.textContent = ko ? "파일 변경" : "Change files"
 back.textContent = ko ? "돌아가기" : "Back"
 
-function field(key: string, title?: string) {
+function fileInput(key: string, title: string, parent: string) {
     const label = document.createElement("label")
     const input = document.createElement("input")
     input.type = "file"
     input.name = key
+    label.append(title, input)
+    document.querySelector(parent)!.append(label)
+    return { label, input }
+}
+
+function field(key: string, title?: string) {
+    const { input } = fileInput(key, title ?? key, title ? "#files" : "#extras")
     input.required = key === "LevelData"
-    label.append(title ?? key, input)
-    document.querySelector(title ? "#files" : "#extras")!.append(label)
     return () => input.files?.[0]
+}
+
+// a Sonolus collection package, with a list to choose from when it holds several items of the kind
+function collectionField(key: string, title: string, type: CollectionItemType) {
+    const { label, input } = fileInput(key, title, "#extras")
+    const select = document.createElement("select")
+    select.name = key + "Item"
+    select.hidden = true
+    label.append(select)
+    let opened: { file: File, collection: Promise<SonolusCollection> } | undefined
+
+    function open(file: File) {
+        if (opened?.file !== file) opened = { file, collection: readCollection(file) }
+        return opened.collection
+    }
+    input.addEventListener("change", async () => {
+        select.hidden = true
+        select.replaceChildren()
+        const file = input.files?.[0]
+        if (!file) return
+        try {
+            const items = (await open(file)).items[type]
+            if (input.files?.[0] !== file) return
+            if (!items.length) throw new Error(ko ? file.name + "에 " + title.replace(" (.scp)", "") + " 항목이 없습니다." : file.name + " has no " + type + ".")
+            select.append(...items.map(item => new Option(item.title === item.name ? item.name : item.title + " (" + item.name + ")", item.name)))
+            select.hidden = items.length < 2
+            error.textContent = ""
+        } catch (cause) {
+            error.textContent = cause instanceof Error ? cause.message : String(cause)
+        }
+    })
+    form.addEventListener("reset", () => {
+        opened = undefined
+        select.hidden = true
+        select.replaceChildren()
+    })
+    return async () => {
+        const file = input.files?.[0]
+        if (!file) return undefined
+        const collection = await open(file)
+        return { collection, name: select.value || undefined }
+    }
 }
 
 const level = field("LevelData", ko ? "차트 (.nsld, JSON)" : "Chart (.nsld, JSON)")
 const bgm = field("LevelBgm", ko ? "음악" : "Music")
 const replay = field("ReplayData", ko ? "리플레이 (.scp, 데이터)" : "Replay (.scp or data)")
+const engineCollection = collectionField("EngineCollection", ko ? "엔진 (.scp)" : "Engine (.scp)", "engines")
+const skinCollection = collectionField("SkinCollection", ko ? "스킨 (.scp)" : "Skin (.scp)", "skins")
 const configuration = field("ReplayConfiguration")
 const image = field("BackgroundImage")
 const backgroundData = field("BackgroundData")
@@ -81,29 +130,33 @@ function requireFile(file: File | undefined, name: string) {
 
 async function source(): Promise<PreviewSource> {
     const custom = watch() || engineConfig() || rom()
+    const engineScp = await engineCollection()
+    const skinScp = await skinCollection()
+    // files picked one by one take precedence over the packages, and the skin package over the engine's own skin
+    const packaged = engineScp && await engineScp.collection.engine(engineScp.name)
     return {
         level: requireFile(level(), "LevelData"),
         wasm,
         bgm: bgm(),
-        watch: custom ? requireFile(watch(), "EngineWatchData") : engine.watch,
-        configuration: custom ? requireFile(engineConfig(), "EngineConfiguration") : engine.configuration,
-        rom: custom ? rom() : engine.rom,
+        watch: custom ? requireFile(watch(), "EngineWatchData") : packaged ? packaged.watch : engine.watch,
+        configuration: custom ? requireFile(engineConfig(), "EngineConfiguration") : packaged ? packaged.configuration : engine.configuration,
+        rom: custom ? rom() : packaged ? packaged.rom : engine.rom,
         replay: replay() || configuration() ? {
             data: requireFile(replay(), "ReplayData"), configuration: configuration(),
         } : undefined,
         background: image() || backgroundData() || backgroundConfig() ? {
             image: requireFile(image(), "BackgroundImage"), data: backgroundData(), configuration: backgroundConfig(),
-        } : undefined,
+        } : packaged?.background,
         mv: video() ? { video: video()! } : undefined,
         skin: skinData() || skinTexture() ? {
             data: requireFile(skinData(), "SkinData"), texture: requireFile(skinTexture(), "SkinTexture"),
-        } : await basicSkin(),
+        } : skinScp ? await skinScp.collection.skin(skinScp.name) : packaged?.skin ?? await basicSkin(),
         particle: particleData() || particleTexture() ? {
             data: requireFile(particleData(), "ParticleData"), texture: requireFile(particleTexture(), "ParticleTexture"),
-        } : undefined,
+        } : packaged?.particle,
         effect: effectData() || effectAudio() ? {
             data: requireFile(effectData(), "EffectData"), audio: requireFile(effectAudio(), "EffectAudio"),
-        } : undefined,
+        } : packaged?.effect,
     }
 }
 
