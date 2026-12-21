@@ -63,6 +63,23 @@ function png(color: string) {
     ])
 }
 
+function wav() {
+    const data = Buffer.alloc(44 + 1600)
+    data.write("RIFF", 0)
+    data.writeUInt32LE(data.length - 8, 4)
+    data.write("WAVEfmt ", 8)
+    data.writeUInt32LE(16, 16)
+    data.writeUInt16LE(1, 20)
+    data.writeUInt16LE(1, 22)
+    data.writeUInt32LE(8000, 24)
+    data.writeUInt32LE(16000, 28)
+    data.writeUInt16LE(2, 32)
+    data.writeUInt16LE(16, 34)
+    data.write("data", 36)
+    data.writeUInt32LE(1600, 40)
+    return data
+}
+
 async function collections() {
     const repository: Record<string, Buffer> = {}
     const srl = (hash: string, data: Buffer) => {
@@ -89,7 +106,26 @@ async function collections() {
     const list = (items: unknown[]) => Buffer.from(JSON.stringify({ pageCount: 1, items }))
     const engine = zip({ "sonolus/info": Buffer.from("{}"), "sonolus/engines/list": list([engineItem]), ...repository })
     const skins = zip({ "sonolus/skins/list": list([skinItem("red", "ff4060"), skinItem("green", "40ff80")]), ...repository })
-    return { engine, skins }
+    const meta = (name: string) => ({ name, version: 1, title: name, subtitle: "", author: "", tags: [], thumbnail: {} })
+    const effectItem = (name: string, filename: string) => ({
+        ...meta(name),
+        data: srl(name + "-data", Buffer.from(JSON.stringify({ clips: [{ name: "#PERFECT", filename }] }))),
+        audio: srl(name + "-audio", zip({ "hit.wav": wav() })),
+    })
+    const resources = zip({
+        "sonolus/backgrounds/list": list([{
+            ...meta("blue"), image: srl("blue-image", png("2040ff")),
+            data: srl("blue-data", Buffer.from(JSON.stringify({ aspectRatio: 1, fit: "cover", color: "#000000" }))),
+            configuration: {},
+        }]),
+        "sonolus/particles/list": list([{
+            ...meta("sparks"), texture: srl("sparks-texture", png("ffffff")),
+            data: srl("sparks-data", Buffer.from(JSON.stringify({ width: 4, height: 4, interpolation: false, sprites: [], effects: [] }))),
+        }]),
+        "sonolus/effects/list": list([effectItem("broken", "missing.wav"), effectItem("hits", "hit.wav")]),
+        ...repository,
+    })
+    return { engine, skins, resources }
 }
 
 async function playback(page: Page) {
@@ -127,6 +163,12 @@ async function playback(page: Page) {
     await page.locator("#edit").click()
     await page.locator("[name=EngineCollection]").setInputFiles({ name: "skins.scp", mimeType: "application/zip", buffer: scp.skins })
     await expect(page.locator("section [role=alert]")).toContainText("skins.scp")
+    // removing the file on its own clears its message and keeps the other files
+    const removeEngine = page.locator("label:has([name=EngineCollection]) .clear")
+    await removeEngine.click()
+    await expect(page.locator("section [role=alert]")).toBeEmpty()
+    await expect(removeEngine).toBeHidden()
+    await expect(page.locator("[name=LevelData]")).not.toHaveValue("")
     await page.locator("[name=EngineCollection]").setInputFiles({ name: "engine.scp", mimeType: "application/zip", buffer: scp.engine })
     await expect(page.locator("section [role=alert]")).toBeEmpty()
     await expect(page.locator("[name=EngineCollectionItem]")).toBeHidden()
@@ -139,6 +181,29 @@ async function playback(page: Page) {
     await expect(skins).toBeVisible()
     await expect(skins.locator("option")).toHaveText(["RED (red)", "GREEN (green)"])
     await skins.selectOption("green")
+    await page.locator("section [type=submit]").click()
+    await expect(timeline).toHaveValue("-2")
+    await expect(page.locator("section [role=alert]")).toBeEmpty()
+
+    await page.locator("#edit").click()
+    for (const key of ["BackgroundCollection", "ParticleCollection", "EffectCollection"]) {
+        await page.locator(`[name=${key}]`).setInputFiles({ name: "resources.scp", mimeType: "application/zip", buffer: scp.resources })
+    }
+    const effects = page.locator("[name=EffectCollectionItem]")
+    await expect(effects).toBeVisible()
+    await expect(page.locator("[name=BackgroundCollectionItem]")).toBeHidden()
+    // the chosen package effect is the one loaded: its missing clip fails the preview
+    await effects.selectOption("broken")
+    await page.locator("section [type=submit]").click()
+    await expect(page.locator("section [role=alert]")).toContainText("missing.wav")
+    await effects.selectOption("hits")
+    await page.locator("section [type=submit]").click()
+    await expect(timeline).toHaveValue("-2")
+    await expect(page.locator("section [role=alert]")).toBeEmpty()
+    await page.locator("#edit").click()
+    await page.locator("label:has([name=SkinCollection]) .clear").click()
+    await expect(skins).toBeHidden()
+    await expect(page.locator("[name=SkinCollection]")).toHaveValue("")
     await page.locator("section [type=submit]").click()
     await expect(timeline).toHaveValue("-2")
     await expect(page.locator("section [role=alert]")).toBeEmpty()
