@@ -57,7 +57,7 @@ const preview = await mountWatchPreview(document.querySelector("#chart-preview")
 
 The `sonolus-next-rush-engine` npm package exports the engine files by the names shown above. The player accepts plain JSON and Sonolus gzip-compressed JSON. `EngineRom` contains little-endian 32-bit floats, and `EffectAudio` is a Sonolus ZIP archive.
 
-Pass a Sonolus background's image, data, and configuration as shown above. Data sets the image aspect ratio, fit, scale, and fill color. Configuration sets the blur and overlay color. The data and configuration are optional and accept plain or gzip-compressed JSON. The player composes the layout for the initial stage size and draws it into the engine’s background quad. To use a standalone image, pass its URL directly as `background`. The player crops it to cover the engine’s background area.
+Pass a Sonolus background's image, data, and configuration as shown above. Data sets the image aspect ratio, fit, scale, and fill color. Configuration sets the blur and overlay color. The data and configuration are optional and accept plain or gzip-compressed JSON. The player fits the image to the aspect ratio of the engine’s background quad and updates the layout when that shape changes. To use a standalone image, pass its URL directly as `background`. The player crops it to cover the engine’s background area.
 
 The engine lays out the stage for the canvas’s aspect ratio when the player loads. Later size changes scale that layout to fit the canvas, with black bars where the aspect ratios differ.
 
@@ -338,18 +338,23 @@ The first three arguments are Watch data, level data and the seek time in second
 
 ## Build and checks
 
-The build compiles the TypeScript in `web/` and the Rust runtime into `dist/`, including JavaScript modules, type declarations, and WebAssembly. Use Node.js 24 and stable Rust. The thread and Memory64 builds also need nightly Rust with `rust-src`. The tests use Wasmtime with WASI 0.3 support.
+Use Node.js 24 and stable Rust with rustfmt and Clippy. Run the local checks with the following commands.
 
 ```sh
 rustup target add wasm32-unknown-unknown wasm32-wasip3
-rustup toolchain install nightly-2026-12-09 --profile minimal --component rust-src --target wasm32-unknown-unknown
 npm ci
-npx playwright install chromium
 npm run check
-npm pack
 ```
 
-Run `npm run hooks` to install the local pre-push hook. It runs the same checks as GitHub Actions, which runs on pushes and pull requests.
+Run `npm run hooks` to install the pre-push hook. It runs `npm run check`, which checks formatting, lints the WebAssembly and WASI targets, runs Rust unit tests and checks web types. On branch pushes and pull requests, **Check renderer** also checks desktop types using the web declarations.
+
+To build all WebAssembly variants and run the browser tests locally, install Wasmtime with WASI 0.3 support and run the following commands.
+
+```sh
+rustup toolchain install nightly-2026-12-09 --profile minimal --component rust-src --target wasm32-unknown-unknown
+npx playwright install chromium
+npm run test:release
+```
 
 ### Standalone builds
 
@@ -364,8 +369,8 @@ Open `desktop/app/index.html` directly, run `npm start --prefix desktop` to laun
 
 ## Release
 
-After a successful check, GitHub Actions uploads the npm tarball, the static web ZIP and the standalone HTML as the `sonolus-next-rush-preview` artifact.
+**Build release** runs the full build and integration tests for published releases, `v*` tags and manual rebuilds of existing releases. It packages the npm tarball, the static web ZIP and the standalone HTML.
 
-Publish a GitHub release with the tag you want to build. The workflow builds that tag and attaches these files and the Windows, macOS and Linux archives to the same release, replacing any assets with the same names. To rebuild an existing release, run **Check and build renderer** from the Actions tab and enter its tag in `release_tag`.
+Publish a GitHub release with the tag you want to build. The workflow builds that tag and attaches these files and the Windows, macOS and Linux archives to the same release, replacing any assets with the same names. To rebuild an existing release, run **Build release** from the Actions tab and enter its tag in `release_tag`.
 
 If the repository uses immutable releases, push a `v<version>` tag first. The workflow creates a draft with the assets attached. Publish the draft after the workflow completes.

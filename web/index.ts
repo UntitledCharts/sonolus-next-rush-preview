@@ -136,6 +136,7 @@ export class WatchPreview extends EventTarget {
         const images = [image(source.skin?.texture), image(source.particle?.texture), image(background?.image)] as const
         const mvLoad = source.mv ? Mv.load(source.mv) : null
         let loading = true
+        let retainedBackground: TextureImage | undefined
         try {
             player.measure()
             player.aspect = player.pixelWidth / player.pixelHeight
@@ -180,8 +181,6 @@ export class WatchPreview extends EventTarget {
                 background: backgroundImage && {
                     image: backgroundImage,
                     layout: loaded.background,
-                    width: player.pixelWidth,
-                    height: player.pixelHeight,
                 },
             }
             const kind = renderer ?? "auto"
@@ -192,6 +191,7 @@ export class WatchPreview extends EventTarget {
                 player.remoteMaxSize = await engine.attach!({ canvas: target, renderer: kind, antialias, ...atlases })
             } else {
                 player.graphics = new Graphics(graphicsContext(canvas, kind, antialias), atlases.skin, atlases.particle, atlases.background)
+                if (atlases.background?.layout) retainedBackground = atlases.background.image
             }
             player.engineConfiguration = loaded.configuration
             const own = source.runtime?.options
@@ -223,7 +223,7 @@ export class WatchPreview extends EventTarget {
         } finally {
             loading = false
             for (const pending of images) void pending?.then(image => {
-                if ("close" in image) image.close()
+                if (image !== retainedBackground && "close" in image) image.close()
             }, () => {})
         }
     }
