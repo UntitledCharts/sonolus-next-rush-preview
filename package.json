@@ -1,6 +1,6 @@
 {
   "name": "@untitledcharts/sonolus-next-rush-preview",
-  "version": "0.14.0",
+  "version": "0.16.0",
   "type": "module",
   "exports": {
     ".": {
@@ -33,10 +33,10 @@
   },
   "devDependencies": {
     "@ffmpeg/core": "0.12.10",
-    "@playwright/test": "1.61.1",
-    "@sonolus/core": "7.15.4",
+    "@playwright/test": "1.66.1",
+    "@sonolus/core": "7.16.0",
     "binaryen": "132.0.0",
-    "sonolus-next-rush-engine": "2.19.6",
-    "typescript": "5.9.3"
+    "sonolus-next-rush-engine": "2.19.13",
+    "typescript": "7.1.2"
   }
 }

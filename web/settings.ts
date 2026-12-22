@@ -288,13 +288,13 @@ export function createSettings(player: WatchPreview, translate: Translate, count
         row.append(name, input)
         group.append(row, note)
         input.addEventListener("change", async () => {
-            error.textContent = ""
+            report("")
             input.disabled = true
             try {
                 await player.setOverrideReplayOptions(input.checked)
             } catch (reason) {
                 input.checked = player.overrideReplayOptions
-                error.textContent = reason instanceof Error ? reason.message : String(reason)
+                report(reason)
             } finally {
                 input.disabled = false
                 lock()
@@ -316,7 +316,7 @@ export function createSettings(player: WatchPreview, translate: Translate, count
     const lock = () => {
         const locked = player.optionsLocked
         for (const group of groups.values()) group.disabled = locked
-        apply.hidden = locked
+        sync()
         override?.update()
         override?.localize(translate)
     }
@@ -358,14 +358,31 @@ export function createSettings(player: WatchPreview, translate: Translate, count
     const apply = document.createElement("button")
     apply.type = "submit"
     apply.setAttribute("part", "settings-apply")
-    const taps = player.hasTouches ? tapIndicatorGroup(player, reason => {
-        error.textContent = reason instanceof Error ? reason.message : String(reason)
-    }) : null
-    if (taps) mixer.after(taps.element)
-    if (fields.length) form.append(error, apply)
-    else if (taps) form.append(error)
-
+    // pinned to the bottom of the panel while there are changes to apply, so no scrolling is needed to reach it
+    const actions = document.createElement("div")
+    actions.className = "settings-actions"
+    actions.setAttribute("part", "settings-actions")
+    actions.hidden = true
     const initial = new Map<string, number>()
+    const changed = () => fields.some(input => input.value() !== initial.get(input.name))
+    function sync() {
+        apply.hidden = player.optionsLocked || (!apply.disabled && !changed())
+        actions.hidden = apply.hidden && !error.textContent
+    }
+    function report(reason: unknown) {
+        error.textContent = reason === "" ? "" : reason instanceof Error ? reason.message : String(reason)
+        sync()
+    }
+    const taps = player.hasTouches ? tapIndicatorGroup(player, report) : null
+    if (taps) mixer.after(taps.element)
+    actions.append(error)
+    if (fields.length) actions.append(apply)
+    if (fields.length || taps) form.append(actions)
+    for (const group of groups.values()) {
+        group.addEventListener("input", sync)
+        group.addEventListener("change", sync)
+    }
+
     const refresh = () => {
         const values = player.getOptions()
         for (const input of fields) {
@@ -378,9 +395,11 @@ export function createSettings(player: WatchPreview, translate: Translate, count
     player.addEventListener("optionschange", refresh)
     form.addEventListener("submit", async event => {
         event.preventDefault()
-        error.textContent = ""
         const changes = fields.map(input => [input.name, input.value()] as const)
             .filter(([name, value]) => value !== initial.get(name))
+        // Enter in a field can submit the form while the hidden button has nothing to apply
+        if (!changes.length || apply.disabled || player.optionsLocked) return
+        report("")
         apply.disabled = true
         apply.textContent = translate("applying")
         for (const group of groups.values()) group.disabled = true
@@ -389,7 +408,7 @@ export function createSettings(player: WatchPreview, translate: Translate, count
             details.open = false
             summary.focus()
         } catch (reason) {
-            error.textContent = reason instanceof Error ? reason.message : String(reason)
+            report(reason)
         } finally {
             for (const group of groups.values()) group.disabled = false
             apply.disabled = false
