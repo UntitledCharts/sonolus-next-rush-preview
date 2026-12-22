@@ -238,7 +238,7 @@ Read the current settings from `preview.tapIndicators`. To change some of them, 
 | `trailStyle` | `even`, `taper`, `fade`, `taperFade`, or `off` | `even` |
 | `release` | What the indicator does for 0.2 seconds after the finger lifts: `none`, `fade`, `shrink`, or `expand` | `none` |
 
-Touches are mapped from the recording device's screen to the player. If Next RUSH locks the stage to 16:9, which is the default and always the case for charts with stage transforms, touches follow the locked stage. Otherwise, they stretch with the screen as in the Sonolus app.
+Touches are mapped from the recording device's screen to the player. If Next RUSH locks the stage to 16:9, which is the default and always the case for charts with stage transforms, touches follow the locked stage. If Next RUSH's lock is off, they stretch with the screen as in the Sonolus app. Engines without Next RUSH's `#STAGE_ASPECTRATIO_LOCK` option or stage transforms keep each touch where it was recorded, measured from the center of the screen in units of its height, as the Sonolus app does.
 
 ### Resource sources
 

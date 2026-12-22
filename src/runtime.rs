@@ -3,7 +3,7 @@ use crate::{
     particle::{ParticleDraw, ParticleSystem},
     replay::{Replay, ReplayArchive, ReplayConfiguration, ReplaySource},
     timing::Timing,
-    touch::{TouchDraw, TouchSettings},
+    touch::{Fit, TouchDraw, TouchSettings},
     vm::Program,
 };
 use serde::Serialize;
@@ -1196,18 +1196,25 @@ impl Runtime {
             .as_ref()
             .and_then(|replay| replay.touches.as_ref())
         {
-            let locked = self
+            // only Next RUSH, which declares the aspect ratio lock or moves its stage, refits its field to the screen;
+            // any other engine places a touch where it was recorded, in screen height units from the centre, as Sonolus does
+            let transformed = self
+                .level
+                .entities
+                .iter()
+                .any(|entity| entity.archetype == STAGE_TRANSFORM);
+            let lock = self
                 .configuration
                 .options
                 .iter()
                 .zip(&state.level_options)
-                .any(|(option, &value)| option.name == ASPECT_LOCK && value != 0.0)
-                || self
-                    .level
-                    .entities
-                    .iter()
-                    .any(|entity| entity.archetype == STAGE_TRANSFORM);
-            let mut scale = touches.scale(aspect, locked);
+                .find_map(|(option, &value)| (option.name == ASPECT_LOCK).then_some(value != 0.0));
+            let fit = match (lock, transformed) {
+                (Some(true), _) | (_, true) => Fit::Locked,
+                (Some(false), false) => Fit::Stretched,
+                (None, false) => Fit::Recorded,
+            };
+            let mut scale = touches.scale(aspect, fit);
             // the lanes flip around the middle of the screen, so a replay watched mirrored the other way flips its touches too
             let mirrored = |values: &[f32]| {
                 self.configuration

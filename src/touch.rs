@@ -81,6 +81,17 @@ pub struct TouchDraw {
     pub trail: Vec<[f32; 3]>,
 }
 
+/// How recorded touches follow the stage when the screen's aspect ratio differs from the recorded play area's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fit {
+    /// Next RUSH with its aspect ratio locked: the 16:9 field scales evenly.
+    Locked,
+    /// Next RUSH without the lock: the field stretches across the screen.
+    Stretched,
+    /// Any other engine: the touch stays at its recorded place, as in Sonolus.
+    Recorded,
+}
+
 pub(crate) struct Touches {
     pub aspect: f32,
     paths: Vec<Vec<Point>>,
@@ -169,13 +180,16 @@ impl Touches {
         self.paths.is_empty()
     }
 
-    // next rush fits its field into the largest 16:9 box when the stage aspect ratio is locked, otherwise it stretches
-    pub fn scale(&self, viewer: f32, locked: bool) -> [f32; 2] {
-        if locked {
-            let k = field(viewer) / field(self.aspect);
-            [k, k]
-        } else {
-            [viewer / self.aspect, 1.0]
+    // next rush fits its field into the largest 16:9 box when the stage aspect ratio is locked, otherwise it stretches;
+    // other engines keep the touch where it was recorded, in screen height units from the centre
+    pub fn scale(&self, viewer: f32, fit: Fit) -> [f32; 2] {
+        match fit {
+            Fit::Locked => {
+                let k = field(viewer) / field(self.aspect);
+                [k, k]
+            }
+            Fit::Stretched => [viewer / self.aspect, 1.0],
+            Fit::Recorded => [1.0, 1.0],
         }
     }
 

@@ -1046,7 +1046,7 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         const lock = def => json({ options: [{ name: "#STAGE_ASPECTRATIO_LOCK", type: "toggle", def }] })
         function source({ playArea = { width: 1600, height: 900 }, locked = 1, entities = [] } = {}) {
             return {
-                watch, configuration: lock(locked), level: json({ entities }),
+                watch, configuration: locked === null ? json({ options: [] }) : lock(locked), level: json({ entities }),
                 replay: json({
                     duration: 4, inputOffset: 0, entities: entities.map(() => ({ data: [] })),
                     inputs: { entityIndex: [], judgment: [], accuracy: [] }, playArea,
@@ -1122,6 +1122,9 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
             stretched: await x({ playArea: { width: 1800, height: 900 }, locked: 0 }),
             tablet: await x({ playArea: { width: 1200, height: 900 } }),
             transformed: await x({ playArea: { width: 1800, height: 900 }, locked: 0, entities: [{ archetype: "StageTransformChange" }] }),
+            // an engine without the lock option keeps the touch where it was recorded
+            recorded: await x({ playArea: { width: 1800, height: 900 }, locked: null }),
+            recordedTablet: await x({ playArea: { width: 1200, height: 900 }, locked: null }),
         }
         // the touches flip with the lanes when the replay is watched mirrored the other way from how it was played
         const mirror = async (recorded, watched, override = true) => {
@@ -1192,6 +1195,8 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
     expect(result.mapping.stretched).toBeCloseTo(8 / 9, 5)
     expect(result.mapping.tablet).toBeCloseTo(4 / 3, 5)
     expect(result.mapping.transformed).toBeCloseTo(1, 5)
+    expect(result.mapping.recorded).toBeCloseTo(1, 5)
+    expect(result.mapping.recordedTablet).toBeCloseTo(1, 5)
     expect(result.mirrored).toEqual({ watchedMirrored: -1, playedMirrored: -1, both: 1, locked: 1 })
     for (const channel of result.flat) expect(channel).toBeCloseTo(128, -1)
     expect(result.initial).toEqual({ skin: "dot", center: [0, 255, 0] })
