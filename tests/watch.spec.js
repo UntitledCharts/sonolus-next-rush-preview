@@ -1549,7 +1549,7 @@ test("renders Studio background data and configuration on WebGL and Canvas 2D", 
 
 test("fits a background to the engine's square and wide quads across seeks", async ({ page }) => {
     await page.goto(base)
-    const samples = await page.evaluate(async () => {
+    const { samples, counts } = await page.evaluate(async () => {
         const { WatchPreview } = await import("/index.js")
         const json = data => new Blob([JSON.stringify(data)])
         const nodes = []
@@ -1571,12 +1571,19 @@ test("fits a background to the engine's square and wide quads across seeks", asy
         ctx.fillStyle = "white"
         ctx.fillRect(0, 0, 80, 80)
         const png = await new Promise(resolve => image.toBlob(resolve))
-        const results = []
+        const samples = [], counts = []
         for (const mode of ["webgl2", "webgl", "2d"]) {
             const canvas = document.createElement("canvas")
             canvas.style.cssText = "display:block;width:160px;height:80px"
             document.body.append(canvas)
             const context = canvas.getContext(mode, { alpha: false })
+            const textures = new Set()
+            const method = mode === "2d" ? "drawImage" : "texImage2D"
+            const draw = context[method].bind(context)
+            context[method] = (...args) => {
+                textures.add(mode === "2d" ? args[0] : args.at(-1))
+                return draw(...args)
+            }
             const player = await WatchPreview.create(canvas, {
                 watch, level: json({ entities: [{ archetype: "Stage" }] }), configuration: new Uint8Array(),
                 background: { image: png, data: json({ fit: "contain", color: "blue" }) },
@@ -1591,15 +1598,17 @@ test("fits a background to the engine's square and wide quads across seeks", asy
             try {
                 for (const t of [-1, 1, -1]) {
                     await player.seek(t)
-                    results.push([sample(110), sample(140)])
+                    samples.push([sample(110), sample(140)])
                 }
+                counts.push(textures.size)
             } finally {
                 player.dispose()
                 canvas.remove()
             }
         }
-        return results
+        return { samples, counts }
     })
+    expect(counts).toEqual([2, 2, 2])
     const square = [[255, 255, 255], [0, 0, 0]]
     const wide = [[255, 255, 255], [0, 0, 255]]
     expect(samples).toEqual(Array(3).fill([square, wide, square]).flat())

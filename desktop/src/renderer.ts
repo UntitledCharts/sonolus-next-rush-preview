@@ -3,7 +3,8 @@ import { basicSkin } from "./skin.js"
 
 declare const embedded: Record<"watch" | "configuration" | "rom" | "worker" | "wasm" | "modern", string>
 
-function bytes(base64: string) {
+function bytes(base64: string): Uint8Array<ArrayBuffer> {
+    if ("fromBase64" in Uint8Array && typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(base64)
     const raw = atob(base64)
     const data = new Uint8Array(raw.length)
     for (let i = 0; i < raw.length; i++) data[i] = raw.charCodeAt(i)
@@ -13,7 +14,17 @@ function bytes(base64: string) {
 const modern = bytes(embedded.modern)
 const wasm = URL.createObjectURL(new Blob([WebAssembly.validate(modern) ? modern : bytes(embedded.wasm)]))
 const workerUrl = URL.createObjectURL(new Blob([embedded.worker], { type: "text/javascript" }))
-const engine = { watch: bytes(embedded.watch), configuration: bytes(embedded.configuration), rom: bytes(embedded.rom) }
+
+function bundledFile(base64: string) {
+    let data: Uint8Array | undefined
+    return () => data ??= bytes(base64)
+}
+
+const engine = {
+    watch: bundledFile(embedded.watch),
+    configuration: bundledFile(embedded.configuration),
+    rom: bundledFile(embedded.rom),
+}
 
 function createWorker() {
     try {
