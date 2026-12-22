@@ -22,8 +22,6 @@ export interface BackgroundLayout {
 export interface BackgroundTexture {
     image: TextureImage
     layout?: BackgroundLayout
-    width: number
-    height: number
 }
 
 function canvasLayer(width: number, height: number) {
@@ -106,16 +104,19 @@ function blurImage(image: TextureImage, width: number, height: number, radius: n
     return canvas
 }
 
-export function composeBackground(source: BackgroundTexture, maxSize: number) {
+export function backgroundSize(image: TextureImage, aspect: number, viewport: { width: number, height: number }, maxSize: number) {
+    // The viewport sets the resolution budget. The engine's quad sets the shape.
+    const height = Math.min(
+        maxSize / Math.max(1, aspect),
+        Math.max(Math.min(viewport.height, viewport.width / aspect), image.height, image.width / aspect),
+    )
+    return { width: Math.max(1, Math.round(height * aspect)), height: Math.max(1, Math.round(height)) }
+}
+
+export function composeBackground(source: BackgroundTexture, width: number, height: number, maxSize: number) {
     const { image, layout } = source
     const data = layout?.data
     const configuration = layout?.configuration
-    const ratio = Math.min(
-        maxSize / Math.max(source.width, source.height),
-        Math.max(1, image.width / source.width, image.height / source.height),
-    )
-    const width = Math.max(1, Math.round(source.width * ratio))
-    const height = Math.max(1, Math.round(source.height * ratio))
     const { canvas, context } = canvasLayer(width, height)
     context.fillStyle = data?.color ?? "#000"
     context.fillRect(0, 0, width, height)

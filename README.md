@@ -57,7 +57,7 @@ const preview = await mountWatchPreview(document.querySelector("#chart-preview")
 
 The `sonolus-next-rush-engine` npm package exports the engine files by the names shown above. The player accepts plain JSON and Sonolus gzip-compressed JSON. `EngineRom` contains little-endian 32-bit floats, and `EffectAudio` is a Sonolus ZIP archive.
 
-Pass a Sonolus background's image, data, and configuration as shown above. Data sets the image aspect ratio, fit, scale, and fill color. Configuration sets the blur and overlay color. The data and configuration are optional and accept plain or gzip-compressed JSON. The player composes the layout for the initial stage size and draws it into the engine’s background quad. To use a standalone image, pass its URL directly as `background`. The player crops it to cover the engine’s background area.
+Pass a Sonolus background's image, data, and configuration as shown above. Data sets the image aspect ratio, fit, scale, and fill color. Configuration sets the blur and overlay color. The data and configuration are optional and accept plain or gzip-compressed JSON. The player fits the image to the aspect ratio of the engine’s background quad and updates the layout when that shape changes. To use a standalone image, pass its URL directly as `background`. The player crops it to cover the engine’s background area.
 
 The engine lays out the stage for the canvas’s aspect ratio when the player loads. Later size changes scale that layout to fit the canvas, with black bars where the aspect ratios differ.
 

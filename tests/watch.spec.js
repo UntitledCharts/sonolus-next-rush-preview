@@ -1547,6 +1547,64 @@ test("renders Studio background data and configuration on WebGL and Canvas 2D", 
     }
 })
 
+test("fits a background to the engine's square and wide quads across seeks", async ({ page }) => {
+    await page.goto(base)
+    const samples = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const json = data => new Blob([JSON.stringify(data)])
+        const nodes = []
+        const value = value => nodes.push({ value }) - 1
+        const call = (func, ...args) => nodes.push({ func, args }) - 1
+        const time = call("Get", value(1001), value(0))
+        const right = call("If", call("Less", time, value(0)), value(1), value(2))
+        const left = call("Subtract", value(0), right)
+        const setX = (index, x) => call("Set", value(1004), value(index), x)
+        const update = call("Execute", setX(0, left), setX(2, left), setX(4, right), setX(6, right))
+        const watch = json({
+            nodes, updateSpawn: time, skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
+            archetypes: [{ name: "Stage", spawnTime: { index: value(-3) }, despawnTime: { index: value(3) },
+                updateSequential: { index: update } }],
+        })
+        const image = document.createElement("canvas")
+        image.width = image.height = 80
+        const ctx = image.getContext("2d")
+        ctx.fillStyle = "white"
+        ctx.fillRect(0, 0, 80, 80)
+        const png = await new Promise(resolve => image.toBlob(resolve))
+        const results = []
+        for (const mode of ["webgl2", "webgl", "2d"]) {
+            const canvas = document.createElement("canvas")
+            canvas.style.cssText = "display:block;width:160px;height:80px"
+            document.body.append(canvas)
+            const context = canvas.getContext(mode, { alpha: false })
+            const player = await WatchPreview.create(canvas, {
+                watch, level: json({ entities: [{ archetype: "Stage" }] }), configuration: new Uint8Array(),
+                background: { image: png, data: json({ fit: "contain", color: "blue" }) },
+                runtime: { duration: 3 },
+            }, { worker: false })
+            function sample(x) {
+                if (mode === "2d") return [...context.getImageData(x, 40, 1, 1).data].slice(0, 3)
+                const pixel = new Uint8Array(4)
+                context.readPixels(x, 40, 1, 1, context.RGBA, context.UNSIGNED_BYTE, pixel)
+                return [...pixel].slice(0, 3)
+            }
+            try {
+                for (const t of [-1, 1, -1]) {
+                    await player.seek(t)
+                    results.push([sample(110), sample(140)])
+                }
+            } finally {
+                player.dispose()
+                canvas.remove()
+            }
+        }
+        return results
+    })
+    const square = [[255, 255, 255], [0, 0, 0]]
+    const wide = [[255, 255, 255], [0, 0, 255]]
+    expect(samples).toEqual(Array(3).fill([square, wide, square]).flat())
+})
+
 test("clips offscreen draws and preserves WebGL 1 batches at the index limit", async ({ page }) => {
     await page.goto(base)
     const results = await page.evaluate(async () => {
