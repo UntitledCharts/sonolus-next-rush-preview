@@ -16,6 +16,12 @@ export interface Stamp {
 }
 type TextureRegion = readonly [left: number, bottom: number, right: number, top: number]
 
+interface BackgroundLayer {
+    texture: TextureLayer
+    width: number
+    height: number
+}
+
 interface TextureAtlas {
     sprites: (CompiledSprite | undefined)[]
     texture: TextureLayer
@@ -357,8 +363,9 @@ function quadVertices(out: VertexBatch, quad: ArrayLike<number>, left: number, b
 }
 
 function quadAspect(quad: ArrayLike<number>) {
-    const width = Math.hypot(quad[6] - quad[0], quad[7] - quad[1])
-    const height = Math.hypot(quad[2] - quad[0], quad[3] - quad[1])
+    const dx = quad[6] - quad[0], dy = quad[3] - quad[1]
+    const width = quad[7] === quad[1] ? Math.abs(dx) : Math.hypot(dx, quad[7] - quad[1])
+    const height = quad[2] === quad[0] ? Math.abs(dy) : Math.hypot(quad[2] - quad[0], dy)
     const aspect = width / height
     return aspect > 0 && Number.isFinite(aspect) ? aspect : 0
 }
@@ -857,10 +864,8 @@ export class Graphics {
     private readonly particle: TextureAtlas | null
     private readonly backgroundSource: BackgroundTexture | null
     private readonly backgroundLimit: number
-    private readonly backgroundAspect: number
-    private background: TextureLayer | null
-    private backgroundWidth = 0
-    private backgroundHeight = 0
+    private background: BackgroundLayer | null = null
+    private previousBackground: BackgroundLayer | null = null
     private touchLayer: TouchLayer | null = null
     private backdropLayer: BackdropLayer | null = null
     private stamp: Stamp | null = null
@@ -881,8 +886,10 @@ export class Graphics {
         this.backgroundSource = background?.layout ? background : null
         this.backgroundLimit = this.backgroundSource && "gl" in context
             ? context.gl.getParameter(context.gl.MAX_TEXTURE_SIZE) : this.surface.maxSize
-        this.backgroundAspect = background ? background.image.width / background.image.height : 1
-        this.background = background && !background.layout ? this.surface.texture(background.image, true) : null
+        if (background && !background.layout) {
+            const { image } = background
+            this.background = { width: image.width, height: image.height, texture: this.surface.texture(image, true) }
+        }
     }
 
     private drawBackground(quad: Float32Array, viewport: Viewport, aspect: number) {
@@ -891,19 +898,24 @@ export class Graphics {
             const target = quadAspect(quad)
             if (!target) return
             const { width, height } = backgroundSize(source.image, target, viewport, this.backgroundLimit)
-            if (width !== this.backgroundWidth || height !== this.backgroundHeight) {
-                const image = composeBackground(source, width, height, this.backgroundLimit)
-                const next = this.surface.texture(image, true)
-                this.background?.dispose()
+            if (this.background?.width !== width || this.background.height !== height) {
+                let next = this.previousBackground
+                if (next?.width !== width || next.height !== height) {
+                    next?.texture.dispose()
+                    this.previousBackground = null
+                    const image = composeBackground(source, width, height, this.backgroundLimit)
+                    next = { width, height, texture: this.surface.texture(image, true) }
+                }
+                this.previousBackground = this.background
                 this.background = next
-                this.backgroundWidth = width
-                this.backgroundHeight = height
             }
         }
-        const [left, bottom, right, top] = source ? backgroundUv : cover(quad, this.backgroundAspect)
+        if (!this.background) return
+        const { texture, width, height } = this.background
+        const [left, bottom, right, top] = source ? backgroundUv : cover(quad, width / height)
         this.batch.reset()
         quadVertices(this.batch, quad, left, bottom, right, top, 1, 1, 1, 1, aspect, "projective")
-        this.background?.draw(this.batch.vertices(), viewport)
+        texture.draw(this.batch.vertices(), viewport)
     }
 
     get maxSize() {
@@ -985,7 +997,9 @@ export class Graphics {
         }
     }
     dispose() {
-        for (const texture of [this.skin?.texture, this.particle?.texture, this.background, this.backdropLayer]) texture?.dispose()
+        for (const texture of [this.skin?.texture, this.particle?.texture, this.backdropLayer,
+            this.background?.texture, this.previousBackground?.texture]) texture?.dispose()
+        this.background = this.previousBackground = null
         if (this.backgroundSource && "close" in this.backgroundSource.image) this.backgroundSource.image.close()
         this.touchLayer?.dispose()
         this.surface.dispose?.()

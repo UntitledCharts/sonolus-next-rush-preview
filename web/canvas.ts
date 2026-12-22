@@ -226,8 +226,15 @@ export class CanvasSurface implements Surface {
 
     texture(image: TextureImage, smooth = false): TextureLayer {
         const { width, height } = image
-        const { canvas: atlas, context } = backingCanvas(width, height)
-        context.drawImage(image, 0, 0)
+        let atlas: AnyCanvas
+        const borrowed = "getContext" in image
+        if (borrowed) {
+            atlas = image
+        } else {
+            const { canvas, context } = backingCanvas(width, height)
+            context.drawImage(image, 0, 0)
+            atlas = canvas
+        }
         const original = { image: atlas, left: 0, top: 0 }
         const tinted = new Map<string, ImageTile>()
         const ctx = this.ctx
@@ -277,7 +284,7 @@ export class CanvasSurface implements Surface {
                 }
             },
             dispose() {
-                atlas.width = 0
+                if (!borrowed) atlas.width = 0
                 tinted.clear()
             },
         }
