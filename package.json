@@ -1,6 +1,6 @@
 {
   "name": "@untitledcharts/sonolus-next-rush-preview",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "type": "module",
   "exports": {
     ".": {
@@ -36,7 +36,7 @@
     "@playwright/test": "1.66.1",
     "@sonolus/core": "7.16.0",
     "binaryen": "132.0.0",
-    "sonolus-next-rush-engine": "2.19.13",
+    "sonolus-next-rush-engine": "2.20.1",
     "typescript": "7.1.2"
   }
 }
