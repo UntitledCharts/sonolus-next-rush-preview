@@ -1,4 +1,4 @@
-import { context2d, createCanvas } from "./canvas.js"
+import { context2d, createCanvas, fitViewport } from "./canvas.js"
 import type { FfmpegSource } from "./ffmpeg.js"
 import type { Stamp } from "./graphics.js"
 import { Mp4Muxer } from "./mp4.js"
@@ -311,7 +311,7 @@ function queueDrained(encoder: VideoEncoder, limit: number) {
 
 /** Renders and encodes every frame, then the sound track, into an MP4 file. */
 export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => AudioMix) | null, options: Required<Pick<ExportVideoOptions, "fps">>
-    & ExportVideoOptions & { width: number; height: number }): Promise<ExportedVideo> {
+    & ExportVideoOptions & { width: number; height: number; aspect: number }): Promise<ExportedVideo> {
     const { width, height, fps, signal, onProgress } = options
     const videoConfig = await chooseVideoConfig(width, height, fps, options.bitrate)
     const sampleRate = 48000, channels = 2
@@ -331,7 +331,11 @@ export async function encodeVideo<F>(source: FrameSource<F>, audioMix: (() => Au
     video.configure(videoConfig)
     const audio = audioConfig ? new AudioEncoder({ output: (chunk, metadata) => muxer.addAudio(chunk, metadata), error: fail }) : null
     audio?.configure(audioConfig!)
-    await source.watermark(watermarkStamp(width, height, options.watermarkLines ?? []))
+    const viewport = fitViewport(width, height, options.aspect)
+    const stamp = watermarkStamp(viewport.width, viewport.height, options.watermarkLines ?? [])
+    stamp.left += viewport.left
+    stamp.top += viewport.top
+    await source.watermark(stamp)
     const total = Math.max(1, Math.ceil((source.end - source.start) * fps))
     const videoShare = fallback ? 0.85 : audio ? 0.92 : 1
     let next: Promise<F> | null = null

@@ -1,10 +1,10 @@
 import { backgroundSize, composeBackground } from "./background.js"
 import type { BackgroundTexture } from "./background.js"
-import { CanvasSurface, QUAD_VERTICES, VERTEX_COMPONENTS, context2d } from "./canvas.js"
+import { CanvasSurface, QUAD_VERTICES, VERTEX_COMPONENTS, context2d, fitViewport } from "./canvas.js"
 import type { AnyCanvas, BackdropImage, BackdropLayer, BatchKind, Region, Surface, TextureLayer, VertexArray, Viewport } from "./canvas.js"
 import { TouchLayer } from "./touches.js"
 import { DRAW_STRIDE, FrameData, PARTICLE_DRAW_STRIDE } from "./frame.js"
-import type { Atlas, AtlasData, TapIndicators, TextureImage, WatchFrame } from "./types.js"
+import type { Atlas, AtlasData, TapIndicators, TextureImage, TouchTransform, WatchFrame } from "./types.js"
 
 type Mapping = "projective" | "bilinear" | "affine"
 
@@ -933,14 +933,12 @@ export class Graphics {
      * it black. With `fresh` false, the picture is the one drawn last, which is not uploaded again.
      */
     frame(source: FrameData | Partial<WatchFrame>, width: number, height: number, aspect: number, indicators?: TapIndicators,
-        backdrop?: BackdropImage | null, fresh = true) {
+        backdrop?: BackdropImage | null, fresh = true, transform?: TouchTransform | null) {
         const frame = source instanceof FrameData ? source : FrameData.encode(source)
-        const fit = Math.min(width, height * aspect)
-        const w = Math.max(1, Math.round(fit)), h = Math.max(1, Math.round(fit / aspect))
-        const viewport = { left: Math.floor((width - w) / 2), top: Math.ceil((height - h) / 2), width: w, height: h }
+        const viewport = fitViewport(width, height, aspect)
         this.surface.begin(width, height, viewport)
         try {
-            this.paint(frame, viewport, aspect, indicators, backdrop, fresh)
+            this.paint(frame, viewport, aspect, indicators, backdrop, fresh, transform)
             const stamp = this.stamp
             if (stamp) {
                 const region = { left: stamp.left - viewport.left, top: stamp.top - viewport.top, width: stamp.image.width, height: stamp.image.height }
@@ -952,7 +950,7 @@ export class Graphics {
     }
 
     private paint(frame: FrameData, viewport: Viewport, aspect: number, indicators?: TapIndicators, backdrop?: BackdropImage | null,
-        fresh = true) {
+        fresh = true, transform?: TouchTransform | null) {
         const vertices = this.batch
         const data = frame.data
         if (backdrop !== undefined) {
@@ -992,7 +990,7 @@ export class Graphics {
         }
         if (indicators?.enabled && frame.hasTouches) {
             const layer = this.touchLayer ??= new TouchLayer()
-            const region = layer.draw(frame.touches, indicators, viewport.width, viewport.height, aspect)
+            const region = layer.draw(frame.touches, indicators, viewport.width, viewport.height, aspect, transform)
             if (region) this.surface.overlay(layer.canvas, viewport, region.additive, region)
         }
     }

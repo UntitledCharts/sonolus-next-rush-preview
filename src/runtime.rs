@@ -24,13 +24,16 @@ const MAX_ENTITY_MEMORY: usize = 128_000_000;
 const MAX_JSON: usize = 160 * 1024 * 1024;
 const BASE_INSTRUCTIONS: usize = 25_000_000;
 const INSTRUCTIONS_PER_ENTITY: usize = 5_000;
-const ASPECT_LOCK: &str = "#STAGE_ASPECTRATIO_LOCK";
-const STAGE_TRANSFORM: &str = "StageTransformChange";
 const SPEED: &str = "#SPEED";
-const MIRROR: &str = "#MIRROR";
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
+
+impl data::EngineOption {
+    fn locked_in_replay(&self) -> bool {
+        self.standard || self.name == SPEED
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -733,7 +736,6 @@ struct Prepared {
     globals: IdMap<Vec<f32>>,
     level_options: Vec<f32>,
     timing: Timing,
-    touch_scale: [f32; 2],
     entities: Vec<Entity>,
     arrays: [Block; 7],
     spawn_ranges: Vec<SpawnRange>,
@@ -798,7 +800,6 @@ pub struct Runtime {
     active_entities: Vec<usize>,
     particle_system: Option<ParticleSystem>,
     touch_settings: TouchSettings,
-    touch_scale: [f32; 2],
     touch_draws: Vec<TouchDraw>,
     // which share of the parallel updates this runtime runs, of how many, and the frame waiting for the others
     share: Option<(u32, u32)>,
@@ -820,6 +821,8 @@ pub struct Metadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_options: Option<&'a [f32]>,
     pub touches: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_aspect: Option<f32>,
 }
 
 fn resource_ids(resources: &[Resource], provided: &[String]) -> IdMap<usize> {
@@ -911,6 +914,7 @@ impl Runtime {
                 let replay =
                     Replay::read(archive.as_ref().map_or(source.data, |zip| &zip.data), count)
                         .map_err(|e| format!("ReplayData: {e}"))?;
+                options.aspect = replay.aspect.or(options.aspect);
                 let config = if source.configuration.is_empty() {
                     archive
                         .as_ref()
@@ -933,13 +937,12 @@ impl Runtime {
                             })
                             .collect(),
                     );
-                    if options.override_replay {
-                        // the recorded times only line up at the recorded speed
-                        if let Some(&speed) = recorded.get(SPEED) {
-                            options.options.insert(SPEED.into(), speed);
+                    for option in &configuration.options {
+                        if (!options.override_replay || option.locked_in_replay())
+                            && let Some(&value) = recorded.get(&option.name)
+                        {
+                            options.options.insert(option.name.clone(), value);
                         }
-                    } else {
-                        options.options.extend(recorded);
                     }
                 }
                 Ok(replay)
@@ -1040,7 +1043,6 @@ impl Runtime {
             share_frame: None,
             particle_system: None,
             touch_settings: TouchSettings::default(),
-            touch_scale: [1.0, 1.0],
             touch_draws: Vec::new(),
         };
         runtime.prepare(runtime.options.aspect.unwrap_or(16.0 / 9.0), &ids)?;
@@ -1091,7 +1093,6 @@ impl Runtime {
             globals: state.globals.clone(),
             level_options: state.level_options.clone(),
             timing: state.timing.clone(),
-            touch_scale: self.touch_scale,
             entities: state.entities.clone(),
             arrays: state.arrays.clone(),
             spawn_ranges: self.spawn_ranges.clone(),
@@ -1122,7 +1123,6 @@ impl Runtime {
         state.random_state = prepared.random_state;
         state.loaded = 0;
         state.load_estimate = 0;
-        self.touch_scale = prepared.touch_scale;
         self.spawn_ranges.clone_from(&prepared.spawn_ranges);
         self.active_entities.clear();
         self.prep_audio.clone_from(&prepared.prep_audio);
@@ -1191,40 +1191,6 @@ impl Runtime {
             return Err("#SPEED must be finite and positive".into());
         }
         state.timing = Timing::new(&self.level, &self.archetypes, ids, speed)?;
-        if let Some(touches) = state
-            .replay
-            .as_ref()
-            .and_then(|replay| replay.touches.as_ref())
-        {
-            let locked = self
-                .configuration
-                .options
-                .iter()
-                .zip(&state.level_options)
-                .any(|(option, &value)| option.name == ASPECT_LOCK && value != 0.0)
-                || self
-                    .level
-                    .entities
-                    .iter()
-                    .any(|entity| entity.archetype == STAGE_TRANSFORM);
-            let mut scale = touches.scale(aspect, locked);
-            // the lanes flip around the middle of the screen, so a replay watched mirrored the other way flips its touches too
-            let mirrored = |values: &[f32]| {
-                self.configuration
-                    .options
-                    .iter()
-                    .zip(values)
-                    .any(|(option, &value)| option.name == MIRROR && value != 0.0)
-            };
-            if self
-                .recorded_options
-                .as_deref()
-                .is_some_and(|recorded| mirrored(recorded) != mirrored(&state.level_options))
-            {
-                scale[0] = -scale[0];
-            }
-            self.touch_scale = scale;
-        }
         for (i, ui) in self.configuration.ui.entries().into_iter().enumerate() {
             if let Some(ui) = ui {
                 let config = state.globals.get_mut(&1006).unwrap();
@@ -1442,6 +1408,20 @@ impl Runtime {
     }
 
     pub fn set_options(&mut self, options: HashMap<String, f32>) -> Result<()> {
+        if self.state.replay.is_some() {
+            for (option, value) in self
+                .configuration
+                .options
+                .iter()
+                .zip(&self.state.level_options)
+            {
+                if option.locked_in_replay()
+                    && options.get(&option.name).is_some_and(|next| next != value)
+                {
+                    return Err(format!("Option is locked during replay: {}", option.name));
+                }
+            }
+        }
         let previous = self.options.options.clone();
         self.options.options.extend(options);
         let aspect = self.options.aspect.unwrap_or(16.0 / 9.0);
@@ -1464,6 +1444,14 @@ impl Runtime {
     pub fn set_aspect(&mut self, aspect: f32) -> Result<()> {
         if !aspect.is_finite() || aspect <= 0.0 {
             return Err("Aspect ratio must be finite and positive".into());
+        }
+        if self
+            .state
+            .replay
+            .as_ref()
+            .is_some_and(|r| r.aspect.is_some())
+        {
+            return Ok(());
         }
         let previous = self.options.aspect;
         self.options.aspect = Some(aspect);
@@ -1511,27 +1499,18 @@ impl Runtime {
     }
 
     pub fn metadata(&self) -> Metadata<'_> {
+        let replay = self.state.replay.as_ref();
         Metadata {
             duration: self.duration,
-            replay_options: self
-                .state
-                .replay
-                .as_ref()
-                .map(|_| self.state.level_options.as_slice()),
+            replay_options: replay.map(|_| self.state.level_options.as_slice()),
             bgm_offset: self.level.bgm_offset,
             audio: &self.prep_audio,
             haptic_times: &self.haptic_times,
             option_usage: &self.option_usage,
             recorded_options: self.recorded_options.as_deref(),
-            touches: self.has_touches(),
+            touches: replay.is_some_and(|r| r.touches.is_some()),
+            recorded_aspect: replay.and_then(|r| r.aspect),
         }
-    }
-
-    fn has_touches(&self) -> bool {
-        self.state
-            .replay
-            .as_ref()
-            .is_some_and(|replay| replay.touches.is_some())
     }
 
     fn draw_touches(&mut self, time: Option<f32>) {
@@ -1544,12 +1523,7 @@ impl Runtime {
         if let (Some(touches), Some(time)) = (touches, time)
             && self.touch_settings.enabled
         {
-            touches.draw(
-                time,
-                &self.touch_settings,
-                self.touch_scale,
-                &mut self.touch_draws,
-            );
+            touches.draw(time, &self.touch_settings, &mut self.touch_draws);
         }
     }
 

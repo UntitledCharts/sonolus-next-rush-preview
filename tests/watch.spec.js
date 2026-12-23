@@ -316,6 +316,51 @@ test("lays the stage out again for a new canvas shape and keeps playing from the
     await page.evaluate(() => player.dispose())
 })
 
+test("ignores hidden layouts and honors play and pause during a resize", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        const host = document.createElement("div")
+        host.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(host)
+        const player = await mountWatchPreview(host, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom", level: "/level",
+        }, { relayout: true })
+        const setAspect = player.engine.setAspect.bind(player.engine)
+        const layouts = []
+        player.engine.setAspect = aspect => {
+            layouts.push(aspect)
+            return setAspect(aspect)
+        }
+        host.style.display = "none"
+        await new Promise(resolve => setTimeout(resolve, 500))
+        host.style.display = "block"
+        const hidden = layouts.slice()
+        const resize = async (width, cancel) => {
+            const entered = Promise.withResolvers()
+            const gate = Promise.withResolvers()
+            const done = new Promise(resolve => player.addEventListener("seeked", resolve, { once: true }))
+            player.engine.setAspect = async aspect => {
+                entered.resolve()
+                await gate.promise
+                return setAspect(aspect)
+            }
+            host.style.width = width
+            await entered.promise
+            const playing = player.play()
+            if (cancel) player.pause()
+            gate.resolve()
+            await Promise.all([playing, done])
+            return player.paused
+        }
+        const pausedAfterPlay = await resize("300px", false)
+        const cancelled = await resize("480px", true)
+        player.dispose()
+        return { hidden, pausedAfterPlay, cancelled }
+    })
+    expect(result).toEqual({ hidden: [], pausedAfterPlay: false, cancelled: true })
+})
+
 test("applies the chart offset to BGM and plays ZIP sound effects with particles and embedded controls", async ({ page }) => {
     await page.goto(base)
     await page.evaluate(async () => {
@@ -725,7 +770,7 @@ test("loads chart and textures concurrently and applies settings from the Next R
     await page.addInitScript(() => { Object.defineProperty(navigator, "vibrate", { value: undefined }) })
     await page.goto(base)
     const initial = await page.evaluate(async () => {
-        const { mountWatchPreview } = await import("/index.js")
+        const { mountWatchPreview, defaultOptionModes } = await import("/index.js")
         const bytes = new Uint8Array(await (await fetch("/level")).arrayBuffer())
         let requestTexture
         const textureRequested = new Promise(resolve => { requestTexture = resolve })
@@ -736,7 +781,7 @@ test("loads chart and textures concurrently and applies settings from the Next R
             watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
             level: async () => { await textureRequested; return bytes },
             skin: { data: "/skin", texture: () => { requestTexture(); return "/atlas" } },
-        })
+        }, { optionModes: defaultOptionModes })
         window.settingsPlayer = player
         player.addEventListener("frame", ({ detail }) => { window.settingsDraws = detail.draws })
         await player.seek(1.75)
@@ -941,8 +986,7 @@ test("renders with Canvas 2D and keeps settings available when an engine reads d
     await page.getByText("Settings", { exact: true }).click()
     const settings = page.getByRole("form", { name: "Engine settings" })
     await expect(settings.getByRole("combobox", { name: "Skill Mode", exact: true })).toBeEnabled()
-    // judgment haptics only happen in replays, so Watch autoplay leaves the option out
-    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toHaveCount(0)
+    await expect(settings.getByRole("combobox", { name: "Vibration Mode", exact: true })).toBeVisible()
     await page.evaluate(() => window.canvasPlayer.dispose())
 })
 
@@ -1082,13 +1126,55 @@ test("replays recorded inputs, custom data and streams from JSON or a collection
     expect(result.mismatch).toContain("belongs to a different level")
 })
 
+test("fits a replay without touches to its recorded play area across resizes", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const json = data => new Blob([JSON.stringify(data)])
+        const white = new OffscreenCanvas(2, 2)
+        const ctx = white.getContext("2d")
+        ctx.fillStyle = "#fff"
+        ctx.fillRect(0, 0, 2, 2)
+        const source = {
+            watch: json({ nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [], skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] } }),
+            level: json({ entities: [] }), configuration: new Uint8Array(), background: await white.convertToBlob(),
+        }
+        const replay = height => json({
+            duration: 4, inputOffset: 0, entities: [], inputs: { entityIndex: [], judgment: [], accuracy: [] },
+            playArea: { width: 1200, height },
+        })
+        const canvas = document.querySelector("canvas")
+        const options = { relayout: true, renderer: "canvas2d", worker: false }
+        const player = await WatchPreview.create(canvas, { ...source, replay: replay(900) }, options)
+        const surface = canvas.getContext("2d")
+        const pixel = (x, y) => surface.getImageData(x, y, 1, 1).data[0]
+        const wide = [pixel(10, 135), pixel(240, 135), pixel(470, 135)]
+        canvas.style.cssText = "width:270px;height:480px"
+        await new Promise(resolve => setTimeout(resolve, 450))
+        let background
+        player.addEventListener("frame", event => { background = event.detail.background })
+        await player.seek(1)
+        const tall = [pixel(135, 10), pixel(135, 240), pixel(135, 470)]
+        const aspects = [player.recordedAspect, player.stageAspect, background[4]]
+        player.dispose()
+        const fallback = await WatchPreview.create(canvas, { ...source, replay: replay(0) }, options)
+        const invalid = [fallback.recordedAspect, fallback.stageAspect]
+        fallback.dispose()
+        return { wide, tall, aspects, invalid }
+    })
+    expect(result.wide).toEqual([0, 255, 0])
+    expect(result.tall).toEqual([0, 255, 0])
+    for (const aspect of result.aspects) expect(aspect).toBeCloseTo(4 / 3, 5)
+    expect(result.invalid).toEqual([null, 270 / 480])
+})
+
 test("draws recorded replay touches as tap indicators with their settings", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {
         const { WatchPreview, mountWatchPreview, defaultTapIndicators } = await import("/index.js")
         const json = data => new Blob([JSON.stringify(data)])
         const watch = json({
-            nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [],
+            nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [{ name: "StageTransformChange", imports: [] }],
             skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] },
         })
         const lock = def => json({ options: [{ name: "#STAGE_ASPECTRATIO_LOCK", type: "toggle", def }] })
@@ -1159,39 +1245,50 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         await player.setTapIndicators({ ...defaultTapIndicators })
         webgl.dispose()
 
-        const x = async from => {
-            const preview = await open({}, source(from))
-            const [touch] = await preview.at(1.2)
-            preview.dispose()
-            return touch.x
+        const from = source({ playArea: { width: 1200, height: 900 }, entities: [{ archetype: "StageTransformChange" }] })
+        from.configuration = json({ options: [
+            { name: "#STAGE_ASPECTRATIO_LOCK", type: "toggle", def: 1 },
+            { name: "#MIRROR", type: "select", values: ["Off", "Vertical", "Diagonal"], def: 0 },
+        ] })
+        from.replay = { data: from.replay, configuration: json({ options: [1, 0] }) }
+        from.runtime = { options: { "#MIRROR": 2 } }
+        const options = {
+            overrideReplayOptions: true, rememberReplayOverride: false,
+            tapIndicators: { skin: "solid", color: "#ff0000", opacity: 1 },
         }
-        const mapping = {
-            wide: await x({ playArea: { width: 1800, height: 900 } }),
-            stretched: await x({ playArea: { width: 1800, height: 900 }, locked: 0 }),
-            tablet: await x({ playArea: { width: 1200, height: 900 } }),
-            transformed: await x({ playArea: { width: 1800, height: 900 }, locked: 0, entities: [{ archetype: "StageTransformChange" }] }),
+        const raw = await open(options, from)
+        const recorded = await raw.at(1.2)
+        const unchanged = raw.pixel(1, 0)
+        await raw.player.setOptions({ "#MIRROR": 0, "#STAGE_ASPECTRATIO_LOCK": 0 })
+        await raw.at(1.2)
+        const afterOptions = [raw.player.touchTransform, raw.pixel(1, 0)]
+        const matrix = [0, 0.5, -1, 0, -0.5, -0.25]
+        await raw.player.setTouchTransform(matrix)
+        const rotated = [raw.pixel(-0.5, 0.25), raw.pixel(-0.5, 0), raw.pixel(1, 0)]
+        const after = await raw.at(1.2)
+        const invalidMatrices = []
+        for (const value of [[], [1, 0, 0, 1, 0, Infinity], [1, 0, 0, NaN, 0, 0], Array(6), "123456"]) {
+            try { await raw.player.setTouchTransform(value) } catch (error) { invalidMatrices.push(error.name) }
         }
-        // the touches flip with the lanes when the replay is watched mirrored the other way from how it was played
-        const mirror = async (recorded, watched, override = true) => {
-            const from = source()
-            from.configuration = json({ options: [{ name: "#STAGE_ASPECTRATIO_LOCK", type: "toggle", def: 1 }, { name: "#MIRROR", type: "toggle", def: 0 }] })
-            from.replay = { data: from.replay, configuration: json({ options: [1, recorded] }) }
-            from.runtime = { options: { "#MIRROR": watched } }
-            const preview = await open({ overrideReplayOptions: override, rememberReplayOverride: false }, from)
-            const [touch] = await preview.at(1.2)
-            preview.dispose()
-            return touch.x
-        }
-        const mirrored = {
-            watchedMirrored: await mirror(0, 1),
-            playedMirrored: await mirror(1, 0),
-            both: await mirror(1, 1),
-            locked: await mirror(1, 0, false),
-        }
+        const current = raw.player.touchTransform
+        await raw.player.setTouchTransform(null)
+        const reset = raw.pixel(1, 0)
+        raw.dispose()
 
-        const canvas2d = await open({ renderer: "canvas2d", worker: false })
+        const custom = await open({
+            ...options,
+            touchLayout: ({ recordedAspect }) => [1, 0, 0, 1, -recordedAspect / 2, 0],
+        }, from)
+        await custom.at(1.2)
+        const translated = custom.pixel(1 / 3, 0)
+        await custom.player.setTouchTransform(null)
+        await custom.player.setOptions({ "#MIRROR": 1 })
+        const restored = custom.pixel(1, 0)
+        custom.dispose()
+
+        const canvas2d = await open({ renderer: "canvas2d", worker: false, touchTransform: [-1, 0, 0, 1, 0, 0] })
         await canvas2d.at(1.2)
-        const flat = canvas2d.pixel(1, ring)
+        const flat = canvas2d.pixel(-1, ring)
         canvas2d.dispose()
 
         const dot = await open({ tapIndicators: { skin: "dot", color: "#00ff00", opacity: 1 } })
@@ -1202,7 +1299,19 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         const container = document.createElement("div")
         container.style.cssText = "width:320px;height:240px"
         document.body.append(container)
-        const mounted = await mountWatchPreview(container, source())
+        const mounted = await mountWatchPreview(container, source(), {
+            touchTransform: [-1, 0, 0, 1, 0, 0], tapIndicators: options.tapIndicators,
+        })
+        await mounted.seek(1.2)
+        await mounted.setTouchTransform([0, 1, -1, 0, 0, -0.5])
+        const snapshot = new OffscreenCanvas(320, 240).getContext("2d")
+        let workerPixel
+        for (let i = 0; i < 30; i++) {
+            await new Promise(requestAnimationFrame)
+            snapshot.drawImage(mounted.canvas, 0, 0, 320, 240)
+            workerPixel = [...snapshot.getImageData(160, 75, 1, 1).data].slice(0, 3)
+            if (workerPixel[0]) break
+        }
         const group = container.firstElementChild.shadowRoot.querySelector('[part~="tap-indicators"]')
         const select = [...group.querySelectorAll("select")].find(input => [...input.options].some(option => option.value === "glow"))
         select.value = "glow"
@@ -1210,7 +1319,8 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         const panel = { rows: group.querySelectorAll('[part~="settings-row"]').length, skin: mounted.tapIndicators.skin, heading: group.querySelector("legend").textContent }
         mounted.dispose()
         container.remove()
-        return { sonolus, smooth, disabled, solid, fade, shrink, expand, gone, invalid, changes, mapping, mirrored, flat, initial, panel }
+        return { sonolus, smooth, disabled, solid, fade, shrink, expand, gone, invalid, changes, flat, initial, panel,
+            recorded, unchanged, rotated, after, invalidMatrices, current, reset, afterOptions, translated, restored, workerPixel }
     })
     const { sonolus } = result
     expect(sonolus.hasTouches).toBe(true)
@@ -1236,11 +1346,17 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
     expect(result.gone).toEqual([])
     expect(result.invalid).toBe("Invalid tap indicator skin: target")
     expect(result.changes).toBe(7)
-    expect(result.mapping.wide).toBeCloseTo(1, 5)
-    expect(result.mapping.stretched).toBeCloseTo(8 / 9, 5)
-    expect(result.mapping.tablet).toBeCloseTo(4 / 3, 5)
-    expect(result.mapping.transformed).toBeCloseTo(1, 5)
-    expect(result.mirrored).toEqual({ watchedMirrored: -1, playedMirrored: -1, both: 1, locked: 1 })
+    expect(result.workerPixel).toEqual([255, 0, 0])
+    expect(result.recorded).toEqual(sonolus.held)
+    expect(result.after).toEqual(result.recorded)
+    expect(result.unchanged).toEqual([255, 0, 0])
+    expect(result.rotated).toEqual([[255, 0, 0], [255, 0, 0], [0, 0, 0]])
+    expect(result.invalidMatrices).toEqual(Array(5).fill("TypeError"))
+    expect(result.current).toEqual([0, 0.5, -1, 0, -0.5, -0.25])
+    expect(result.reset).toEqual([255, 0, 0])
+    expect(result.afterOptions).toEqual([null, [255, 0, 0]])
+    expect(result.translated).toEqual([255, 0, 0])
+    expect(result.restored).toEqual([255, 0, 0])
     for (const channel of result.flat) expect(channel).toBeCloseTo(128, -1)
     expect(result.initial).toEqual({ skin: "dot", center: [0, 255, 0] })
     expect(result.panel).toEqual({ rows: 10, skin: "glow", heading: "Tap indicators" })
@@ -1839,7 +1955,8 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
         const value = value => nodes.push({ value }) - 1
         const call = (func, ...args) => nodes.push({ func, args }) - 1
         const set = (offset, result) => call("Set", value(1004), value(offset), result)
-        const preprocess = call("Execute", set(0, call("BeatToTime", value(4))), set(2, call("Get", value(2002), value(1))))
+        const read = index => call("Get", value(2002), value(index))
+        const preprocess = call("Execute", set(0, call("BeatToTime", value(4))), set(2, read(1)), set(4, read(4)), set(6, read(5)))
         const json = data => new Blob([JSON.stringify(data)])
         const configuration = {
             options: [
@@ -1847,7 +1964,10 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
                 { name: "Lane Count", type: "slider", def: 3, min: 1, max: 12, step: 1 },
                 { name: "Watch Only", type: "toggle", def: 0 },
                 { name: "Replay Only", type: "toggle", def: 0 },
+                { name: "Strict", type: "toggle", standard: true, def: 0 },
+                { name: "Rules", type: "select", standard: true, def: 0, values: ["A", "B", "C"] },
             ],
+            replayFallbackOptionNames: ["Rules", "Strict", "Lane Count", "#SPEED"],
         }
         const source = replay => ({
             watch: json({
@@ -1865,12 +1985,12 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
                     duration: 3, inputOffset: 0, entities: [{ data: [] }, { data: [] }],
                     inputs: { entityIndex: [], judgment: [], accuracy: [] },
                 }),
-                configuration: json({ options: [2, 9], optionNames: ["#SPEED", "Lane Count"] }),
+                configuration: json({ options: [2, 9, 1, 2], optionNames: ["#SPEED", "Lane Count", "Strict", "Rules"] }),
             },
         })
         const optionModes = { "Watch Only": "watch", "Replay Only": "replay" }
         let frame
-        const watch = frame => [...frame.background.slice(0, 1), frame.background[2]]
+        const watch = frame => [0, 2, 4, 6].map(i => frame.background[i])
         const player = await WatchPreview.create(document.querySelector("canvas"), source(true), { worker: false, optionModes })
         player.addEventListener("frame", ({ detail }) => { frame = detail })
         await player.seek(0)
@@ -1888,7 +2008,9 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
         await player.setOverrideReplayOptions(true)
         await player.seek(0)
         state()
-        await player.setOptions({ "Lane Count": 7 })
+        const rejected = await player.setOptions({ "Lane Count": 8, Strict: 0 }).then(() => "", error => error.message)
+        const viewer = player.getWatchOptions()
+        await player.setOptions({ "Lane Count": 7, Rules: 2 })
         await player.seek(0)
         state()
         await player.setOverrideReplayOptions(false)
@@ -1898,7 +2020,9 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
         const shown = ["Watch Only", "Replay Only", "Lane Count"].map(name => player.isOptionShown(name))
         player.dispose()
 
-        const overridden = await WatchPreview.create(document.querySelector("canvas"), source(true), { worker: false, overrideReplayOptions: true })
+        const legacy = source(true)
+        legacy.replay.configuration = json({ options: [2, 1, 9, 2] })
+        const overridden = await WatchPreview.create(document.querySelector("canvas"), legacy, { worker: false, overrideReplayOptions: true })
         overridden.addEventListener("frame", ({ detail }) => { frame = detail })
         await overridden.seek(0)
         const initial = { override: overridden.overrideReplayOptions, frame: watch(frame) }
@@ -1906,25 +2030,29 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
 
         const autoplay = await WatchPreview.create(document.querySelector("canvas"), source(false), { worker: false, optionModes })
         const autoplayShown = ["Watch Only", "Replay Only"].map(name => autoplay.isOptionShown(name))
+        const editable = ["Strict", "Rules"].map(name => autoplay.isOptionAvailable(name))
         autoplay.dispose()
 
         const container = document.createElement("div")
         container.style.cssText = "width:480px;height:270px"
         document.body.append(container)
         window.mounted = await mountWatchPreview(container, source(true), { optionModes })
-        return { states, changes, recorded, shown, initial, autoplayShown }
+        return { states, changes, recorded, shown, initial, autoplayShown, rejected, viewer, editable }
     })
     expect(result.states).toEqual([
-        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 4 },
-        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 6 },
-        { locked: false, override: true, frame: [1, 6], active: 6, viewer: 6 },
-        { locked: false, override: true, frame: [1, 7], active: 7, viewer: 7 },
-        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 7 },
+        { locked: true, override: false, frame: [1, 9, 1, 2], active: 9, viewer: 4 },
+        { locked: true, override: false, frame: [1, 9, 1, 2], active: 9, viewer: 6 },
+        { locked: false, override: true, frame: [1, 6, 1, 2], active: 6, viewer: 6 },
+        { locked: false, override: true, frame: [1, 7, 1, 2], active: 7, viewer: 7 },
+        { locked: true, override: false, frame: [1, 9, 1, 2], active: 9, viewer: 7 },
     ])
     expect(result.changes).toBe(3)
-    expect(result.recorded).toEqual({ "#SPEED": 2, "Lane Count": 9, "Watch Only": 0, "Replay Only": 0 })
+    expect(result.recorded).toEqual({ "#SPEED": 2, "Lane Count": 9, "Watch Only": 0, "Replay Only": 0, Strict: 1, Rules: 2 })
+    expect(result.rejected).toBe("Option is locked during replay: Strict")
+    expect(result.viewer).toMatchObject({ "Lane Count": 6, Strict: 0, Rules: 0 })
+    expect(result.editable).toEqual([true, true])
     expect(result.shown).toEqual([false, true, true])
-    expect(result.initial).toEqual({ override: true, frame: [1, 4] })
+    expect(result.initial).toEqual({ override: true, frame: [1, 4, 1, 2] })
     expect(result.autoplayShown).toEqual([true, false])
 
     await page.getByText("Settings", { exact: true }).click()
@@ -1940,6 +2068,12 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
     await expect(lanes).toBeEnabled()
     await expect(lanes).toHaveValue("4")
     await expect(settings.getByRole("slider", { name: "Speed", exact: true })).toBeDisabled()
+    const strict = settings.getByRole("checkbox", { name: "Strict", exact: true })
+    const rules = settings.getByRole("combobox", { name: "Rules", exact: true })
+    await expect(strict).toBeDisabled()
+    await expect(strict).toBeChecked()
+    await expect(rules).toBeDisabled()
+    await expect(rules).toHaveValue("2")
     await override.uncheck()
     await expect(lanes).toHaveValue("9")
     expect(await page.evaluate(() => window.mounted.getWatchOptions()["Lane Count"])).toBe(4)
@@ -2103,7 +2237,8 @@ test("stamps the watermark, and the caller's lines under it, on every exported v
                 }
                 return count
             }
-            return { bottom: white(0, 457, 15), above: white(0, 438, 17), top: white(0, 421, 16), right: white(600, 421, 51) }
+            const side = context.getImageData(32, 240, 1, 1).data[0]
+            return { side, bottom: white(0, 457, 15), above: white(0, 438, 17), top: white(0, 421, 16), right: white(600, 421, 51) }
         }
         const container = document.createElement("div")
         container.style.cssText = "width:480px;height:270px"
@@ -2116,13 +2251,19 @@ test("stamps the watermark, and the caller's lines under it, on every exported v
         const canvas = document.createElement("canvas")
         canvas.style.cssText = "width:480px;height:270px"
         document.body.append(canvas)
-        const inline = await WatchPreview.create(canvas, source, { worker: false })
+        const replay = json({
+            duration: 2, inputOffset: 0, entities: [], inputs: { entityIndex: [], judgment: [], accuracy: [] },
+            playArea: { width: 1200, height: 900 },
+        })
+        const inline = await WatchPreview.create(canvas, { ...source, replay }, { worker: false })
         const onPage = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false })).blob)
         const pageLine = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false, watermarkLines: ["Chart by someone"] })).blob)
         inline.dispose()
         return { corners: { worker, onPage, lines, pageLine }, tooMany }
     })
     const { worker, onPage, lines, pageLine } = result.corners
+    expect(worker.side).toBeGreaterThan(100)
+    expect(onPage.side).toBeLessThan(10)
     for (const corner of Object.values(result.corners)) {
         expect(corner.bottom).toBeGreaterThan(40)
         expect(corner.right).toBe(0)

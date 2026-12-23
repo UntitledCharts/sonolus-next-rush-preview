@@ -7,7 +7,7 @@ import type { Stamp } from "./graphics.js"
 import type { BackgroundConfiguration, BackgroundData, BackgroundLayout } from "./background.js"
 import type { Bridge } from "./assets.js"
 import type { BackgroundTexture } from "./background.js"
-import type { Atlas, AtlasData, AudioEvent, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, TapIndicators, WatchTouch } from "./types.js"
+import type { Atlas, AtlasData, AudioEvent, EngineConfiguration, EngineMetadata, EngineOptions, ParticleAtlasData, PreviewSource, TapIndicators, TouchTransform, WatchTouch } from "./types.js"
 
 export interface EngineFiles {
     wasm: WebAssembly.Module
@@ -47,6 +47,7 @@ export interface View {
     height: number
     aspect: number
     indicators: TapIndicators
+    touchTransform: TouchTransform | null
     /** Whether a music video takes the background's place. */
     mv: boolean
     /** The music video's new picture, null for black, or left out to keep the last one. */

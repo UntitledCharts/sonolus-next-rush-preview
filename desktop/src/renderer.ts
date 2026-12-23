@@ -1,4 +1,4 @@
-import { mountWatchPreview, readCollection, type CollectionItemType, type PreviewSource, type SonolusCollection, type WatchPreview } from "../../dist/index.js"
+import { defaultOptionModes, mountWatchPreview, readCollection, type CollectionItemType, type PreviewSource, type SonolusCollection, type WatchPreview } from "../../dist/index.js"
 import { basicSkin } from "./skin.js"
 
 declare const embedded: Record<"watch" | "configuration" | "rom" | "worker" | "wasm" | "modern", string>
@@ -253,6 +253,7 @@ form.onsubmit = async event => {
         back.hidden = true
         player = await mountWatchPreview(stage, resources, {
             worker: createWorker(),
+            optionModes: resources.watch === engine.watch ? defaultOptionModes : undefined,
             exportVideo: true,
             onProgress: value => { progress.value = value },
         })

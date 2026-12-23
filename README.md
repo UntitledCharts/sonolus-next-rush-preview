@@ -59,7 +59,9 @@ The `sonolus-next-rush-engine` npm package exports the engine files by the names
 
 Pass a Sonolus background's image, data, and configuration as shown above. Data sets the image aspect ratio, fit, scale, and fill color. Configuration sets the blur and overlay color. The data and configuration are optional and accept plain or gzip-compressed JSON. The player fits the image to the aspect ratio of the engine’s background quad and updates the layout when that shape changes. To use a standalone image, pass its URL directly as `background`. The player crops it to cover the engine’s background area.
 
-The engine lays out the stage for the canvas’s aspect ratio when the player loads. Later size changes scale that layout to fit the canvas, with black bars where the aspect ratios differ. Pass `relayout: true` to `WatchPreview.create()` or `mountWatchPreview()` to lay the stage out again once the canvas has held a new aspect ratio for a moment, such as after a phone turns. Playback pauses while the chart is recalculated and continues from the same point. Engine settings cannot be applied until it finishes.
+In Watch mode, the engine lays out the stage for the canvas’s aspect ratio when the player loads. Later size changes scale that layout to fit the canvas, with black bars where the aspect ratios differ. Pass `relayout: true` to `WatchPreview.create()` or `mountWatchPreview()` to lay the stage out again once the canvas has held a new aspect ratio for a moment, such as after a phone turns. The player ignores zero-sized canvases while hidden. Playback pauses during recalculation and resumes at the same point unless you pause it. If you press Play during a recalculation, playback starts when it finishes. Wait for recalculation to finish before changing engine settings.
+
+Replays use the recorded `playArea` aspect ratio, even with `relayout: true` or no touch data. The player scales the entire stage and touch indicators together. It fills the sides with black on wider screens and the top and bottom on narrower screens. Resizing keeps the recorded layout. If the recording has no valid play area, the player follows the Watch layout rules above.
 
 Playback and the seek range start at −2 seconds. Times are in level time, as in Sonolus, where the `#SPEED` option scales every BPM, so a level at speed 2 takes half as long. The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At time `t`, the BGM plays from `t × speed + bgmOffset` at that speed. A negative BGM position delays playback until it reaches zero. The preview ends after both the BGM and chart have finished. Chart playback ends one second after its last note in autoplay and uses the recorded duration in replay mode. Set `source.runtime.duration` to use a fixed length instead. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
 
@@ -159,15 +161,17 @@ Tap the number beside a slider to type a value instead of dragging. **Enter** or
 
 #### Watch and replay options
 
-Some options only matter in one mode. The panel lists an option only when it applies to what is playing, and `preview.isOptionShown(name)` tells a custom panel the same. `preview.optionMode(name)` returns `"watch"`, `"replay"`, or `"both"`. By default, `defaultOptionModes` marks the Next RUSH options that depend on judgments, **Auto SFX** and **Vibration Mode**, as replay options, and **Auto Judgment Display** as a Watch option. Pass `optionModes` to `WatchPreview.create()` or `mountWatchPreview()` to change or add modes, for example `{ optionModes: { "My Option": "replay" } }`. Your values are merged over the defaults.
+Engine options appear in both modes by default. Pass `optionModes` to `WatchPreview.create()` or `mountWatchPreview()` to restrict individual options, for example `{ optionModes: { "My Option": "replay" } }`. A custom panel can call `preview.isOptionShown(name)` or read `preview.optionMode(name)`, which returns `"watch"`, `"replay"`, or `"both"`.
+
+For Next RUSH, pass `optionModes: defaultOptionModes` to show **Auto SFX** and **Vibration Mode** only in replays and **Auto Judgment Display** only in Watch mode.
 
 #### Replay settings
 
-A replay with recorded options plays with them, and the panel shows them with its engine settings disabled. To watch the replay with the viewer's own Watch settings instead, turn on **Use my settings** in the panel, or call `await preview.setOverrideReplayOptions(true)`. The replay then uses the options the viewer set for Watch, except the recorded speed. The recorded options are never copied into the viewer's settings, so turning the override off goes back to the recorded options, and saving the viewer's settings never stores a replay's options.
+The settings panel initially displays recorded options as disabled controls. Turn on **Use my settings** or call `await preview.setOverrideReplayOptions(true)` to apply your Watch settings. Turning it off restores the recorded settings without changing your Watch preferences.
+
+Options marked `standard: true` in EngineConfiguration and `#SPEED` stay disabled throughout replay playback. They keep their recorded values, or their initial values if the recording omits them. `preview.isOptionAvailable(name)` returns `false` for these options, and `setOptions()` rejects changes to them. For older replays without `optionNames`, the player uses the engine's `replayFallbackOptionNames` when provided.
 
 The viewer's choice is remembered in this browser (`localStorage`), so replays opened later start with the override on or off as they last chose. Pass `overrideReplayOptions` to decide it for a player yourself. To keep the choice in your own user settings instead, pass `rememberReplayOverride: false`, then read `preview.overrideReplayOptions` after `optionschange` and pass it back as `overrideReplayOptions`. `getReplayOverridePreference()` and `setReplayOverridePreference(enabled)` read and change the remembered choice.
-
-The panel describes the option as: *Watch replays with your own settings instead of the ones recorded in them. The replay keeps its recorded speed, and this choice is remembered for other replays.*
 
 | API | Description |
 | --- | --- |
@@ -175,7 +179,7 @@ The panel describes the option as: *Watch replays with your own settings instead
 | `preview.getWatchOptions()` | The viewer's own Watch options. `setOptions()` changes these, and a replay never writes to them. Save these as the viewer's settings. |
 | `preview.getRecordedOptions()` | The replay's recorded options, or `null`. |
 | `preview.isReplay` | Whether a replay is playing. |
-| `preview.optionsLocked` | `true` while a replay plays with its recorded options. `setOptions()` then stores the values and applies them once the override is on. |
+| `preview.optionsLocked` | `true` while a replay plays with its recorded options. `setOptions()` then stores changes to editable options and applies them once the override is on. |
 | `preview.overrideReplayOptions`, `preview.setOverrideReplayOptions(enabled)` | Read or change the override. `optionschange` fires after a change. |
 
 The override checkbox is `::part(settings-override-toggle)` inside `::part(replay-options)`.
@@ -204,7 +208,7 @@ Sites can restyle the built-in UI with CSS custom properties on the container or
 
 ### Export video
 
-`await preview.exportVideo({ height: 1080 })` renders the whole chart with the current settings into an MP4 file at 16:9 and resolves with `{ blob, width, height, fps, codec, audio }`. Every exported video carries a small "Rendered by UntitledCharts" watermark in its bottom left corner. Pass `watermarkLines` to add up to two lines of your own under it, in the same style. Line breaks in a line become spaces, and text wider than half the video is cut short with "...". Choose `height` from 480 to 2160 (`exportHeights` lists 480, 720, 1080, 1440, and 2160), and `fps` of 30 or 60. The defaults are 1080p at 60 fps. The export uses WebCodecs with the device's hardware encoder where it has one, trying H.264, HEVC, VP9, then AV1. It mixes the music and sound effects offline at 48 kHz in AAC or Opus. Where WebCodecs cannot encode audio, as in Safari before 26, the export loads ffmpeg.wasm once it starts and encodes AAC with it. By default that is `@ffmpeg/core` 0.12.10 from jsDelivr, about 32 MB. Pass `ffmpeg: { core, wasm }` with the URLs of its `dist/esm/ffmpeg-core.js` and `ffmpeg-core.wasm` to host it yourself, or `ffmpeg: false` to export those videos without sound. `@ffmpeg/core` is GPL-licensed and is not part of this package. Frames are drawn on the player's own canvas and encoded as they are drawn, so memory stays low on phones even for 4K. The runtime works out the next frame while the current one is encoded.
+`await preview.exportVideo({ height: 1080 })` renders the whole chart with the current settings into an MP4 file at 16:9 and resolves with `{ blob, width, height, fps, codec, audio }`. Replays keep their recorded aspect ratio inside the 16:9 frame, with black bars where needed. Every exported video carries a small "Rendered by UntitledCharts" watermark in the bottom left corner of the stage. Pass `watermarkLines` to add up to two lines of your own under it, in the same style. Line breaks in a line become spaces, and text wider than half the video is cut short with "...". Choose `height` from 480 to 2160 (`exportHeights` lists 480, 720, 1080, 1440, and 2160), and `fps` of 30 or 60. The defaults are 1080p at 60 fps. The export uses WebCodecs with the device's hardware encoder where it has one, trying H.264, HEVC, VP9, then AV1. It mixes the music and sound effects offline at 48 kHz in AAC or Opus. Where WebCodecs cannot encode audio, as in Safari before 26, the export loads ffmpeg.wasm once it starts and encodes AAC with it. By default that is `@ffmpeg/core` 0.12.10 from jsDelivr, about 32 MB. Pass `ffmpeg: { core, wasm }` with the URLs of its `dist/esm/ffmpeg-core.js` and `ffmpeg-core.wasm` to host it yourself, or `ffmpeg: false` to export those videos without sound. `@ffmpeg/core` is GPL-licensed and is not part of this package. Frames are drawn on the player's own canvas and encoded as they are drawn, so memory stays low on phones even for 4K. The runtime works out the next frame while the current one is encoded.
 
 Playback pauses during the export, and the player returns to its position and size afterwards. Pass `onProgress` to follow progress from 0 to 1, and an `AbortSignal` as `signal`, or call `preview.cancelExport()`, to stop. The promise then rejects with an `AbortError`. `exportstart` and `exportend` fire around it, and `preview.isExporting` is true in between. `exportSupported()` tells you whether the browser can export. `audio: false` leaves out the sound track, and `bitrate` sets the video bit rate.
 
@@ -238,7 +242,19 @@ Read the current settings from `preview.tapIndicators`. To change some of them, 
 | `trailStyle` | `even`, `taper`, `fade`, `taperFade`, or `off` | `even` |
 | `release` | What the indicator does for 0.2 seconds after the finger lifts: `none`, `fade`, `shrink`, or `expand` | `none` |
 
-Touches are mapped from the recording device's screen to the player. If Next RUSH locks the stage to 16:9, which is the default and always the case for charts with stage transforms, touches follow the locked stage. Otherwise, they stretch with the screen as in the Sonolus app.
+#### Replay coordinates
+
+The web, desktop and standalone HTML players use the same recorded touch positions for every engine. Stage layout and mirror options leave these positions unchanged by default. The origin is the centre of the stage, positive x points right and positive y points up. One unit is half the stage height. The visible x range is `−preview.stageAspect` to `preview.stageAspect`. The recorded play area's width divided by its height is `preview.recordedAspect`, or `null` without a valid recorded play area.
+
+Pass `touchTransform` at creation or call `await preview.setTouchTransform(matrix)` to move indicators and trails immediately, even while paused. The six finite numbers `[a, b, c, d, e, f]` follow DOMMatrix order. They map a point to `(a*x + c*y + e, b*x + d*y + f)`. Ring sizes, colours and the coordinates in `frame.detail.touches` stay unchanged. Read the current matrix from `preview.touchTransform`.
+
+```js
+await preview.setTouchTransform([-1, 0, 0, 1, 0, 0]) // Mirror horizontally
+await preview.setTouchTransform([0, 1, -1, 0, 0, 0]) // Rotate 90° counterclockwise
+await preview.setTouchTransform(null) // Restore recorded positions
+```
+
+For a layout that depends on engine options or aspect ratio, pass a `touchLayout` function. It receives `recordedAspect`, `aspect`, `recordedOptions` and `options`, and returns a matrix or `null`. The player calls it when loading recorded touches and changing options. A fixed `touchTransform`, including `null`, takes precedence. Calling `setTouchTransform` replaces the function.
 
 ### Resource sources
 

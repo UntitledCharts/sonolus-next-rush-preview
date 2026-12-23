@@ -487,6 +487,8 @@ pub struct Import {
 #[serde(default)]
 pub struct Configuration {
     pub options: Vec<EngineOption>,
+    #[serde(rename = "replayFallbackOptionNames")]
+    pub replay_fallback_option_names: Option<Vec<String>>,
     pub ui: UiConfiguration,
 }
 
@@ -494,6 +496,8 @@ pub struct Configuration {
 pub struct EngineOption {
     pub name: String,
     pub def: f32,
+    #[serde(default)]
+    pub standard: bool,
 }
 
 #[derive(Deserialize)]
