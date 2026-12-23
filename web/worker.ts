@@ -159,7 +159,7 @@ function paint(frame: FrameData, view: View) {
     }
     // the music video's picture is uploaded only when the page sends a new one
     graphics.frame(frame, view.width, view.height, view.aspect, view.indicators, view.mv ? backdrop : undefined,
-        view.backdrop !== undefined)
+        view.backdrop !== undefined, view.touchTransform)
 }
 
 scope.addEventListener("message", event => {

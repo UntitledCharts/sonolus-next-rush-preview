@@ -11,6 +11,10 @@ export interface CreateOptions {
     bgmVolume?: number
     sfxVolume?: number
     tapIndicators?: Partial<TapIndicators>
+    /** Positions replay indicators in stage units. Omit or pass null to keep the recording unchanged. */
+    touchTransform?: TouchTransform | null
+    /** Recompute the transform on layout and option changes until a fixed transform is set. */
+    touchLayout?: (context: TouchLayout) => TouchTransform | null
     /**
      * In a replay with recorded options, play it with the viewer's Watch options instead,
      * apart from the recorded speed. Defaults to the viewer's last choice, which is false until
@@ -50,12 +54,23 @@ export interface CreateOptions {
      * same point. Defaults to false: the first layout is scaled to fit, with black bars.
      */
     relayout?: boolean
-    /** Marks engine options that only apply in Watch or only in replays, merged over `defaultOptionModes`. */
+    /** Marks engine options that only apply in Watch or only in replays. Defaults to both modes. */
     optionModes?: Record<string, OptionMode>
 }
 
 /** Where an engine option has an effect: `watch` for autoplay only, `replay` for replays only. */
 export type OptionMode = "watch" | "replay" | "both"
+
+/** DOMMatrix order, in units of half the stage height with positive y pointing up. */
+export type TouchTransform = readonly [a: number, b: number, c: number, d: number, e: number, f: number]
+
+export interface TouchLayout {
+    recordedAspect: number
+    aspect: number
+    recordedOptions: Readonly<Record<string, number>> | null
+    options: Readonly<Record<string, number>>
+    levelArchetypes: readonly string[]
+}
 
 export type TapIndicatorSkin = "sonolus" | "thin" | "glow" | "filled" | "dot" | "solid"
 
@@ -221,6 +236,8 @@ export interface EngineMetadata {
     replayOptions?: number[]
     recordedOptions?: number[]
     touches?: boolean
+    recordedAspect?: number
+    levelArchetypes?: string[]
 }
 
 type Corner = `${"x" | "y"}${1 | 2 | 3 | 4}`

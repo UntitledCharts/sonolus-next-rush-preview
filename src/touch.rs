@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 const RELEASE: f32 = 0.2;
-const FIELD_ASPECT: f32 = 16.0 / 9.0;
 
 #[derive(Deserialize)]
 pub(crate) struct EncodedTouches {
@@ -87,10 +86,6 @@ pub(crate) struct Touches {
     longest: f32,
 }
 
-fn field(aspect: f32) -> f32 {
-    aspect.min(FIELD_ASPECT) / FIELD_ASPECT
-}
-
 fn sample(path: &[Point], time: f32) -> Point {
     let index = path.partition_point(|point| point.t < time);
     match (index.checked_sub(1).map(|i| path[i]), path.get(index)) {
@@ -169,23 +164,7 @@ impl Touches {
         self.paths.is_empty()
     }
 
-    // next rush fits its field into the largest 16:9 box when the stage aspect ratio is locked, otherwise it stretches
-    pub fn scale(&self, viewer: f32, locked: bool) -> [f32; 2] {
-        if locked {
-            let k = field(viewer) / field(self.aspect);
-            [k, k]
-        } else {
-            [viewer / self.aspect, 1.0]
-        }
-    }
-
-    pub fn draw(
-        &self,
-        time: f32,
-        settings: &TouchSettings,
-        scale: [f32; 2],
-        out: &mut Vec<TouchDraw>,
-    ) {
+    pub fn draw(&self, time: f32, settings: &TouchSettings, out: &mut Vec<TouchDraw>) {
         let fade = if settings.release == Release::None {
             0.0
         } else {
@@ -194,7 +173,6 @@ impl Touches {
         let first = self
             .paths
             .partition_point(|path| path[0].t < time - self.longest - fade);
-        let place = |point: Point| [point.x * scale[0], point.y * scale[1]];
         for path in &self.paths[first..] {
             let (start, end) = (path[0].t, path[path.len() - 1].t);
             if start > time {
@@ -223,9 +201,8 @@ impl Touches {
                 if released {
                     Vec::new()
                 } else {
-                    let [px, py] = place(path[next - 1]);
-                    let [hx, hy] = place(head);
-                    vec![[px, py, 1.0], [hx, hy, 0.0]]
+                    let previous = path[next - 1];
+                    vec![[previous.x, previous.y, 1.0], [head.x, head.y, 0.0]]
                 }
             } else {
                 let now = time.min(end);
@@ -242,20 +219,15 @@ impl Touches {
                     let inner = path.iter().filter(|point| point.t > from && point.t < now);
                     let mut trail: Vec<[f32; 3]> = std::iter::once(tail)
                         .chain(inner.copied())
-                        .map(|point| {
-                            let [x, y] = place(point);
-                            [x, y, age(point.t)]
-                        })
+                        .map(|point| [point.x, point.y, age(point.t)])
                         .collect();
-                    let [hx, hy] = place(head);
-                    trail.push([hx, hy, age(now)]);
+                    trail.push([head.x, head.y, age(now)]);
                     trail
                 }
             };
-            let [x, y] = place(head);
             out.push(TouchDraw {
-                x,
-                y,
+                x: head.x,
+                y: head.y,
                 alpha: 1.0 - k,
                 scale: match settings.release {
                     Release::Shrink => 1.0 - 0.6 * k,

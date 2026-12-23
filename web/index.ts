@@ -17,15 +17,15 @@ import { Mv, MvFrames } from "./mv.js"
 import { getFpsCounterPreference, getReplayOverridePreference, setFpsCounterPreference, setReplayOverridePreference } from "./preferences.js"
 import { createSettings } from "./settings.js"
 import type { FpsCounterToggle } from "./settings.js"
-import { defaultTapIndicators, resolveTapIndicators } from "./touches.js"
-import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, MvSource, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TextureImage } from "./types.js"
+import { defaultTapIndicators, resolveTapIndicators, resolveTouchTransform } from "./touches.js"
+import type { AudioEvent, BackgroundSource, CreateOptions, EngineConfiguration, EngineMetadata, MountOptions, MvSource, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TextureImage, TouchTransform, WatchTouch } from "./types.js"
 
-export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, MvSource, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
+export type { BackgroundSource, Binary, CreateOptions, EngineOption, MountOptions, MvSource, OptionMode, PreviewSource, ReplaySource, ResourceSource, TapIndicators, TapIndicatorSkin, TouchLayout, TouchTransform, WatchDraw, WatchFrame, WatchTouch } from "./types.js"
 export type { ExportedVideo, ExportVideoOptions } from "./export.js"
 export type { FfmpegSource } from "./ffmpeg.js"
 export type { ParallelInfo } from "./parallel.js"
 export { exportHeights, exportSize, exportSupported } from "./export.js"
-export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
+export { defaultTapIndicators, nextRushTouchTransform, tapIndicatorChoices } from "./touches.js"
 export { translateEngineText } from "./localization.js"
 export { readCollection } from "./collection.js"
 export type { CollectionEngine, CollectionItem, CollectionItemType, SonolusCollection } from "./collection.js"
@@ -116,16 +116,20 @@ function volume(value: number): number {
 export class WatchPreview extends EventTarget {
     static async create(canvas: HTMLCanvasElement, source: PreviewSource, {
         worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators, overrideReplayOptions, optionModes,
-        rememberReplayOverride = true, reuseEngine = true, maxPixelRatio, antialias = true, offscreen = false, relayout = false,
+        touchTransform, touchLayout, rememberReplayOverride = true, reuseEngine = true, maxPixelRatio,
+        antialias = true, offscreen = false, relayout = false,
     }: CreateOptions = {}) {
         const bgmGain = volume(bgmVolume)
         const sfxGain = volume(sfxVolume)
         const indicators = resolveTapIndicators(defaultTapIndicators, tapIndicators)
+        const transform = resolveTouchTransform(touchTransform ?? null)
         const instance = previewWorker(worker, reuseEngine)
         const engine = instance ? workerEngine(instance, reuseEngine) : inlineEngine(reuseEngine)
         const fixed = source.runtime?.duration
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
         player.indicators = indicators
+        player.transform = transform
+        if (touchTransform === undefined) player.touchLayout = touchLayout
         player.rememberOverride = rememberReplayOverride
         player.relayout = relayout
         if (maxPixelRatio !== undefined) {
@@ -134,7 +138,7 @@ export class WatchPreview extends EventTarget {
         }
         // a replay starts the way the viewer last chose, unless the site decides
         player.overrideReplay = overrideReplayOptions ?? (rememberReplayOverride && getReplayOverridePreference())
-        player.modes = { ...defaultOptionModes, ...optionModes }
+        player.modes = { ...optionModes }
         const background = backgroundResources(source.background)
         const images = [image(source.skin?.texture), image(source.particle?.texture), image(background?.image)] as const
         const mvLoad = source.mv ? Mv.load(source.mv) : null
@@ -208,6 +212,9 @@ export class WatchPreview extends EventTarget {
             player.optionValues = Object.fromEntries(player.engineOptions.map((option, i) => [
                 option.name, loaded.metadata.replayOptions?.[i] ?? player.userOptions[option.name],
             ]))
+            player.recordingAspect = loaded.metadata.recordedAspect ?? null
+            player.levelArchetypes = Object.freeze(loaded.metadata.levelArchetypes ?? [])
+            player.transform = player.layoutTransform()
             player.configure(loaded.metadata)
             player.parallelInfo = loaded.parallel
             player.replayed = loaded.metadata.replayOptions !== undefined
@@ -251,13 +258,13 @@ export class WatchPreview extends EventTarget {
     private frameInterval = 1 / 60
     private lastTick = 0
     private maxPixelRatio = Infinity
-    private modes: Record<string, OptionMode> = { ...defaultOptionModes }
+    private modes: Record<string, OptionMode> = {}
     private prepAudio: AudioEvent[] = []
     private exporting: AbortController | null = null
     private engineOptionReads = new Set<string>()
     private hapticTimes: number[] = []
     private nextHaptic = 0
-    private updatingOptions = false
+    private stageUpdate?: Promise<void>
     private graphics?: Graphics
     private audio: Sound | null = null
     private bgmLevel = 1
@@ -283,6 +290,10 @@ export class WatchPreview extends EventTarget {
     private lastFrame: FrameData | null = null
     private indicators: TapIndicators = { ...defaultTapIndicators }
     private touchesRecorded = false
+    private recordingAspect: number | null = null
+    private levelArchetypes: readonly string[] = []
+    private transform: TouchTransform | null = null
+    private touchLayout?: CreateOptions["touchLayout"]
     private replayed = false
     private mv: Mv | null = null
     // which picture of the music video was last uploaded or sent to the worker
@@ -381,7 +392,7 @@ export class WatchPreview extends EventTarget {
     async setOverrideReplayOptions(enabled: boolean): Promise<void> {
         if (!this.engine) throw new Error("The preview was disposed")
         if (enabled === this.overrideReplay) return
-        if (this.updatingOptions) throw new Error("Engine settings are being applied")
+        if (this.stageUpdate) throw new Error("Engine settings are being applied")
         this.overrideReplay = enabled
         if (this.recorded) {
             try {
@@ -396,7 +407,7 @@ export class WatchPreview extends EventTarget {
     }
     /** Where an option has an effect: in Watch autoplay, in replays, or both. */
     optionMode(name: string): OptionMode {
-        return this.modes[name] ?? "both"
+        return Object.hasOwn(this.modes, name) ? this.modes[name] : "both"
     }
     /** Whether an option applies to what is playing, so a settings panel should list it. */
     isOptionShown(name: string): boolean {
@@ -413,6 +424,27 @@ export class WatchPreview extends EventTarget {
     get hasTouches() {
         return this.touchesRecorded
     }
+    get recordedAspect() {
+        return this.recordingAspect
+    }
+    get stageAspect() {
+        return this.aspect
+    }
+    private layoutTransform(aspect = this.aspect, options = this.optionValues): TouchTransform | null {
+        if (!this.touchLayout || !this.recordingAspect) return this.transform
+        return resolveTouchTransform(this.touchLayout({
+            aspect, recordedAspect: this.recordingAspect, options: { ...options },
+            recordedOptions: this.getRecordedOptions(), levelArchetypes: this.levelArchetypes,
+        }))
+    }
+    get touchTransform(): TouchTransform | null {
+        return this.transform && [...this.transform]
+    }
+    async setTouchTransform(transform: TouchTransform | null): Promise<void> {
+        this.transform = resolveTouchTransform(transform)
+        this.touchLayout = undefined
+        if (this.touchesRecorded) await this.redraw()
+    }
     get tapIndicators(): TapIndicators {
         return { ...this.indicators }
     }
@@ -424,11 +456,14 @@ export class WatchPreview extends EventTarget {
         this.dispatchEvent(new Event("tapindicatorschange"))
         if (!this.engine || !this.touchesRecorded) return
         const touches = await this.engine.setTouches(next)
-        if (this.disposed || this.indicators !== next || !this.drawable || !this.lastFrame || this.exporting) return
-        this.lastFrame = this.lastFrame.withTouches(touches)
+        if (this.indicators === next) await this.redraw(touches)
+    }
+    private async redraw(touches?: WatchTouch[]) {
+        if (!this.engine || !this.drawable || !this.lastFrame || this.exporting) return
+        if (touches) this.lastFrame = this.lastFrame.withTouches(touches)
         try {
             if (this.remote) await this.engine.redraw!(this.view(), touches)
-            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, next, this.shownBackdrop, false)
+            else this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, this.shownBackdrop, false, this.transform)
         } catch (error) {
             reportError(this, error)
         }
@@ -450,7 +485,7 @@ export class WatchPreview extends EventTarget {
      */
     async setOptions(options: Record<string, number>): Promise<void> {
         if (!this.engine) throw new Error("The preview was disposed")
-        if (this.updatingOptions) throw new Error("Engine settings are being applied")
+        if (this.stageUpdate) throw new Error("Engine settings are being applied")
         if (this.exporting) throw new Error("A video is being exported")
         const changes = Object.entries(options).filter(([name, value]) => {
             if (!Object.hasOwn(this.userOptions, name)) throw new Error(`Unknown engine option: ${name}`)
@@ -480,25 +515,36 @@ export class WatchPreview extends EventTarget {
         if (!this.engine) throw new Error("The preview was disposed")
         const changes = Object.keys(values).filter(name => this.optionValues[name] !== values[name])
         if (!changes.length) return
+        const transform = this.layoutTransform(this.aspect, values)
         if (!changes.some(name => this.engineOptionReads.has(name))) {
             const haptic = this.optionValues["#HAPTIC"]
             this.optionValues = values
             if (haptic !== values["#HAPTIC"]) this.resetHaptics()
+            if (this.touchLayout) {
+                this.transform = transform
+                if (this.touchesRecorded) await this.redraw()
+            }
             return
         }
-        this.updatingOptions = true
-        const wasPlaying = this.playing
-        this.pause()
-        const transition = this.transition
-        try {
-            const metadata = await this.engine.setOptions(values)
+        await this.updateStage(async engine => {
+            const metadata = await engine.setOptions(values)
             if (this.disposed) return
             const speed = this.levelSpeed
             this.optionValues = values
+            if (this.touchLayout) this.transform = transform
             this.configure(metadata)
             await this.seek(this.position * speed / this.levelSpeed)
+        })
+    }
+    private async updateStage(update: (engine: Engine) => Promise<void>) {
+        const wasPlaying = this.playing
+        const transition = this.transition + 1
+        this.stageUpdate = Promise.resolve().then(() => this.engine ? update(this.engine) : undefined)
+        this.pause()
+        try {
+            await this.stageUpdate
         } finally {
-            this.updatingOptions = false
+            this.stageUpdate = undefined
             if (wasPlaying && this.transition === transition) void this.play().catch(error => reportError(this, error))
         }
     }
@@ -536,7 +582,8 @@ export class WatchPreview extends EventTarget {
         return this.graphics?.maxSize ?? (this.remote ? this.remoteMaxSize : 4096)
     }
     private view(width = this.pixelWidth, height = this.pixelHeight, aspect = this.aspect): View {
-        return { width, height, aspect, indicators: this.indicators, mv: this.mv !== null }
+        const touchTransform = aspect === this.aspect ? this.transform : this.layoutTransform(aspect)
+        return { width, height, aspect, indicators: this.indicators, touchTransform, mv: this.mv !== null }
     }
     // the music video's picture for drawing on the page: undefined without one, so the background shows
     private get backdrop() {
@@ -668,27 +715,25 @@ export class WatchPreview extends EventTarget {
             } else {
                 const [backdrop, fresh] = await this.pageBackdrop(picture)
                 if (!this.lastFrame || !this.graphics) return
-                this.graphics.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, backdrop, fresh)
+                this.graphics.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, backdrop, fresh, this.transform)
             }
         } catch (error) {
             reportError(this, error)
         }
     }
     private resize() {
-        if (this.exporting || !this.measure() || !this.drawable || !this.lastFrame) return
-        if (this.relayout) this.scheduleLayout()
-        if (this.remote) {
-            this.engine?.redraw!(this.view()).catch(error => reportError(this, error))
+        if (this.exporting || !this.drawable || !this.lastFrame) return
+        if (this.relayout && (!this.canvas.clientWidth || !this.canvas.clientHeight)) {
+            clearTimeout(this.layoutTimer)
             return
         }
-        try {
-            this.graphics!.frame(this.lastFrame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, this.shownBackdrop, false)
-        } catch (error) {
-            reportError(this, error)
-        }
+        const changed = this.measure()
+        if (this.relayout) this.scheduleLayout()
+        if (changed) void this.redraw()
     }
     private scheduleLayout() {
         clearTimeout(this.layoutTimer)
+        if (Math.abs(this.pixelWidth / this.pixelHeight - this.aspect) <= 1e-6) return
         this.layoutTimer = setTimeout(() => {
             this.layoutTimer = undefined
             this.layOut().catch(error => reportError(this, error))
@@ -696,27 +741,22 @@ export class WatchPreview extends EventTarget {
     }
     // lays the stage out for the canvas's aspect ratio, keeping the position and whether it plays
     private async layOut() {
-        if (this.disposed || !this.engine) return
+        if (this.disposed || !this.engine || !this.canvas.clientWidth || !this.canvas.clientHeight) return
         const aspect = this.pixelWidth / this.pixelHeight
         if (Math.abs(aspect - this.aspect) <= 1e-6) return
         // an export or a settings change finishes first; an export lays the stage out for its own frames meanwhile
-        if (this.exporting || this.updatingOptions) return this.scheduleLayout()
-        this.updatingOptions = true
-        const wasPlaying = this.playing
-        this.pause()
-        const transition = this.transition
-        try {
-            const metadata = await this.engine.setAspect(aspect)
+        if (this.exporting || this.stageUpdate) return this.scheduleLayout()
+        const transform = this.layoutTransform(aspect)
+        await this.updateStage(async engine => {
+            const metadata = await engine.setAspect(aspect)
             if (this.disposed) return
             this.aspect = aspect
+            if (this.touchLayout) this.transform = transform
             this.configure(metadata)
             await this.seek(this.position)
-        } finally {
-            this.updatingOptions = false
-            if (wasPlaying && this.transition === transition) void this.play().catch(error => reportError(this, error))
-        }
+        })
         // the canvas may have changed again while the chart was recalculated
-        if (Math.abs(this.pixelWidth / this.pixelHeight - this.aspect) > 1e-6) this.scheduleLayout()
+        if (!this.disposed) this.scheduleLayout()
     }
     private render(seek: boolean) {
         this.wanted = true
@@ -743,7 +783,7 @@ export class WatchPreview extends EventTarget {
                     ])
                     if (this.disposed || !this.drawable) return
                     this.lastFrame = frame
-                    this.graphics?.frame(frame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, backdrop, fresh)
+                    this.graphics?.frame(frame, this.pixelWidth, this.pixelHeight, this.aspect, this.indicators, backdrop, fresh, this.transform)
                     if (this.playing) this.drawTimes.push(performance.now())
                     this.audio?.update(frame.audio)
                     // the frame reads its fields from the runtime's output only when a listener asks for them
@@ -804,10 +844,11 @@ export class WatchPreview extends EventTarget {
         this.resetHaptics()
     }
     async play() {
-        if (this.disposed || this.playing || this.updatingOptions || this.exporting) return
+        if (this.disposed || this.playing || this.exporting) return
         const transition = ++this.transition
         await this.audio?.ready()
-        if (this.disposed || transition !== this.transition) return
+        if (this.stageUpdate) await this.stageUpdate
+        if (this.disposed || transition !== this.transition || this.exporting) return
         if (this.position >= this.duration) this.seek(startTime)
         this.playing = true
         this.lastTick = 0
@@ -923,7 +964,7 @@ export class WatchPreview extends EventTarget {
         if (!this.engine || !this.drawable) throw new Error("The preview was disposed")
         if (!exportSupported()) throw new Error("This browser cannot export video")
         if (this.exporting) throw new Error("A video is already being exported")
-        if (this.updatingOptions) throw new Error("Engine settings are being applied")
+        if (this.stageUpdate) throw new Error("Engine settings are being applied")
         const { width, height } = exportSize(options.height ?? 1080)
         const fps = options.fps ?? 60
         if (fps !== 30 && fps !== 60) throw new RangeError("Export frame rate must be 30 or 60")
@@ -998,7 +1039,7 @@ export class WatchPreview extends EventTarget {
                     const { frame, backdrop } = prepared as PageFrame
                     try {
                         if (this.disposed) throw new Error("The preview was disposed")
-                        graphics!.frame(frame, width, height, aspect, this.indicators, backdrop)
+                        graphics!.frame(frame, width, height, aspect, view.indicators, backdrop, true, view.touchTransform)
                         for (const event of frame.audio) if (event.op !== "play") events.push(event)
                         // read in the same task as the draw, before the browser can clear the canvas
                         return new VideoFrame(this.canvas, init)

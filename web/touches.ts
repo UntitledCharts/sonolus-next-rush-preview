@@ -1,6 +1,24 @@
 import { context2d, createCanvas } from "./canvas.js"
 import type { AnyCanvas, Region } from "./canvas.js"
-import type { TapIndicators, TapIndicatorSkin, WatchTouch } from "./types.js"
+import type { TapIndicators, TapIndicatorSkin, TouchLayout, TouchTransform, WatchTouch } from "./types.js"
+
+export function resolveTouchTransform(value: TouchTransform | null): TouchTransform | null {
+    if (value === null) return null
+    if (!Array.isArray(value) || value.length !== 6 || !Array.from(value).every(Number.isFinite)) {
+        throw new TypeError("Touch transform must contain six finite numbers")
+    }
+    return [value[0], value[1], value[2], value[3], value[4], value[5]]
+}
+
+export function nextRushTouchTransform({
+    recordedOptions, options, recordedAspect, aspect, levelArchetypes, hasStageTransforms,
+}: Omit<TouchLayout, "levelArchetypes"> & { levelArchetypes?: readonly string[]; hasStageTransforms?: boolean }): TouchTransform {
+    const locked = options["#STAGE_ASPECTRATIO_LOCK"] || (hasStageTransforms ?? levelArchetypes?.includes("StageTransformChange"))
+    const flip = recordedOptions && Boolean(recordedOptions["#MIRROR"]) !== Boolean(options["#MIRROR"]) ? -1 : 1
+    if (!locked) return [flip * aspect / recordedAspect, 0, 0, 1, 0, 0]
+    const scale = Math.min(aspect, 16 / 9) / Math.min(recordedAspect, 16 / 9)
+    return [flip * scale, 0, 0, scale, 0, 0]
+}
 
 export const defaultTapIndicators: Readonly<TapIndicators> = Object.freeze({
     enabled: true,
@@ -227,12 +245,15 @@ export class TouchLayer {
      * canvas sits in the viewport and whether it adds light instead of covering, or null when
      * nothing shows.
      */
-    draw(touches: readonly WatchTouch[], settings: TapIndicators, width: number, height: number, aspect: number):
+    draw(touches: readonly WatchTouch[], settings: TapIndicators, width: number, height: number, aspect: number,
+        transform?: TouchTransform | null):
         (Region & { additive: boolean }) | null {
         const skin = skins[settings.skin]
         const s = height / 800 * settings.size
-        const px = (x: number) => (x / aspect + 1) / 2 * width
-        const py = (y: number) => (1 - y) / 2 * height
+        const px = (x: number, y: number) =>
+            ((transform ? transform[0] * x + transform[2] * y + transform[4] : x) / aspect + 1) / 2 * width
+        const py = (x: number, y: number) =>
+            (1 - (transform ? transform[1] * x + transform[3] * y + transform[5] : y)) / 2 * height
         // everything a touch draws stays within its ring, trail width and shadow
         const trailWidth = Math.max(0, ...skin.trail.map(([half]) => half)) * s
         const shadow = skin.glow ? 22 * s : skin.halo ? 8 * s : 0
@@ -241,14 +262,14 @@ export class TouchLayer {
             const ring = s * touch.scale
             const pad = shadow * 2 + 6 * Math.max(s, ring) + 2
             const reach = skin.radius * ring + pad
-            const x = px(touch.x), y = py(touch.y)
+            const x = px(touch.x, touch.y), y = py(touch.x, touch.y)
             left = Math.min(left, x - reach)
             right = Math.max(right, x + reach)
             top = Math.min(top, y - reach)
             bottom = Math.max(bottom, y + reach)
             if (settings.trailStyle === "off") continue
             for (const [tx, ty] of touch.trail) {
-                const ox = px(tx), oy = py(ty), r = trailWidth + pad
+                const ox = px(tx, ty), oy = py(tx, ty), r = trailWidth + pad
                 left = Math.min(left, ox - r)
                 right = Math.max(right, ox + r)
                 top = Math.min(top, oy - r)
@@ -276,7 +297,7 @@ export class TouchLayer {
         ctx.setTransform(1, 0, 0, 1, -x0, -y0)
         for (const touch of touches) {
             const pen = { ctx, s, color: settings.color, outline: settings.outline, alpha: settings.opacity * touch.alpha }
-            const x = px(touch.x), y = py(touch.y), ring = s * touch.scale
+            const x = px(touch.x, touch.y), y = py(touch.x, touch.y), ring = s * touch.scale
             ctx.save()
             look(pen, skin)
             // a solid disc hides the trail under it instead of showing it through
@@ -288,7 +309,7 @@ export class TouchLayer {
                 ctx.clip("evenodd")
             }
             if (settings.trailStyle !== "off") {
-                drawTrail(pen, skin, touch.trail.map(([x, y, age]) => ({ age, x: px(x), y: py(y) })), settings.trailStyle)
+                drawTrail(pen, skin, touch.trail.map(([x, y, age]) => ({ age, x: px(x, y), y: py(x, y) })), settings.trailStyle)
             }
             if (skin.cover) ctx.restore()
             skin.ring({ ...pen, s: ring }, x, y, ring)

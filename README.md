@@ -59,7 +59,7 @@ The `sonolus-next-rush-engine` npm package exports the engine files by the names
 
 Pass a Sonolus background's image, data, and configuration as shown above. Data sets the image aspect ratio, fit, scale, and fill color. Configuration sets the blur and overlay color. The data and configuration are optional and accept plain or gzip-compressed JSON. The player fits the image to the aspect ratio of the engine’s background quad and updates the layout when that shape changes. To use a standalone image, pass its URL directly as `background`. The player crops it to cover the engine’s background area.
 
-The engine lays out the stage for the canvas’s aspect ratio when the player loads. Later size changes scale that layout to fit the canvas, with black bars where the aspect ratios differ. Pass `relayout: true` to `WatchPreview.create()` or `mountWatchPreview()` to lay the stage out again once the canvas has held a new aspect ratio for a moment, such as after a phone turns. Playback pauses while the chart is recalculated and continues from the same point. Engine settings cannot be applied until it finishes.
+The engine lays out the stage for the canvas’s aspect ratio when the player loads. Later size changes scale that layout to fit the canvas, with black bars where the aspect ratios differ. Pass `relayout: true` to `WatchPreview.create()` or `mountWatchPreview()` to lay the stage out again once the canvas has held a new aspect ratio for a moment, such as after a phone turns. The player ignores zero-sized canvases while hidden. Playback pauses during recalculation and resumes at the same point unless you pause it. If you press Play during a recalculation, playback starts when it finishes. Wait for recalculation to finish before changing engine settings.
 
 Playback and the seek range start at −2 seconds. Times are in level time, as in Sonolus, where the `#SPEED` option scales every BPM, so a level at speed 2 takes half as long. The player applies LevelData’s `bgmOffset` in seconds during playback and seeking. At time `t`, the BGM plays from `t × speed + bgmOffset` at that speed. A negative BGM position delays playback until it reaches zero. The preview ends after both the BGM and chart have finished. Chart playback ends one second after its last note in autoplay and uses the recorded duration in replay mode. Set `source.runtime.duration` to use a fixed length instead. When converting an USC chart, `uscToLevelData()` carries the chart’s `offset` into `bgmOffset`.
 
@@ -159,7 +159,9 @@ Tap the number beside a slider to type a value instead of dragging. **Enter** or
 
 #### Watch and replay options
 
-Some options only matter in one mode. The panel lists an option only when it applies to what is playing, and `preview.isOptionShown(name)` tells a custom panel the same. `preview.optionMode(name)` returns `"watch"`, `"replay"`, or `"both"`. By default, `defaultOptionModes` marks the Next RUSH options that depend on judgments, **Auto SFX** and **Vibration Mode**, as replay options, and **Auto Judgment Display** as a Watch option. Pass `optionModes` to `WatchPreview.create()` or `mountWatchPreview()` to change or add modes, for example `{ optionModes: { "My Option": "replay" } }`. Your values are merged over the defaults.
+Engine options appear in both modes by default. Pass `optionModes` to `WatchPreview.create()` or `mountWatchPreview()` to restrict individual options, for example `{ optionModes: { "My Option": "replay" } }`. A custom panel can call `preview.isOptionShown(name)` or read `preview.optionMode(name)`, which returns `"watch"`, `"replay"`, or `"both"`.
+
+For Next RUSH, pass `optionModes: defaultOptionModes` to show **Auto SFX** and **Vibration Mode** only in replays and **Auto Judgment Display** only in Watch mode.
 
 #### Replay settings
 
@@ -238,7 +240,33 @@ Read the current settings from `preview.tapIndicators`. To change some of them, 
 | `trailStyle` | `even`, `taper`, `fade`, `taperFade`, or `off` | `even` |
 | `release` | What the indicator does for 0.2 seconds after the finger lifts: `none`, `fade`, `shrink`, or `expand` | `none` |
 
-Touches are mapped from the recording device's screen to the player. If Next RUSH locks the stage to 16:9, which is the default and always the case for charts with stage transforms, touches follow the locked stage. Otherwise, they stretch with the screen as in the Sonolus app.
+#### Replay coordinates
+
+The player keeps recorded positions in stage units. The origin is the centre, positive x points right and positive y points up. One unit is half the stage height. The visible x range is `−preview.stageAspect` to `preview.stageAspect`. The recorded play area's width divided by its height is `preview.recordedAspect`, or `null` without recorded touches.
+
+Pass `touchTransform` at creation or call `await preview.setTouchTransform(matrix)` to move indicators and trails immediately, even while paused. The six finite numbers `[a, b, c, d, e, f]` follow DOMMatrix order. They map a point to `(a*x + c*y + e, b*x + d*y + f)`. Ring sizes, colours and the coordinates in `frame.detail.touches` stay unchanged. Read the current matrix from `preview.touchTransform`.
+
+```js
+await preview.setTouchTransform([-1, 0, 0, 1, 0, 0]) // Mirror horizontally
+await preview.setTouchTransform([0, 1, -1, 0, 0, 0]) // Rotate 90° counterclockwise
+await preview.setTouchTransform(null) // Restore recorded positions
+```
+
+For a layout that depends on engine options or aspect ratio, pass a `touchLayout` function. It receives `recordedAspect`, `aspect`, `recordedOptions`, `options` and `levelArchetypes`, and returns a matrix or `null`. The player calls it when loading recorded touches, changing options, laying out the stage and exporting at another aspect ratio. A fixed `touchTransform`, including `null`, takes precedence. Calling `setTouchTransform` replaces the function.
+
+To keep the previous Next RUSH behaviour, opt into both helpers. The desktop and standalone HTML players use these settings for the bundled engine.
+
+```js
+import { defaultOptionModes, mountWatchPreview, nextRushTouchTransform } from "@untitledcharts/sonolus-next-rush-preview"
+
+const preview = await mountWatchPreview(container, source, {
+    optionModes: defaultOptionModes,
+    touchLayout: nextRushTouchTransform,
+    relayout: true,
+})
+```
+
+`nextRushTouchTransform` fits a locked stage or a chart with stage transforms to 16:9. Otherwise it stretches the horizontal coordinates to the stage width. It flips x when the recorded and current mirror settings differ.
 
 ### Resource sources
 
