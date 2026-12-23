@@ -1,6 +1,6 @@
 import { context2d, createCanvas } from "./canvas.js"
 import type { AnyCanvas, Region } from "./canvas.js"
-import type { TapIndicators, TapIndicatorSkin, TouchLayout, TouchTransform, WatchTouch } from "./types.js"
+import type { TapIndicators, TapIndicatorSkin, TouchTransform, WatchTouch } from "./types.js"
 
 export function resolveTouchTransform(value: TouchTransform | null): TouchTransform | null {
     if (value === null) return null
@@ -8,16 +8,6 @@ export function resolveTouchTransform(value: TouchTransform | null): TouchTransf
         throw new TypeError("Touch transform must contain six finite numbers")
     }
     return [value[0], value[1], value[2], value[3], value[4], value[5]]
-}
-
-export function nextRushTouchTransform({
-    recordedOptions, options, recordedAspect, aspect, levelArchetypes, hasStageTransforms,
-}: Omit<TouchLayout, "levelArchetypes"> & { levelArchetypes?: readonly string[]; hasStageTransforms?: boolean }): TouchTransform {
-    const locked = options["#STAGE_ASPECTRATIO_LOCK"] || (hasStageTransforms ?? levelArchetypes?.includes("StageTransformChange"))
-    const flip = recordedOptions && Boolean(recordedOptions["#MIRROR"]) !== Boolean(options["#MIRROR"]) ? -1 : 1
-    if (!locked) return [flip * aspect / recordedAspect, 0, 0, 1, 0, 0]
-    const scale = Math.min(aspect, 16 / 9) / Math.min(recordedAspect, 16 / 9)
-    return [flip * scale, 0, 0, scale, 0, 0]
 }
 
 export const defaultTapIndicators: Readonly<TapIndicators> = Object.freeze({

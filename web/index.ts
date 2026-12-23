@@ -25,7 +25,7 @@ export type { ExportedVideo, ExportVideoOptions } from "./export.js"
 export type { FfmpegSource } from "./ffmpeg.js"
 export type { ParallelInfo } from "./parallel.js"
 export { exportHeights, exportSize, exportSupported } from "./export.js"
-export { defaultTapIndicators, nextRushTouchTransform, tapIndicatorChoices } from "./touches.js"
+export { defaultTapIndicators, tapIndicatorChoices } from "./touches.js"
 export { translateEngineText } from "./localization.js"
 export { readCollection } from "./collection.js"
 export type { CollectionEngine, CollectionItem, CollectionItemType, SonolusCollection } from "./collection.js"
@@ -213,7 +213,6 @@ export class WatchPreview extends EventTarget {
                 option.name, loaded.metadata.replayOptions?.[i] ?? player.userOptions[option.name],
             ]))
             player.recordingAspect = loaded.metadata.recordedAspect ?? null
-            player.levelArchetypes = Object.freeze(loaded.metadata.levelArchetypes ?? [])
             player.transform = player.layoutTransform()
             player.configure(loaded.metadata)
             player.parallelInfo = loaded.parallel
@@ -291,7 +290,6 @@ export class WatchPreview extends EventTarget {
     private indicators: TapIndicators = { ...defaultTapIndicators }
     private touchesRecorded = false
     private recordingAspect: number | null = null
-    private levelArchetypes: readonly string[] = []
     private transform: TouchTransform | null = null
     private touchLayout?: CreateOptions["touchLayout"]
     private replayed = false
@@ -434,7 +432,7 @@ export class WatchPreview extends EventTarget {
         if (!this.touchLayout || !this.recordingAspect) return this.transform
         return resolveTouchTransform(this.touchLayout({
             aspect, recordedAspect: this.recordingAspect, options: { ...options },
-            recordedOptions: this.getRecordedOptions(), levelArchetypes: this.levelArchetypes,
+            recordedOptions: this.getRecordedOptions(),
         }))
     }
     get touchTransform(): TouchTransform | null {

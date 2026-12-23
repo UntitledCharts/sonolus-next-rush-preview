@@ -69,7 +69,6 @@ export interface TouchLayout {
     aspect: number
     recordedOptions: Readonly<Record<string, number>> | null
     options: Readonly<Record<string, number>>
-    levelArchetypes: readonly string[]
 }
 
 export type TapIndicatorSkin = "sonolus" | "thin" | "glow" | "filled" | "dot" | "solid"
@@ -237,7 +236,6 @@ export interface EngineMetadata {
     recordedOptions?: number[]
     touches?: boolean
     recordedAspect?: number
-    levelArchetypes?: string[]
 }
 
 type Corner = `${"x" | "y"}${1 | 2 | 3 | 4}`

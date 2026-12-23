@@ -1129,7 +1129,7 @@ test("replays recorded inputs, custom data and streams from JSON or a collection
 test("draws recorded replay touches as tap indicators with their settings", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {
-        const { WatchPreview, mountWatchPreview, defaultTapIndicators, nextRushTouchTransform } = await import("/index.js")
+        const { WatchPreview, mountWatchPreview, defaultTapIndicators } = await import("/index.js")
         const json = data => new Blob([JSON.stringify(data)])
         const watch = json({
             nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [{ name: "StageTransformChange", imports: [] }],
@@ -1217,6 +1217,9 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         const raw = await open(options, from)
         const recorded = await raw.at(1.2)
         const unchanged = raw.pixel(1, 0)
+        await raw.player.setOptions({ "#MIRROR": 0, "#STAGE_ASPECTRATIO_LOCK": 0 })
+        await raw.at(1.2)
+        const afterOptions = [raw.player.touchTransform, raw.pixel(1, 0)]
         const matrix = [0, 0.5, -1, 0, -0.5, -0.25]
         await raw.player.setTouchTransform(matrix)
         const rotated = [raw.pixel(-0.5, 0.25), raw.pixel(-0.5, 0), raw.pixel(1, 0)]
@@ -1230,15 +1233,16 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         const reset = raw.pixel(1, 0)
         raw.dispose()
 
-        const rush = await open({ ...options, touchLayout: nextRushTouchTransform }, from)
-        await rush.at(1.2)
-        const flipped = rush.pixel(-4 / 3, 0)
-        await rush.player.setOptions({ "#MIRROR": 0, "#STAGE_ASPECTRATIO_LOCK": 0 })
-        const fit = rush.player.touchTransform
-        const stretched = nextRushTouchTransform({
-            recordedOptions: null, options: {}, recordedAspect: 4 / 3, aspect: 2, hasStageTransforms: false,
-        })
-        rush.dispose()
+        const custom = await open({
+            ...options,
+            touchLayout: ({ aspect, recordedAspect }) => [1, 0, 0, 1, recordedAspect - aspect, 0],
+        }, from)
+        await custom.at(1.2)
+        const translated = custom.pixel(5 / 9, 0)
+        await custom.player.setTouchTransform(null)
+        await custom.player.setOptions({ "#MIRROR": 1 })
+        const restored = custom.pixel(1, 0)
+        custom.dispose()
 
         const canvas2d = await open({ renderer: "canvas2d", worker: false, touchTransform: [-1, 0, 0, 1, 0, 0] })
         await canvas2d.at(1.2)
@@ -1274,7 +1278,7 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         mounted.dispose()
         container.remove()
         return { sonolus, smooth, disabled, solid, fade, shrink, expand, gone, invalid, changes, flat, initial, panel,
-            recorded, unchanged, rotated, after, invalidMatrices, current, reset, flipped, stretched, fit, workerPixel }
+            recorded, unchanged, rotated, after, invalidMatrices, current, reset, afterOptions, translated, restored, workerPixel }
     })
     const { sonolus } = result
     expect(sonolus.hasTouches).toBe(true)
@@ -1308,10 +1312,9 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
     expect(result.invalidMatrices).toEqual(Array(5).fill("TypeError"))
     expect(result.current).toEqual([0, 0.5, -1, 0, -0.5, -0.25])
     expect(result.reset).toEqual([255, 0, 0])
-    expect(result.flipped).toEqual([255, 0, 0])
-    expect(result.stretched).toEqual([1.5, 0, 0, 1, 0, 0])
-    expect(result.fit[0]).toBeCloseTo(4 / 3, 5)
-    expect(result.fit[3]).toBeCloseTo(4 / 3, 5)
+    expect(result.afterOptions).toEqual([null, [255, 0, 0]])
+    expect(result.translated).toEqual([255, 0, 0])
+    expect(result.restored).toEqual([255, 0, 0])
     for (const channel of result.flat) expect(channel).toBeCloseTo(128, -1)
     expect(result.initial).toEqual({ skin: "dot", center: [0, 255, 0] })
     expect(result.panel).toEqual({ rows: 10, skin: "glow", heading: "Tap indicators" })

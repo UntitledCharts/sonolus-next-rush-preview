@@ -790,7 +790,6 @@ pub struct Runtime {
     haptic_times: Vec<f32>,
     option_usage: Vec<bool>,
     recorded_options: Option<Vec<f32>>,
-    level_archetypes: Vec<String>,
     spawn_ranges: Vec<SpawnRange>,
     active_entities: Vec<usize>,
     particle_system: Option<ParticleSystem>,
@@ -818,8 +817,6 @@ pub struct Metadata<'a> {
     pub touches: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_aspect: Option<f32>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    pub level_archetypes: &'a [String],
 }
 
 fn resource_ids(resources: &[Resource], provided: &[String]) -> IdMap<usize> {
@@ -1009,16 +1006,6 @@ impl Runtime {
                     .unwrap_or(inactive)
             })
             .collect();
-        let mut level_archetypes = Vec::new();
-        if state.replay.as_ref().is_some_and(|r| r.touches.is_some()) {
-            let mut used = vec![false; inactive + 1];
-            for &id in &ids {
-                if id != inactive && !used[id] {
-                    used[id] = true;
-                    level_archetypes.push(watch.archetypes[id].name.clone());
-                }
-            }
-        }
         if ids.contains(&inactive) {
             watch.archetypes.push(Archetype::default());
         }
@@ -1043,7 +1030,6 @@ impl Runtime {
             haptic_times: Vec::new(),
             option_usage,
             recorded_options,
-            level_archetypes,
             spawn_ranges: Vec::new(),
             active_entities: Vec::new(),
             share: None,
@@ -1504,7 +1490,6 @@ impl Runtime {
             recorded_options: self.recorded_options.as_deref(),
             touches: touches.is_some(),
             recorded_aspect: touches.map(|touches| touches.aspect),
-            level_archetypes: &self.level_archetypes,
         }
     }
 

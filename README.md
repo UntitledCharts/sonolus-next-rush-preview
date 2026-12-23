@@ -242,7 +242,7 @@ Read the current settings from `preview.tapIndicators`. To change some of them, 
 
 #### Replay coordinates
 
-The player keeps recorded positions in stage units. The origin is the centre, positive x points right and positive y points up. One unit is half the stage height. The visible x range is `−preview.stageAspect` to `preview.stageAspect`. The recorded play area's width divided by its height is `preview.recordedAspect`, or `null` without recorded touches.
+The web, desktop and standalone HTML players use the same recorded touch positions for every engine. Stage layout and mirror options leave these positions unchanged by default. The origin is the centre of the stage, positive x points right and positive y points up. One unit is half the stage height. The visible x range is `−preview.stageAspect` to `preview.stageAspect`. The recorded play area's width divided by its height is `preview.recordedAspect`, or `null` without recorded touches.
 
 Pass `touchTransform` at creation or call `await preview.setTouchTransform(matrix)` to move indicators and trails immediately, even while paused. The six finite numbers `[a, b, c, d, e, f]` follow DOMMatrix order. They map a point to `(a*x + c*y + e, b*x + d*y + f)`. Ring sizes, colours and the coordinates in `frame.detail.touches` stay unchanged. Read the current matrix from `preview.touchTransform`.
 
@@ -252,21 +252,7 @@ await preview.setTouchTransform([0, 1, -1, 0, 0, 0]) // Rotate 90° counterclock
 await preview.setTouchTransform(null) // Restore recorded positions
 ```
 
-For a layout that depends on engine options or aspect ratio, pass a `touchLayout` function. It receives `recordedAspect`, `aspect`, `recordedOptions`, `options` and `levelArchetypes`, and returns a matrix or `null`. The player calls it when loading recorded touches, changing options, laying out the stage and exporting at another aspect ratio. A fixed `touchTransform`, including `null`, takes precedence. Calling `setTouchTransform` replaces the function.
-
-To keep the previous Next RUSH behaviour, opt into both helpers. The desktop and standalone HTML players use these settings for the bundled engine.
-
-```js
-import { defaultOptionModes, mountWatchPreview, nextRushTouchTransform } from "@untitledcharts/sonolus-next-rush-preview"
-
-const preview = await mountWatchPreview(container, source, {
-    optionModes: defaultOptionModes,
-    touchLayout: nextRushTouchTransform,
-    relayout: true,
-})
-```
-
-`nextRushTouchTransform` fits a locked stage or a chart with stage transforms to 16:9. Otherwise it stretches the horizontal coordinates to the stage width. It flips x when the recorded and current mirror settings differ.
+For a layout that depends on engine options or aspect ratio, pass a `touchLayout` function. It receives `recordedAspect`, `aspect`, `recordedOptions` and `options`, and returns a matrix or `null`. The player calls it when loading recorded touches, changing options, laying out the stage and exporting at another aspect ratio. A fixed `touchTransform`, including `null`, takes precedence. Calling `setTouchTransform` replaces the function.
 
 ### Resource sources
 
