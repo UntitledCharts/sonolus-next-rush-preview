@@ -131,7 +131,6 @@ export class WatchPreview extends EventTarget {
         player.transform = transform
         if (touchTransform === undefined) player.touchLayout = touchLayout
         player.rememberOverride = rememberReplayOverride
-        player.relayout = relayout
         if (maxPixelRatio !== undefined) {
             if (!(maxPixelRatio > 0)) throw new RangeError("maxPixelRatio must be positive")
             player.maxPixelRatio = maxPixelRatio
@@ -213,6 +212,9 @@ export class WatchPreview extends EventTarget {
                 option.name, loaded.metadata.replayOptions?.[i] ?? player.userOptions[option.name],
             ]))
             player.recordingAspect = loaded.metadata.recordedAspect ?? null
+            player.aspect = player.recordingAspect ?? player.aspect
+            player.relayout = relayout && player.recordingAspect === null
+            player.touchesRecorded = loaded.metadata.touches === true
             player.transform = player.layoutTransform()
             player.configure(loaded.metadata)
             player.parallelInfo = loaded.parallel
@@ -222,7 +224,6 @@ export class WatchPreview extends EventTarget {
                     .filter(option => option.standard || option.name === "#SPEED")
                     .map(({ name }) => [name, player.optionValues[name]]))
             }
-            player.touchesRecorded = loaded.metadata.touches === true
             if (player.touchesRecorded) await engine.setTouches(indicators)
             await player.draw(true)
             loading = false
@@ -432,7 +433,7 @@ export class WatchPreview extends EventTarget {
         return this.aspect
     }
     private layoutTransform(aspect = this.aspect, options = this.optionValues): TouchTransform | null {
-        if (!this.touchLayout || !this.recordingAspect) return this.transform
+        if (!this.touchLayout || !this.touchesRecorded || !this.recordingAspect) return this.transform
         return resolveTouchTransform(this.touchLayout({
             aspect, recordedAspect: this.recordingAspect, options: { ...options },
             recordedOptions: this.getRecordedOptions(),
@@ -724,7 +725,7 @@ export class WatchPreview extends EventTarget {
     }
     private resize() {
         if (this.exporting || !this.drawable || !this.lastFrame) return
-        if (this.relayout && (!this.canvas.clientWidth || !this.canvas.clientHeight)) {
+        if (!this.canvas.clientWidth || !this.canvas.clientHeight) {
             clearTimeout(this.layoutTimer)
             return
         }
@@ -988,7 +989,7 @@ export class WatchPreview extends EventTarget {
         while (this.drawing) await new Promise(resolve => setTimeout(resolve, 4))
         this.exporting = controller
         this.dispatchEvent(new Event("exportstart"))
-        const aspect = width / height
+        const aspect = this.recordingAspect ?? width / height
         const layout = Math.abs(aspect - this.aspect) > 1e-6
         const events: AudioEvent[] = [...this.prepAudio]
         let frames: MvFrames | null = null
@@ -1057,7 +1058,7 @@ export class WatchPreview extends EventTarget {
                 speed: this.levelSpeed,
                 bgmVolume: this.bgmLevel,
                 sfxVolume: this.sfxLevel,
-            }) : null, { ...options, width, height, fps, signal })
+            }) : null, { ...options, width, height, aspect, fps, signal })
         } finally {
             frames?.close()
             outer?.removeEventListener("abort", stop)

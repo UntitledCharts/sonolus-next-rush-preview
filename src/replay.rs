@@ -1,6 +1,6 @@
 use crate::{
     data::{self, Configuration, Level, Result},
-    touch::{EncodedTouches, PlayArea, Touches},
+    touch::{EncodedTouches, Touches},
 };
 use serde::Deserialize;
 use std::{
@@ -21,6 +21,13 @@ struct ReplayData {
     streams: Vec<EncodedStream>,
     touches: Option<EncodedTouches>,
     play_area: Option<PlayArea>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PlayArea {
+    width: f32,
+    height: f32,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +63,7 @@ pub struct ReplaySource<'a> {
 }
 
 pub(crate) struct Replay {
+    pub aspect: Option<f32>,
     pub duration: f32,
     pub input_offset: f32,
     pub streams: HashMap<i32, Stream>,
@@ -97,12 +105,18 @@ impl Replay {
                 return Err(format!("Duplicate replay stream {id}"));
             }
         }
-        // touches are drawn over the replay, a recording without usable ones still plays
+        let area = replay.play_area.filter(|area| {
+            let aspect = area.width / area.height;
+            area.height > 0.0 && aspect.is_finite() && aspect > 0.0
+        });
+        let aspect = area.as_ref().map(|area| area.width / area.height);
         let touches = replay
             .touches
-            .and_then(|touches| Touches::decode(touches, replay.play_area, replay.input_offset))
+            .zip(area)
+            .and_then(|(touches, area)| Touches::decode(touches, area.height, replay.input_offset))
             .filter(|touches| !touches.is_empty());
         Ok(Self {
+            aspect,
             duration: replay.duration,
             input_offset: replay.input_offset,
             streams,

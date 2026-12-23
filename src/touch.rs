@@ -10,12 +10,6 @@ pub(crate) struct EncodedTouches {
     y: Vec<f64>,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PlayArea {
-    width: f32,
-    height: f32,
-}
-
 #[derive(Clone, Copy)]
 struct Point {
     t: f32,
@@ -81,7 +75,6 @@ pub struct TouchDraw {
 }
 
 pub(crate) struct Touches {
-    pub aspect: f32,
     paths: Vec<Vec<Point>>,
     longest: f32,
 }
@@ -108,19 +101,13 @@ fn sample(path: &[Point], time: f32) -> Point {
 
 impl Touches {
     // per touch the first t/x/y is absolute and the rest are deltas, t in ms and x/y in pixels from the centre
-    pub fn decode(encoded: EncodedTouches, area: Option<PlayArea>, offset: f32) -> Option<Self> {
-        let area = area.filter(|area| {
-            area.width.is_finite()
-                && area.height.is_finite()
-                && area.width > 0.0
-                && area.height > 0.0
-        })?;
+    pub fn decode(encoded: EncodedTouches, height: f32, offset: f32) -> Option<Self> {
         let EncodedTouches { l, t, x, y } = encoded;
         let total = l.iter().try_fold(0_usize, |sum, &n| sum.checked_add(n))?;
         if total != t.len() || t.len() != x.len() || x.len() != y.len() {
             return None;
         }
-        let unit = 2.0 / f64::from(area.height);
+        let unit = 2.0 / f64::from(height);
         let mut paths = Vec::with_capacity(l.len());
         let mut at = 0;
         for n in l {
@@ -153,11 +140,7 @@ impl Touches {
             .iter()
             .map(|path| path[path.len() - 1].t - path[0].t)
             .fold(0.0, f32::max);
-        Some(Self {
-            aspect: area.width / area.height,
-            paths,
-            longest,
-        })
+        Some(Self { paths, longest })
     }
 
     pub fn is_empty(&self) -> bool {

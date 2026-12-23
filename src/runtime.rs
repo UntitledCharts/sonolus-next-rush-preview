@@ -914,6 +914,7 @@ impl Runtime {
                 let replay =
                     Replay::read(archive.as_ref().map_or(source.data, |zip| &zip.data), count)
                         .map_err(|e| format!("ReplayData: {e}"))?;
+                options.aspect = replay.aspect.or(options.aspect);
                 let config = if source.configuration.is_empty() {
                     archive
                         .as_ref()
@@ -1444,6 +1445,14 @@ impl Runtime {
         if !aspect.is_finite() || aspect <= 0.0 {
             return Err("Aspect ratio must be finite and positive".into());
         }
+        if self
+            .state
+            .replay
+            .as_ref()
+            .is_some_and(|r| r.aspect.is_some())
+        {
+            return Ok(());
+        }
         let previous = self.options.aspect;
         self.options.aspect = Some(aspect);
         let ids: Vec<_> = self.state.entities[..self.state.level_count]
@@ -1490,25 +1499,17 @@ impl Runtime {
     }
 
     pub fn metadata(&self) -> Metadata<'_> {
-        let touches = self
-            .state
-            .replay
-            .as_ref()
-            .and_then(|replay| replay.touches.as_ref());
+        let replay = self.state.replay.as_ref();
         Metadata {
             duration: self.duration,
-            replay_options: self
-                .state
-                .replay
-                .as_ref()
-                .map(|_| self.state.level_options.as_slice()),
+            replay_options: replay.map(|_| self.state.level_options.as_slice()),
             bgm_offset: self.level.bgm_offset,
             audio: &self.prep_audio,
             haptic_times: &self.haptic_times,
             option_usage: &self.option_usage,
             recorded_options: self.recorded_options.as_deref(),
-            touches: touches.is_some(),
-            recorded_aspect: touches.map(|touches| touches.aspect),
+            touches: replay.is_some_and(|r| r.touches.is_some()),
+            recorded_aspect: replay.and_then(|r| r.aspect),
         }
     }
 

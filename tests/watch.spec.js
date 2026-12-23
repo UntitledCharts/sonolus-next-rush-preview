@@ -1126,6 +1126,48 @@ test("replays recorded inputs, custom data and streams from JSON or a collection
     expect(result.mismatch).toContain("belongs to a different level")
 })
 
+test("fits a replay without touches to its recorded play area across resizes", async ({ page }) => {
+    await page.goto(base)
+    const result = await page.evaluate(async () => {
+        const { WatchPreview } = await import("/index.js")
+        const json = data => new Blob([JSON.stringify(data)])
+        const white = new OffscreenCanvas(2, 2)
+        const ctx = white.getContext("2d")
+        ctx.fillStyle = "#fff"
+        ctx.fillRect(0, 0, 2, 2)
+        const source = {
+            watch: json({ nodes: [{ value: 0 }], updateSpawn: 0, archetypes: [], skin: { sprites: [] }, effect: { clips: [] }, particle: { effects: [] } }),
+            level: json({ entities: [] }), configuration: new Uint8Array(), background: await white.convertToBlob(),
+        }
+        const replay = height => json({
+            duration: 4, inputOffset: 0, entities: [], inputs: { entityIndex: [], judgment: [], accuracy: [] },
+            playArea: { width: 1200, height },
+        })
+        const canvas = document.querySelector("canvas")
+        const options = { relayout: true, renderer: "canvas2d", worker: false }
+        const player = await WatchPreview.create(canvas, { ...source, replay: replay(900) }, options)
+        const surface = canvas.getContext("2d")
+        const pixel = (x, y) => surface.getImageData(x, y, 1, 1).data[0]
+        const wide = [pixel(10, 135), pixel(240, 135), pixel(470, 135)]
+        canvas.style.cssText = "width:270px;height:480px"
+        await new Promise(resolve => setTimeout(resolve, 450))
+        let background
+        player.addEventListener("frame", event => { background = event.detail.background })
+        await player.seek(1)
+        const tall = [pixel(135, 10), pixel(135, 240), pixel(135, 470)]
+        const aspects = [player.recordedAspect, player.stageAspect, background[4]]
+        player.dispose()
+        const fallback = await WatchPreview.create(canvas, { ...source, replay: replay(0) }, options)
+        const invalid = [fallback.recordedAspect, fallback.stageAspect]
+        fallback.dispose()
+        return { wide, tall, aspects, invalid }
+    })
+    expect(result.wide).toEqual([0, 255, 0])
+    expect(result.tall).toEqual([0, 255, 0])
+    for (const aspect of result.aspects) expect(aspect).toBeCloseTo(4 / 3, 5)
+    expect(result.invalid).toEqual([null, 270 / 480])
+})
+
 test("draws recorded replay touches as tap indicators with their settings", async ({ page }) => {
     await page.goto(base)
     const result = await page.evaluate(async () => {
@@ -1235,10 +1277,10 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
 
         const custom = await open({
             ...options,
-            touchLayout: ({ aspect, recordedAspect }) => [1, 0, 0, 1, recordedAspect - aspect, 0],
+            touchLayout: ({ recordedAspect }) => [1, 0, 0, 1, -recordedAspect / 2, 0],
         }, from)
         await custom.at(1.2)
-        const translated = custom.pixel(5 / 9, 0)
+        const translated = custom.pixel(1 / 3, 0)
         await custom.player.setTouchTransform(null)
         await custom.player.setOptions({ "#MIRROR": 1 })
         const restored = custom.pixel(1, 0)
@@ -1267,7 +1309,7 @@ test("draws recorded replay touches as tap indicators with their settings", asyn
         for (let i = 0; i < 30; i++) {
             await new Promise(requestAnimationFrame)
             snapshot.drawImage(mounted.canvas, 0, 0, 320, 240)
-            workerPixel = [...snapshot.getImageData(160, 60, 1, 1).data].slice(0, 3)
+            workerPixel = [...snapshot.getImageData(160, 75, 1, 1).data].slice(0, 3)
             if (workerPixel[0]) break
         }
         const group = container.firstElementChild.shadowRoot.querySelector('[part~="tap-indicators"]')
@@ -2195,7 +2237,8 @@ test("stamps the watermark, and the caller's lines under it, on every exported v
                 }
                 return count
             }
-            return { bottom: white(0, 457, 15), above: white(0, 438, 17), top: white(0, 421, 16), right: white(600, 421, 51) }
+            const side = context.getImageData(32, 240, 1, 1).data[0]
+            return { side, bottom: white(0, 457, 15), above: white(0, 438, 17), top: white(0, 421, 16), right: white(600, 421, 51) }
         }
         const container = document.createElement("div")
         container.style.cssText = "width:480px;height:270px"
@@ -2208,13 +2251,19 @@ test("stamps the watermark, and the caller's lines under it, on every exported v
         const canvas = document.createElement("canvas")
         canvas.style.cssText = "width:480px;height:270px"
         document.body.append(canvas)
-        const inline = await WatchPreview.create(canvas, source, { worker: false })
+        const replay = json({
+            duration: 2, inputOffset: 0, entities: [], inputs: { entityIndex: [], judgment: [], accuracy: [] },
+            playArea: { width: 1200, height: 900 },
+        })
+        const inline = await WatchPreview.create(canvas, { ...source, replay }, { worker: false })
         const onPage = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false })).blob)
         const pageLine = await lit((await inline.exportVideo({ height: 480, fps: 30, audio: false, watermarkLines: ["Chart by someone"] })).blob)
         inline.dispose()
         return { corners: { worker, onPage, lines, pageLine }, tooMany }
     })
     const { worker, onPage, lines, pageLine } = result.corners
+    expect(worker.side).toBeGreaterThan(100)
+    expect(onPage.side).toBeLessThan(10)
     for (const corner of Object.values(result.corners)) {
         expect(corner.bottom).toBeGreaterThan(40)
         expect(corner.right).toBe(0)

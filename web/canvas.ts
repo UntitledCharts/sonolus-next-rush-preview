@@ -7,6 +7,12 @@ export interface Viewport {
     height: number
 }
 
+export function fitViewport(width: number, height: number, aspect: number): Viewport {
+    const fit = Math.min(width, height * aspect)
+    const w = Math.max(1, Math.round(fit)), h = Math.max(1, Math.round(fit / aspect))
+    return { left: Math.floor((width - w) / 2), top: Math.ceil((height - h) / 2), width: w, height: h }
+}
+
 /** A canvas on the page, or an offscreen one where there is no page, as in a worker. */
 export type AnyCanvas = HTMLCanvasElement | OffscreenCanvas
 
