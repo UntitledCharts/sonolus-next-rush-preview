@@ -217,6 +217,11 @@ export class WatchPreview extends EventTarget {
             player.configure(loaded.metadata)
             player.parallelInfo = loaded.parallel
             player.replayed = loaded.metadata.replayOptions !== undefined
+            if (player.replayed) {
+                player.replayLocks = Object.fromEntries(player.engineOptions
+                    .filter(option => option.standard || option.name === "#SPEED")
+                    .map(({ name }) => [name, player.optionValues[name]]))
+            }
             player.touchesRecorded = loaded.metadata.touches === true
             if (player.touchesRecorded) await engine.setTouches(indicators)
             await player.draw(true)
@@ -242,6 +247,7 @@ export class WatchPreview extends EventTarget {
     // the viewer's own Watch options, which a replay's recorded options never replace
     private userOptions: Record<string, number> = {}
     private recorded: Record<string, number> | null = null
+    private replayLocks: Record<string, number> = {}
     private overrideReplay = false
     private parallelInfo: ParallelInfo = { mode: "off", workers: 1 }
     private rememberOverride = true
@@ -383,8 +389,8 @@ export class WatchPreview extends EventTarget {
         return this.recorded !== null && !this.overrideReplay
     }
     /**
-     * Plays a replay with the viewer's Watch options, apart from the recorded speed, or goes back to
-     * its recorded options. This never changes `getWatchOptions()`. The choice is remembered for
+     * Switches between recorded and viewer settings. Standard options and speed stay fixed.
+     * This never changes `getWatchOptions()`. The choice is remembered for
      * replays opened later unless the player was created with `rememberReplayOverride: false`.
      */
     async setOverrideReplayOptions(enabled: boolean): Promise<void> {
@@ -413,11 +419,8 @@ export class WatchPreview extends EventTarget {
         return mode === "both" || mode === (this.replayed ? "replay" : "watch")
     }
     private effectiveOptions(): Record<string, number> {
-        if (!this.recorded) return { ...this.userOptions, "#SPEED": this.replayed ? this.optionValues["#SPEED"] : this.userOptions["#SPEED"] }
-        if (!this.overrideReplay) return { ...this.recorded }
-        const values = { ...this.userOptions }
-        if (Object.hasOwn(this.recorded, "#SPEED")) values["#SPEED"] = this.recorded["#SPEED"]
-        return values
+        if (this.recorded && !this.overrideReplay) return { ...this.recorded }
+        return { ...this.userOptions, ...this.replayLocks }
     }
     get hasTouches() {
         return this.touchesRecorded
@@ -467,7 +470,7 @@ export class WatchPreview extends EventTarget {
         }
     }
     isOptionAvailable(name: string): boolean {
-        if (name === "#SPEED" && this.replayed) return false
+        if (Object.hasOwn(this.replayLocks, name)) return false
         if (this.engineOptionReads.has(name)) return true
         if (name === "#HAPTIC") return this.hapticTimes.length > 0 && typeof navigator.vibrate === "function"
         return false
@@ -478,8 +481,8 @@ export class WatchPreview extends EventTarget {
         return Number.isFinite(speed) && speed > 0 ? speed : 1
     }
     /**
-     * Changes the viewer's engine options. While a replay plays with its recorded options they are
-     * only stored, and apply once `setOverrideReplayOptions(true)` is called.
+     * Changes the viewer's engine options. Replays reject changes to standard options and speed.
+     * Other changes are stored until the viewer enables the override.
      */
     async setOptions(options: Record<string, number>): Promise<void> {
         if (!this.engine) throw new Error("The preview was disposed")
@@ -490,10 +493,10 @@ export class WatchPreview extends EventTarget {
             if (!Number.isFinite(value) || (name === "#SPEED" && value <= 0)) {
                 throw new Error(`Invalid value for engine option: ${name}`)
             }
-            if (name === "#SPEED" && this.replayed) {
-                // the viewer's Watch speed is kept for later charts; a replay never plays at another speed
-                if (value !== this.optionValues[name]) throw new Error("A replay plays at its recorded speed")
-                return false
+            if (Object.hasOwn(this.replayLocks, name)) {
+                if (value === this.replayLocks[name]) return false
+                if (name === "#SPEED") throw new Error("A replay plays at its recorded speed")
+                throw new Error(`Option is locked during replay: ${name}`)
             }
             return this.userOptions[name] !== value
         })

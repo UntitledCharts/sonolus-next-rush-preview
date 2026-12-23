@@ -29,6 +29,12 @@ const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
+impl data::EngineOption {
+    fn locked_in_replay(&self) -> bool {
+        self.standard || self.name == SPEED
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Preprocess,
@@ -930,13 +936,12 @@ impl Runtime {
                             })
                             .collect(),
                     );
-                    if options.override_replay {
-                        // the recorded times only line up at the recorded speed
-                        if let Some(&speed) = recorded.get(SPEED) {
-                            options.options.insert(SPEED.into(), speed);
+                    for option in &configuration.options {
+                        if (!options.override_replay || option.locked_in_replay())
+                            && let Some(&value) = recorded.get(&option.name)
+                        {
+                            options.options.insert(option.name.clone(), value);
                         }
-                    } else {
-                        options.options.extend(recorded);
                     }
                 }
                 Ok(replay)
@@ -1402,6 +1407,20 @@ impl Runtime {
     }
 
     pub fn set_options(&mut self, options: HashMap<String, f32>) -> Result<()> {
+        if self.state.replay.is_some() {
+            for (option, value) in self
+                .configuration
+                .options
+                .iter()
+                .zip(&self.state.level_options)
+            {
+                if option.locked_in_replay()
+                    && options.get(&option.name).is_some_and(|next| next != value)
+                {
+                    return Err(format!("Option is locked during replay: {}", option.name));
+                }
+            }
+        }
         let previous = self.options.options.clone();
         self.options.options.extend(options);
         let aspect = self.options.aspect.unwrap_or(16.0 / 9.0);

@@ -23,7 +23,7 @@ export function editableValue(readout: HTMLElement, slider: HTMLInputElement, sc
     const open = (event: Event) => {
         event.preventDefault()
         event.stopPropagation()
-        if (slider.disabled || readout.hidden) return
+        if (slider.matches(":disabled") || readout.hidden) return
         const field = document.createElement("input")
         field.type = "number"
         field.inputMode = "decimal"
@@ -114,12 +114,12 @@ function field(option: EngineOption, available = true) {
     const readout = () => { value.textContent = input.value }
     input.addEventListener("input", readout)
     row.append(value)
-    const relabel = editableValue(value, input)
+    const relabel = available ? editableValue(value, input) : undefined
     return {
         row, value: () => input.valueAsNumber, update: (value: number) => { input.value = String(value); readout() },
         localize(translate: Translate) {
             setText(translate)
-            relabel()
+            relabel?.()
         },
     }
 }
@@ -364,7 +364,7 @@ export function createSettings(player: WatchPreview, translate: Translate, count
     actions.setAttribute("part", "settings-actions")
     actions.hidden = true
     const initial = new Map<string, number>()
-    const changed = () => fields.some(input => input.value() !== initial.get(input.name))
+    const changed = () => fields.some(input => input.available && input.value() !== initial.get(input.name))
     function sync() {
         apply.hidden = player.optionsLocked || (!apply.disabled && !changed())
         actions.hidden = apply.hidden && !error.textContent
@@ -395,7 +395,7 @@ export function createSettings(player: WatchPreview, translate: Translate, count
     player.addEventListener("optionschange", refresh)
     form.addEventListener("submit", async event => {
         event.preventDefault()
-        const changes = fields.map(input => [input.name, input.value()] as const)
+        const changes = fields.filter(input => input.available).map(input => [input.name, input.value()] as const)
             .filter(([name, value]) => value !== initial.get(name))
         // Enter in a field can submit the form while the hidden button has nothing to apply
         if (!changes.length || apply.disabled || player.optionsLocked) return

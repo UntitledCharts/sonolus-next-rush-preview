@@ -1913,7 +1913,8 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
         const value = value => nodes.push({ value }) - 1
         const call = (func, ...args) => nodes.push({ func, args }) - 1
         const set = (offset, result) => call("Set", value(1004), value(offset), result)
-        const preprocess = call("Execute", set(0, call("BeatToTime", value(4))), set(2, call("Get", value(2002), value(1))))
+        const read = index => call("Get", value(2002), value(index))
+        const preprocess = call("Execute", set(0, call("BeatToTime", value(4))), set(2, read(1)), set(4, read(4)), set(6, read(5)))
         const json = data => new Blob([JSON.stringify(data)])
         const configuration = {
             options: [
@@ -1921,7 +1922,10 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
                 { name: "Lane Count", type: "slider", def: 3, min: 1, max: 12, step: 1 },
                 { name: "Watch Only", type: "toggle", def: 0 },
                 { name: "Replay Only", type: "toggle", def: 0 },
+                { name: "Strict", type: "toggle", standard: true, def: 0 },
+                { name: "Rules", type: "select", standard: true, def: 0, values: ["A", "B", "C"] },
             ],
+            replayFallbackOptionNames: ["Rules", "Strict", "Lane Count", "#SPEED"],
         }
         const source = replay => ({
             watch: json({
@@ -1939,12 +1943,12 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
                     duration: 3, inputOffset: 0, entities: [{ data: [] }, { data: [] }],
                     inputs: { entityIndex: [], judgment: [], accuracy: [] },
                 }),
-                configuration: json({ options: [2, 9], optionNames: ["#SPEED", "Lane Count"] }),
+                configuration: json({ options: [2, 9, 1, 2], optionNames: ["#SPEED", "Lane Count", "Strict", "Rules"] }),
             },
         })
         const optionModes = { "Watch Only": "watch", "Replay Only": "replay" }
         let frame
-        const watch = frame => [...frame.background.slice(0, 1), frame.background[2]]
+        const watch = frame => [0, 2, 4, 6].map(i => frame.background[i])
         const player = await WatchPreview.create(document.querySelector("canvas"), source(true), { worker: false, optionModes })
         player.addEventListener("frame", ({ detail }) => { frame = detail })
         await player.seek(0)
@@ -1962,7 +1966,9 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
         await player.setOverrideReplayOptions(true)
         await player.seek(0)
         state()
-        await player.setOptions({ "Lane Count": 7 })
+        const rejected = await player.setOptions({ "Lane Count": 8, Strict: 0 }).then(() => "", error => error.message)
+        const viewer = player.getWatchOptions()
+        await player.setOptions({ "Lane Count": 7, Rules: 2 })
         await player.seek(0)
         state()
         await player.setOverrideReplayOptions(false)
@@ -1972,7 +1978,9 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
         const shown = ["Watch Only", "Replay Only", "Lane Count"].map(name => player.isOptionShown(name))
         player.dispose()
 
-        const overridden = await WatchPreview.create(document.querySelector("canvas"), source(true), { worker: false, overrideReplayOptions: true })
+        const legacy = source(true)
+        legacy.replay.configuration = json({ options: [2, 1, 9, 2] })
+        const overridden = await WatchPreview.create(document.querySelector("canvas"), legacy, { worker: false, overrideReplayOptions: true })
         overridden.addEventListener("frame", ({ detail }) => { frame = detail })
         await overridden.seek(0)
         const initial = { override: overridden.overrideReplayOptions, frame: watch(frame) }
@@ -1980,25 +1988,29 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
 
         const autoplay = await WatchPreview.create(document.querySelector("canvas"), source(false), { worker: false, optionModes })
         const autoplayShown = ["Watch Only", "Replay Only"].map(name => autoplay.isOptionShown(name))
+        const editable = ["Strict", "Rules"].map(name => autoplay.isOptionAvailable(name))
         autoplay.dispose()
 
         const container = document.createElement("div")
         container.style.cssText = "width:480px;height:270px"
         document.body.append(container)
         window.mounted = await mountWatchPreview(container, source(true), { optionModes })
-        return { states, changes, recorded, shown, initial, autoplayShown }
+        return { states, changes, recorded, shown, initial, autoplayShown, rejected, viewer, editable }
     })
     expect(result.states).toEqual([
-        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 4 },
-        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 6 },
-        { locked: false, override: true, frame: [1, 6], active: 6, viewer: 6 },
-        { locked: false, override: true, frame: [1, 7], active: 7, viewer: 7 },
-        { locked: true, override: false, frame: [1, 9], active: 9, viewer: 7 },
+        { locked: true, override: false, frame: [1, 9, 1, 2], active: 9, viewer: 4 },
+        { locked: true, override: false, frame: [1, 9, 1, 2], active: 9, viewer: 6 },
+        { locked: false, override: true, frame: [1, 6, 1, 2], active: 6, viewer: 6 },
+        { locked: false, override: true, frame: [1, 7, 1, 2], active: 7, viewer: 7 },
+        { locked: true, override: false, frame: [1, 9, 1, 2], active: 9, viewer: 7 },
     ])
     expect(result.changes).toBe(3)
-    expect(result.recorded).toEqual({ "#SPEED": 2, "Lane Count": 9, "Watch Only": 0, "Replay Only": 0 })
+    expect(result.recorded).toEqual({ "#SPEED": 2, "Lane Count": 9, "Watch Only": 0, "Replay Only": 0, Strict: 1, Rules: 2 })
+    expect(result.rejected).toBe("Option is locked during replay: Strict")
+    expect(result.viewer).toMatchObject({ "Lane Count": 6, Strict: 0, Rules: 0 })
+    expect(result.editable).toEqual([true, true])
     expect(result.shown).toEqual([false, true, true])
-    expect(result.initial).toEqual({ override: true, frame: [1, 4] })
+    expect(result.initial).toEqual({ override: true, frame: [1, 4, 1, 2] })
     expect(result.autoplayShown).toEqual([true, false])
 
     await page.getByText("Settings", { exact: true }).click()
@@ -2014,6 +2026,12 @@ test("locks a replay to its recorded options until the viewer's Watch options ov
     await expect(lanes).toBeEnabled()
     await expect(lanes).toHaveValue("4")
     await expect(settings.getByRole("slider", { name: "Speed", exact: true })).toBeDisabled()
+    const strict = settings.getByRole("checkbox", { name: "Strict", exact: true })
+    const rules = settings.getByRole("combobox", { name: "Rules", exact: true })
+    await expect(strict).toBeDisabled()
+    await expect(strict).toBeChecked()
+    await expect(rules).toBeDisabled()
+    await expect(rules).toHaveValue("2")
     await override.uncheck()
     await expect(lanes).toHaveValue("9")
     expect(await page.evaluate(() => window.mounted.getWatchOptions()["Lane Count"])).toBe(4)

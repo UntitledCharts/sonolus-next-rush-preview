@@ -201,14 +201,19 @@ impl ReplayConfiguration {
     }
 
     pub fn options(self, engine: &Configuration) -> HashMap<String, f32> {
-        let names = self.option_names.unwrap_or_else(|| {
-            engine
-                .options
-                .iter()
-                .map(|option| option.name.clone())
-                .collect()
-        });
-        names.into_iter().zip(self.options).collect()
+        if let Some(names) = self
+            .option_names
+            .as_ref()
+            .or(engine.replay_fallback_option_names.as_ref())
+        {
+            return names.iter().cloned().zip(self.options).collect();
+        }
+        engine
+            .options
+            .iter()
+            .map(|option| option.name.clone())
+            .zip(self.options)
+            .collect()
     }
 }
 

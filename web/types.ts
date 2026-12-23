@@ -16,9 +16,8 @@ export interface CreateOptions {
     /** Recompute the transform on layout and option changes until a fixed transform is set. */
     touchLayout?: (context: TouchLayout) => TouchTransform | null
     /**
-     * In a replay with recorded options, play it with the viewer's Watch options instead,
-     * apart from the recorded speed. Defaults to the viewer's last choice, which is false until
-     * they turn it on: the replay plays as recorded.
+     * Use the viewer's Watch settings in replays. Standard options and playback speed stay fixed.
+     * Defaults to the viewer's last choice, or false on first use.
      */
     overrideReplayOptions?: boolean
     /**
@@ -209,6 +208,7 @@ export interface EngineOptions extends NonNullable<PreviewSource["runtime"]> {
 
 interface EngineOptionBase {
     name: string
+    standard?: boolean
     title?: string
     description?: string
     category?: string
@@ -223,6 +223,7 @@ export type EngineOption = EngineOptionBase & (
 
 export interface EngineConfiguration {
     options?: EngineOption[]
+    replayFallbackOptionNames?: string[]
     optionCategories?: { name: string; title: string }[]
 }
 
