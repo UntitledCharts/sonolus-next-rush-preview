@@ -44,6 +44,12 @@ export interface CreateOptions {
      * player draws on the page where the browser cannot draw in a worker.
      */
     offscreen?: boolean
+    /**
+     * Lay the stage out again when the canvas's aspect ratio changes, such as when a phone turns, once its
+     * size has held for a moment. Playback pauses while the chart is recalculated, then continues from the
+     * same point. Defaults to false: the first layout is scaled to fit, with black bars.
+     */
+    relayout?: boolean
     /** Marks engine options that only apply in Watch or only in replays, merged over `defaultOptionModes`. */
     optionModes?: Record<string, OptionMode>
 }

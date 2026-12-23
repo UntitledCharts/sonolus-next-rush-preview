@@ -33,6 +33,8 @@ export { getReplayOverridePreference, setReplayOverridePreference } from "./pref
 
 const startTime = -2
 const seekStep = 5
+// how long the canvas's size must hold before the stage is laid out again, as a phone turning resizes it several times
+const layoutDelay = 250
 
 /**
  * Next RUSH options that only matter in one mode. Automatic sound effects and vibration follow a
@@ -114,7 +116,7 @@ function volume(value: number): number {
 export class WatchPreview extends EventTarget {
     static async create(canvas: HTMLCanvasElement, source: PreviewSource, {
         worker, onProgress, renderer, bgmVolume = 1, sfxVolume = 1, tapIndicators, overrideReplayOptions, optionModes,
-        rememberReplayOverride = true, reuseEngine = true, maxPixelRatio, antialias = true, offscreen = false,
+        rememberReplayOverride = true, reuseEngine = true, maxPixelRatio, antialias = true, offscreen = false, relayout = false,
     }: CreateOptions = {}) {
         const bgmGain = volume(bgmVolume)
         const sfxGain = volume(sfxVolume)
@@ -125,6 +127,7 @@ export class WatchPreview extends EventTarget {
         const player = new WatchPreview(canvas, engine, fixed !== undefined && Number.isFinite(fixed) && fixed > 0)
         player.indicators = indicators
         player.rememberOverride = rememberReplayOverride
+        player.relayout = relayout
         if (maxPixelRatio !== undefined) {
             if (!(maxPixelRatio > 0)) throw new RangeError("maxPixelRatio must be positive")
             player.maxPixelRatio = maxPixelRatio
@@ -260,6 +263,9 @@ export class WatchPreview extends EventTarget {
     private bgmLevel = 1
     private sfxLevel = 1
     private observer?: ResizeObserver
+    // whether a new canvas aspect ratio lays the stage out again, and the wait for its size to settle
+    private relayout = false
+    private layoutTimer?: ReturnType<typeof setTimeout>
     private position = startTime
     private since = 0
     private playing = false
@@ -670,6 +676,7 @@ export class WatchPreview extends EventTarget {
     }
     private resize() {
         if (this.exporting || !this.measure() || !this.drawable || !this.lastFrame) return
+        if (this.relayout) this.scheduleLayout()
         if (this.remote) {
             this.engine?.redraw!(this.view()).catch(error => reportError(this, error))
             return
@@ -679,6 +686,37 @@ export class WatchPreview extends EventTarget {
         } catch (error) {
             reportError(this, error)
         }
+    }
+    private scheduleLayout() {
+        clearTimeout(this.layoutTimer)
+        this.layoutTimer = setTimeout(() => {
+            this.layoutTimer = undefined
+            this.layOut().catch(error => reportError(this, error))
+        }, layoutDelay)
+    }
+    // lays the stage out for the canvas's aspect ratio, keeping the position and whether it plays
+    private async layOut() {
+        if (this.disposed || !this.engine) return
+        const aspect = this.pixelWidth / this.pixelHeight
+        if (Math.abs(aspect - this.aspect) <= 1e-6) return
+        // an export or a settings change finishes first; an export lays the stage out for its own frames meanwhile
+        if (this.exporting || this.updatingOptions) return this.scheduleLayout()
+        this.updatingOptions = true
+        const wasPlaying = this.playing
+        this.pause()
+        const transition = this.transition
+        try {
+            const metadata = await this.engine.setAspect(aspect)
+            if (this.disposed) return
+            this.aspect = aspect
+            this.configure(metadata)
+            await this.seek(this.position)
+        } finally {
+            this.updatingOptions = false
+            if (wasPlaying && this.transition === transition) void this.play().catch(error => reportError(this, error))
+        }
+        // the canvas may have changed again while the chart was recalculated
+        if (Math.abs(this.pixelWidth / this.pixelHeight - this.aspect) > 1e-6) this.scheduleLayout()
     }
     private render(seek: boolean) {
         this.wanted = true
@@ -992,6 +1030,8 @@ export class WatchPreview extends EventTarget {
                 this.position = Math.min(this.duration, Math.max(startTime, position))
                 this.dispatchEvent(new Event("exportend"))
                 void this.seek(this.position)
+                // the canvas may have been resized during the export
+                if (this.relayout) this.scheduleLayout()
             }
         }
     }
@@ -1004,6 +1044,7 @@ export class WatchPreview extends EventTarget {
         this.cancelExport()
         this.pause()
         this.disposed = true
+        clearTimeout(this.layoutTimer)
         this.mvLoads++
         this.attachMv(null)
         this.observer?.disconnect()

@@ -268,6 +268,54 @@ test("renders an npm Next RUSH chart, seeks both ways, and adapts to its contain
     await page.evaluate(() => player.dispose())
 })
 
+test("lays the stage out again for a new canvas shape and keeps playing from the same point", async ({ page }) => {
+    await page.goto(base)
+    const initial = await page.evaluate(async () => {
+        const { mountWatchPreview } = await import("/index.js")
+        const container = document.createElement("div")
+        container.style.cssText = "width:480px;height:270px"
+        document.body.replaceChildren(container)
+        const player = await mountWatchPreview(container, {
+            watch: "/EngineWatchData", configuration: "/EngineConfiguration", rom: "/EngineRom",
+            level: "/level", skin: { data: "/skin", texture: "/atlas" },
+        }, { controls: false, offscreen: false, relayout: true })
+        window.player = player
+        player.addEventListener("frame", event => { window.frame = event.detail.toJSON() })
+        await player.seek(1.8)
+        return window.frame.background
+    })
+    expect(initial[0]).toBeCloseTo(-16 / 9, 3)
+
+    // a turn resizes the canvas more than once; only the shape it settles at is laid out, and a paused player stays paused
+    await page.evaluate(async () => {
+        player.canvas.style.cssText = "width:400px;height:300px;display:block"
+        await new Promise(resolve => setTimeout(resolve, 50))
+        player.canvas.style.cssText = "width:211px;height:300px;display:block"
+    })
+    await expect.poll(() => page.evaluate(() => window.frame.background[0])).toBeCloseTo(-211 / 300, 2)
+    expect(await page.evaluate(() => ({ time: player.currentTime, paused: player.paused }))).toEqual({ time: 1.8, paused: true })
+
+    await page.evaluate(() => player.play())
+    await expect.poll(() => page.evaluate(() => player.currentTime)).toBeGreaterThan(1.85)
+    const before = await page.evaluate(() => {
+        player.canvas.style.cssText = "width:480px;height:270px;display:block"
+        return player.currentTime
+    })
+    await expect.poll(() => page.evaluate(() => window.frame.background[0])).toBeCloseTo(-16 / 9, 2)
+    await expect.poll(() => page.evaluate(() => player.paused)).toBe(false)
+    expect(await page.evaluate(() => player.currentTime)).toBeGreaterThanOrEqual(before)
+
+    // a settings change under way finishes first, and the layout follows it
+    const applied = await page.evaluate(async () => {
+        player.canvas.style.cssText = "width:211px;height:300px;display:block"
+        await player.setOptions({ "#NOTE_SPEED": 8 })
+        return player.getOptions()["#NOTE_SPEED"]
+    })
+    expect(applied).toBe(8)
+    await expect.poll(() => page.evaluate(() => window.frame.background[0])).toBeCloseTo(-211 / 300, 2)
+    await page.evaluate(() => player.dispose())
+})
+
 test("applies the chart offset to BGM and plays ZIP sound effects with particles and embedded controls", async ({ page }) => {
     await page.goto(base)
     await page.evaluate(async () => {
